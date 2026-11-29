@@ -24,6 +24,9 @@ class LvLocalStore {
   static const _kDailyReports = 'lv_local_daily_reports_v1';
   static const _kPermWizardDismissed = 'lv_local_perm_wizard_dismissed_v1';
   static const _kMapEngine = 'lv_local_map_engine_v1';
+  static const _kMyMoodId = 'lv_local_my_mood_id_v1';
+  static const _kAnniversaryDate = 'lv_local_anniversary_date_v1';
+  static const _kCareReminders = 'lv_local_care_reminders_v1';
 
   static const int _maxTrackPointsPerDay = 360;
   static const int _maxNetworkIntervalsPerDay = 120;
@@ -280,6 +283,57 @@ class LvLocalStore {
 
   Future<void> saveMapEngine(MapEngineType engine) async {
     await _writeString(_kMapEngine, engine.name);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Live Mood, Couple Anniversary Date & Care Reminders
+  // ---------------------------------------------------------------------------
+
+  Future<String?> loadMyMoodId() async {
+    final raw = await _readString(_kMyMoodId);
+    if (raw == null || raw.isEmpty) return null;
+    return kMoodIds.contains(raw) ? raw : null;
+  }
+
+  Future<void> saveMyMoodId(String moodId) async {
+    final normalized = kMoodIds.contains(moodId) ? moodId : kMoodIds.first;
+    await _writeString(_kMyMoodId, normalized);
+  }
+
+  Future<DateTime?> loadAnniversaryDate() async {
+    final raw = await _readString(_kAnniversaryDate);
+    if (raw == null || raw.isEmpty) return null;
+    final parsed = DateTime.tryParse(raw);
+    if (parsed == null) return null;
+    return DateTime(parsed.year, parsed.month, parsed.day);
+  }
+
+  Future<void> saveAnniversaryDate(DateTime? date) async {
+    if (date == null) {
+      await _remove(_kAnniversaryDate);
+      return;
+    }
+    final normalized = DateTime(date.year, date.month, date.day);
+    await _writeString(_kAnniversaryDate, normalized.toIso8601String());
+  }
+
+  Future<CareReminderConfig> loadCareReminders() async {
+    final raw = await _readString(_kCareReminders);
+    if (raw == null || raw.isEmpty) return const CareReminderConfig();
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic>) {
+        return CareReminderConfig.fromJson(decoded);
+      }
+      if (decoded is Map) {
+        return CareReminderConfig.fromJson(Map<String, dynamic>.from(decoded));
+      }
+    } catch (_) {}
+    return const CareReminderConfig();
+  }
+
+  Future<void> saveCareReminders(CareReminderConfig config) async {
+    await _writeString(_kCareReminders, jsonEncode(config.toJson()));
   }
 
   Future<void> clearDailyData() async {

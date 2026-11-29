@@ -101,6 +101,261 @@ class LvAppState {
   /// Backward-compatible alias returning partner's daily reports.
   Map<String, DailyPhoneReport> get dailyReports => partnerDailyReports;
 
+  /// Couple anniversary date persisted locally (and synced E2EE when paired).
+  DateTime? get anniversaryDate => session.anniversaryDate;
+
+  /// Local gentle care reminder settings (hydration & bedtime).
+  CareReminderConfig get careReminders => session.careReminders;
+
+  /// Inclusive count of days together since [anniversaryDate].
+  /// Defaults to `108` in Demo mode and `null` in Cloud mode until set.
+  int? get daysTogether {
+    final date = session.anniversaryDate;
+    if (date != null) {
+      final now = DateTime.now();
+      final today = DateTime(now.year, now.month, now.day);
+      final start = DateTime(date.year, date.month, date.day);
+      final diff = today.difference(start).inDays + 1;
+      return diff < 1 ? 1 : diff;
+    }
+    return session.isDemoMode ? 108 : null;
+  }
+
+  /// Up to the last 7 days of screen-time & unlock trend points sorted
+  /// chronologically for either partner (`partner: true`) or self (`false`).
+  List<DailyTrendPoint> weeklyTrendFor({required bool partner}) {
+    final source = partner ? partnerDailyReports : myDailyReports;
+    if (source.isEmpty) return const [];
+    final keys = source.keys.toList()..sort();
+    final recentKeys = keys.length > 7 ? keys.sublist(keys.length - 7) : keys;
+    final todayKey = LvAppController._dayKey(DateTime.now());
+    return recentKeys.map((key) {
+      final report = source[key]!;
+      return DailyTrendPoint(
+        dayKey: key,
+        shortLabel: _formatTrendShortLabel(key, todayKey),
+        screenTimeMinutes: report.screenTimeMinutes,
+        unlockCount: report.unlockCount,
+      );
+    }).toList();
+  }
+
+  /// Top 3 frequently visited stayed places across all available days,
+  /// clustered using [StayClusterer].
+  List<FrequentPlaceStat> topPlacesFor({required bool partner}) {
+    final source = partner ? partnerDailyReports : myDailyReports;
+    if (source.isEmpty) return const [];
+    const clusterer = StayClusterer();
+    final totals = <String, _PlaceAccumulator>{};
+
+    for (final report in source.values) {
+      if (report.trackPoints.isEmpty) continue;
+      final segments = clusterer.extractSegments(report.trackPoints);
+      for (final seg in segments) {
+        if (seg.type != JourneySegmentType.stay) continue;
+        final label = seg.placeLabel.trim();
+        if (label.isEmpty ||
+            label == '未知地点' ||
+            label == '停留点' ||
+            label == '定位更新中') {
+          continue;
+        }
+        final mins = math.max(1, seg.duration.inMinutes);
+        final cat = _inferPlaceCategory(label, seg.startPoint);
+        final existing = totals[label];
+        if (existing == null) {
+          totals[label] = _PlaceAccumulator(
+            category: cat,
+            totalMinutes: mins,
+            visitCount: 1,
+          );
+        } else {
+          existing.totalMinutes += mins;
+          existing.visitCount += 1;
+        }
+      }
+    }
+
+    final stats = totals.entries
+        .map(
+          (e) => FrequentPlaceStat(
+            placeLabel: e.key,
+            category: e.value.category,
+            totalMinutes: e.value.totalMinutes,
+            visitCount: e.value.visitCount,
+          ),
+        )
+        .toList()
+      ..sort((a, b) {
+        final byMins = b.totalMinutes.compareTo(a.totalMinutes);
+        if (byMins != 0) return byMins;
+        return b.visitCount.compareTo(a.visitCount);
+      });
+
+    return stats.take(3).toList();
+  }
+
+  /// Derives a gentle sleep rhythm summary from late-night unlocks/events and
+  /// earliest morning activity.
+  SleepRhythmSummary sleepRhythmFor({required bool partner}) {
+    final source = partner ? partnerDailyReports : myDailyReports;
+    final keys = source.keys.toList()..sort();
+    final todayKey = keys.isNotEmpty ? keys.last : selectedDayKey;
+    final todayReport = source[todayKey];
+    final yesterdayReport =
+        keys.length >= 2 ? source[keys[keys.length - 2]] : null;
+
+    DateTime? lastNightActive;
+    bool isLateNight = false;
+
+    final userLateEvents = timeline
+        .where(
+          (item) =>
+              item.isMe == !partner &&
+              item.reportType == AutoReportType.lateNightUnlock,
+        )
+        .toList()
+      ..sort((a, b) => b.timestamp.compareTo(a.timestamp));
+
+    if (userLateEvents.isNotEmpty) {
+      final latest = userLateEvents.first.timestamp;
+      if (latest.hour < 5 || latest.hour >= 23) {
+        lastNightActive = latest;
+        isLateNight = true;
+      }
+    }
+
+    if (lastNightActive == null &&
+        todayReport != null &&
+        todayReport.lastUnlockAt.millisecondsSinceEpoch > 0 &&
+        todayReport.lastUnlockAt.hour < 5) {
+      lastNightActive = todayReport.lastUnlockAt;
+      isLateNight = true;
+    }
+    if (lastNightActive == null &&
+        yesterdayReport != null &&
+        yesterdayReport.lastUnlockAt.millisecondsSinceEpoch > 0) {
+      lastNightActive = yesterdayReport.lastUnlockAt;
+      final h = lastNightActive.hour;
+      final m = lastNightActive.minute;
+      isLateNight = h < 5 || h > 23 || (h == 23 && m >= 30);
+    }
+
+    final morningCandidates = <DateTime>[];
+    if (todayReport != null) {
+      for (final tp in todayReport.trackPoints) {
+        if (tp.timestamp.hour >= 5 && tp.timestamp.hour <= 13) {
+          morningCandidates.add(tp.timestamp);
+        }
+      }
+      for (final net in todayReport.networkIntervals) {
+        if (net.startTime.hour >= 5 && net.startTime.hour <= 13) {
+          morningCandidates.add(net.startTime);
+        }
+      }
+      if (todayReport.lastUnlockAt.millisecondsSinceEpoch > 0 &&
+          todayReport.lastUnlockAt.hour >= 5 &&
+          todayReport.lastUnlockAt.hour <= 13) {
+        morningCandidates.add(todayReport.lastUnlockAt);
+      }
+    }
+    for (final item in timeline) {
+      if (item.isMe == !partner &&
+          LvAppController._dayKey(item.timestamp) == todayKey &&
+          item.timestamp.hour >= 5 &&
+          item.timestamp.hour <= 13) {
+        morningCandidates.add(item.timestamp);
+      }
+    }
+    morningCandidates.sort((a, b) => a.compareTo(b));
+    final morningFirst =
+        morningCandidates.isNotEmpty ? morningCandidates.first : null;
+
+    String fmt(DateTime dt) =>
+        '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
+
+    final lastNightLabel =
+        lastNightActive != null ? fmt(lastNightActive) : '暂无记录';
+    final morningLabel = morningFirst != null ? fmt(morningFirst) : '暂无记录';
+
+    final subject = partner ? 'Ta' : '你';
+    final String qualityNote;
+    if (lastNightActive == null && morningFirst == null) {
+      qualityNote = '等待更多作息数据同步，保持规律睡眠哦';
+    } else if (isLateNight && lastNightActive != null) {
+      qualityNote = lastNightActive.hour < 5
+          ? '昨晚 $lastNightLabel 仍在看手机，记得提醒$subject早点放下手机休息'
+          : '昨晚 $lastNightLabel 才休息，有点晚哦，今晚争取早点入睡';
+    } else if (lastNightActive != null) {
+      qualityNote = '昨晚 $lastNightLabel 前已安睡，作息很规律，继续保持好状态';
+    } else {
+      qualityNote = '今天 $morningLabel 开启新的一天，元气满满';
+    }
+
+    return SleepRhythmSummary(
+      lastNightActiveLabel: lastNightLabel,
+      morningFirstUnlockLabel: morningLabel,
+      isLateNight: isLateNight,
+      sleepQualityNote: qualityNote,
+    );
+  }
+
+  static String _formatTrendShortLabel(String dayKey, String todayKey) {
+    if (dayKey == todayKey) return '今天';
+    final parsed = DateTime.tryParse(dayKey);
+    if (parsed == null) {
+      return dayKey.length >= 5 ? dayKey.substring(5) : dayKey;
+    }
+    const weekdays = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+    return weekdays[(parsed.weekday - 1).clamp(0, 6)];
+  }
+
+  String _inferPlaceCategory(String label, GeoPoint point) {
+    for (final gf in geofences) {
+      if (gf.name == label ||
+          CoordConverter.haversineMeters(point, gf.center) <=
+              gf.radiusMeters + 60) {
+        return gf.category;
+      }
+    }
+    final lower = label.toLowerCase();
+    if (label.contains('家') ||
+        label.contains('小区') ||
+        label.contains('星城') ||
+        label.contains('公寓') ||
+        label.contains('苑')) {
+      return 'home';
+    }
+    if (label.contains('公司') ||
+        label.contains('中心') ||
+        label.contains('大厦') ||
+        label.contains('工作室') ||
+        label.contains('金融城') ||
+        label.contains('科技')) {
+      return 'company';
+    }
+    if (label.contains('学校') ||
+        label.contains('大学') ||
+        label.contains('学院') ||
+        label.contains('图书馆')) {
+      return 'school';
+    }
+    if (label.contains('公园') ||
+        label.contains('广场') ||
+        label.contains('步道') ||
+        label.contains('绿道')) {
+      return 'park';
+    }
+    if (label.contains('咖啡') ||
+        label.contains('茶') ||
+        lower.contains('cafe') ||
+        label.contains('餐厅') ||
+        label.contains('美食')) {
+      return 'cafe';
+    }
+    return 'custom';
+  }
+
   double get distanceMeters =>
       CoordConverter.haversineMeters(myState.point, partnerState.point);
 
@@ -245,6 +500,9 @@ class LvAppController extends Notifier<LvAppState> {
   /// Hard byte ceiling for compressed encrypted chat photo payloads.
   static const int maxChatPhotoBytes = 160 * 1024;
 
+  /// Hard byte ceiling for compressed encrypted AAC voice message payloads.
+  static const int maxVoiceAudioBytes = 150 * 1024;
+
   final Uuid _uuid = const Uuid();
   SyncTransport? _transport;
   StreamSubscription<DecryptedIncomingEvent>? _eventSub;
@@ -334,6 +592,9 @@ class LvAppController extends Notifier<LvAppState> {
     final savedLocalReports = await localStore.loadDailyReports();
     final wizardDismissed = await localStore.isPermissionWizardDismissed();
     final savedMapEngine = await localStore.loadMapEngine();
+    final savedMoodId = await localStore.loadMyMoodId();
+    final savedAnniversaryDate = await localStore.loadAnniversaryDate();
+    final savedCareReminders = await localStore.loadCareReminders();
 
     final now = DateTime.now();
     final todayKey = _dayKey(now);
@@ -410,6 +671,23 @@ class LvAppController extends Notifier<LvAppState> {
         }
         nextState = nextState.copyWith(myDailyReports: mergedMyReports);
       }
+      if (savedMoodId != null) {
+        nextState = nextState.copyWith(
+          myState: nextState.myState.copyWith(moodId: savedMoodId),
+        );
+      }
+      if (savedAnniversaryDate != null) {
+        nextState = nextState.copyWith(
+          session: nextState.session.copyWith(
+            anniversaryDate: savedAnniversaryDate,
+          ),
+        );
+      }
+      nextState = nextState.copyWith(
+        session: nextState.session.copyWith(
+          careReminders: savedCareReminders,
+        ),
+      );
     } else {
       nextState = _buildCleanCloudState(
         now,
@@ -418,6 +696,9 @@ class LvAppController extends Notifier<LvAppState> {
         savedProfile: savedProfile,
         savedGeofences: savedGeofences,
         savedLocalReports: savedLocalReports,
+        savedMoodId: savedMoodId,
+        savedAnniversaryDate: savedAnniversaryDate,
+        savedCareReminders: savedCareReminders,
       );
     }
 
@@ -571,6 +852,9 @@ class LvAppController extends Notifier<LvAppState> {
               history.latestPartnerLocation!.avatarKey,
           avatarEmoji: profileSync?.avatarEmoji ??
               history.latestPartnerLocation!.avatarEmoji,
+          moodId: profileSync?.moodId ??
+              history.latestPartnerLocation!.moodId ??
+              state.partnerState.moodId,
           deviceModel: profileSync?.deviceModel ??
               partner?.deviceModel ??
               history.latestPartnerLocation!.deviceModel,
@@ -590,6 +874,7 @@ class LvAppController extends Notifier<LvAppState> {
               ? null
               : (profileSync?.avatarImageB64 ?? state.partnerState.avatarImageB64),
           clearAvatarImage: profileSync?.avatarImageCleared == true,
+          moodId: profileSync?.moodId ?? state.partnerState.moodId,
           deviceModel: profileSync?.deviceModel ??
               partner?.deviceModel ??
               state.partnerState.deviceModel,
@@ -631,8 +916,20 @@ class LvAppController extends Notifier<LvAppState> {
           : 0;
       _hasSyncedCloudTimeline = true;
 
+      final resolvedAnniversary =
+          state.session.anniversaryDate ?? profileSync?.anniversaryDate;
+      if (state.session.anniversaryDate == null &&
+          profileSync?.anniversaryDate != null) {
+        await ref
+            .read(localStoreProvider)
+            .saveAnniversaryDate(profileSync!.anniversaryDate);
+      }
+
       state = state.copyWith(
-        session: state.session.copyWith(partnerNickname: nextPartner.nickname),
+        session: state.session.copyWith(
+          partnerNickname: nextPartner.nickname,
+          anniversaryDate: resolvedAnniversary,
+        ),
         partnerState: nextPartner,
         timeline: history.timeline,
         partnerDailyReports: partnerReports,
@@ -648,9 +945,11 @@ class LvAppController extends Notifier<LvAppState> {
       await checkPartnerInactivityNow();
       await _pushHomeWidgetUpdate();
 
-      // Sync our local avatar photo / profile via E2EE if already configured,
-      // ping partner for fresh GPS, and publish our own current device telemetry.
-      if (state.myState.hasAvatarPhoto) {
+      // Sync our local avatar photo / mood / anniversary via E2EE if already
+      // configured, ping partner for fresh GPS, and publish device telemetry.
+      if (state.myState.hasAvatarPhoto ||
+          state.myState.moodId != null ||
+          state.session.anniversaryDate != null) {
         await _publishEncryptedProfileSync();
       }
       await transport.requestPartnerLiveLocation();
@@ -776,19 +1075,89 @@ class LvAppController extends Notifier<LvAppState> {
     final transport = _transport;
     if (transport == null) return;
     final now = DateTime.now();
+    final payload = state.myState.copyWith(updatedAt: now).toJson(
+          includeAvatarImage: !avatarImageCleared,
+          profileOnly: true,
+          avatarImageCleared: avatarImageCleared,
+        );
+    if (state.session.anniversaryDate != null) {
+      payload['anniversary_date'] =
+          state.session.anniversaryDate!.toIso8601String();
+    }
     await transport.publishEvent(
       category: 'profile_sync',
-      payload: state.myState.copyWith(updatedAt: now).toJson(
-            includeAvatarImage: !avatarImageCleared,
-            profileOnly: true,
-            avatarImageCleared: avatarImageCleared,
-          ),
+      payload: payload,
     );
     _lastAvatarSyncedAt = now;
     _lastAvatarSyncedB64 = avatarImageCleared ? null : state.myState.avatarImageB64;
     state = state.copyWith(
       lastCiphertextPreview: transport.lastSentEnvelope,
     );
+  }
+
+  /// Updates my live mood badge (`happy`, `missing`, `working`, `slacking`,
+  /// `sleepy`, `eating`), persists locally, broadcasts encrypted `profile_sync`,
+  /// and optionally emits a cute timeline status note when changed.
+  Future<void> updateMyMood(
+    String moodId, {
+    bool emitTimelineNote = true,
+  }) async {
+    await _bootstrapFuture;
+    final normalized = kMoodIds.contains(moodId.trim().toLowerCase())
+        ? moodId.trim().toLowerCase()
+        : kMoodIds.first;
+    final previousMood = state.myState.moodId;
+    final now = DateTime.now();
+
+    final updatedMe = state.myState.copyWith(
+      moodId: normalized,
+      updatedAt: now,
+    );
+    state = state.copyWith(myState: updatedMe);
+    await ref.read(localStoreProvider).saveMyMoodId(normalized);
+
+    if (state.session.status == PairingStatus.active) {
+      await _publishEncryptedProfileSync();
+      if (emitTimelineNote && previousMood != normalized) {
+        final label = kMoodLabels[normalized] ?? normalized;
+        await _appendAndPublishTimeline(
+          TimelineItem(
+            id: _uuid.v4(),
+            senderId: state.session.myUserId,
+            isMe: true,
+            kind: TimelineKind.autoReport,
+            text: '我更新了此刻心情：$label',
+            subLabel: '实时心情状态',
+            metadata: {'mood_id': normalized},
+            linkedTabIndex: 0,
+            timestamp: now,
+          ),
+        );
+      }
+    }
+  }
+
+  /// Persists the couple's anniversary date locally and syncs it inside E2EE
+  /// `profile_sync` when paired.
+  Future<void> updateAnniversaryDate(DateTime date) async {
+    await _bootstrapFuture;
+    final normalized = DateTime(date.year, date.month, date.day);
+    state = state.copyWith(
+      session: state.session.copyWith(anniversaryDate: normalized),
+    );
+    await ref.read(localStoreProvider).saveAnniversaryDate(normalized);
+    if (state.session.status == PairingStatus.active) {
+      await _publishEncryptedProfileSync();
+    }
+  }
+
+  /// Persists local gentle care reminder preferences (water & bedtime).
+  Future<void> updateCareReminders(CareReminderConfig config) async {
+    await _bootstrapFuture;
+    state = state.copyWith(
+      session: state.session.copyWith(careReminders: config),
+    );
+    await ref.read(localStoreProvider).saveCareReminders(config);
   }
 
   Future<void> enterLocalDemoMode() async {
@@ -803,7 +1172,24 @@ class LvAppController extends Notifier<LvAppState> {
     final now = DateTime.now();
     final todayKey = _dayKey(now);
     final showcase = _buildInitialShowcaseState(now, todayKey);
-    final savedProfile = await ref.read(localStoreProvider).loadUserProfile();
+    final localStore = ref.read(localStoreProvider);
+    final savedProfile = await localStore.loadUserProfile();
+    final savedMoodId = await localStore.loadMyMoodId();
+    final savedAnniversary = await localStore.loadAnniversaryDate();
+    final savedCareReminders = await localStore.loadCareReminders();
+
+    var myDemoState = savedProfile != null
+        ? showcase.myState.copyWith(
+            nickname: savedProfile.nickname,
+            avatarKey: savedProfile.avatarKey,
+            avatarEmoji: savedProfile.avatarEmoji,
+            avatarImageB64: savedProfile.avatarImageB64,
+            clearAvatarImage: !savedProfile.hasAvatarPhoto,
+          )
+        : showcase.myState;
+    if (savedMoodId != null) {
+      myDemoState = myDemoState.copyWith(moodId: savedMoodId);
+    }
 
     state = showcase.copyWith(
       isInitialized: true,
@@ -811,15 +1197,7 @@ class LvAppController extends Notifier<LvAppState> {
       permissionHealth: state.permissionHealth,
       permissionWizardDismissed: state.permissionWizardDismissed,
       needsPermissionWizard: false,
-      myState: savedProfile != null
-          ? showcase.myState.copyWith(
-              nickname: savedProfile.nickname,
-              avatarKey: savedProfile.avatarKey,
-              avatarEmoji: savedProfile.avatarEmoji,
-              avatarImageB64: savedProfile.avatarImageB64,
-              clearAvatarImage: !savedProfile.hasAvatarPhoto,
-            )
-          : showcase.myState,
+      myState: myDemoState,
       session: showcase.session.copyWith(
         coupleId: demo.currentCoupleId,
         myUserId: demo.currentUserId,
@@ -829,6 +1207,8 @@ class LvAppController extends Notifier<LvAppState> {
         isDemoMode: true,
         status: PairingStatus.active,
         mapEngine: state.session.mapEngine,
+        anniversaryDate: savedAnniversary ?? showcase.session.anniversaryDate,
+        careReminders: savedCareReminders,
       ),
     );
 
@@ -1343,6 +1723,20 @@ class LvAppController extends Notifier<LvAppState> {
             event.payload['profile_only'] == true;
         final avatarCleared = event.payload['avatar_image_cleared'] == true;
         final rawAvatarB64 = event.payload['avatar_image_b64'] as String?;
+        final rawMood = event.payload['mood_id'] as String?;
+        final resolvedMood =
+            (rawMood != null && kMoodIds.contains(rawMood)) ? rawMood : null;
+        final rawAnniv = event.payload['anniversary_date'] as String?;
+        DateTime? syncedAnniversary;
+        if (rawAnniv != null && rawAnniv.isNotEmpty) {
+          final parsed = DateTime.tryParse(rawAnniv);
+          if (parsed != null) {
+            syncedAnniversary = DateTime(parsed.year, parsed.month, parsed.day);
+            unawaited(
+              ref.read(localStoreProvider).saveAnniversaryDate(syncedAnniversary),
+            );
+          }
+        }
 
         if (isProfileOnly) {
           final rawKey = event.payload['avatar_key'] as String?;
@@ -1360,12 +1754,14 @@ class LvAppController extends Notifier<LvAppState> {
                     ? rawAvatarB64
                     : state.partnerState.avatarImageB64),
             clearAvatarImage: avatarCleared,
+            moodId: resolvedMood ?? state.partnerState.moodId,
             deviceModel: event.payload['device_model'] as String? ??
                 state.partnerState.deviceModel,
           );
           state = state.copyWith(
             session: state.session.copyWith(
               partnerNickname: updatedPartner.nickname,
+              anniversaryDate: syncedAnniversary ?? state.session.anniversaryDate,
             ),
             partnerState: updatedPartner,
             lastCiphertextPreview: event.rawEnvelope,
@@ -1380,9 +1776,15 @@ class LvAppController extends Notifier<LvAppState> {
               avatarImageB64: state.partnerState.avatarImageB64,
             );
           }
+          if (live.moodId == null && state.partnerState.moodId != null) {
+            live = live.copyWith(moodId: state.partnerState.moodId);
+          }
           _partnerLastHeartbeatAt = live.updatedAt;
           state = state.copyWith(
-            session: state.session.copyWith(partnerNickname: live.nickname),
+            session: state.session.copyWith(
+              partnerNickname: live.nickname,
+              anniversaryDate: syncedAnniversary ?? state.session.anniversaryDate,
+            ),
             partnerState: live,
             hasReceivedPartnerLocation: true,
             lastCiphertextPreview: event.rawEnvelope,
@@ -1414,11 +1816,13 @@ class LvAppController extends Notifier<LvAppState> {
         );
         // Trigger local OS notification banner after on-device E2EE decryption
         if (!item.isMe && !state.session.isDemoMode) {
-          final body = item.hasImage
-              ? (item.text.isEmpty || item.text == '[加密照片]'
-                  ? '发来一张端到端加密照片'
-                  : '发来一张照片：${item.text}')
-              : item.text;
+          final body = item.hasAudio
+              ? '发来一条 ${item.audioDurationSec ?? 1}″ 端到端加密语音'
+              : item.hasImage
+                  ? (item.text.isEmpty || item.text == '[加密照片]'
+                      ? '发来一张端到端加密照片'
+                      : '发来一张照片：${item.text}')
+                  : item.text;
           ref.read(telemetryBridgeProvider).showLocalNotification(
                 title: '${state.partnerState.nickname} · 绿了么',
                 body: body,
@@ -1532,6 +1936,39 @@ class LvAppController extends Notifier<LvAppState> {
       kind: TimelineKind.chat,
       text: cleanCaption.isNotEmpty ? cleanCaption : '[加密照片]',
       imageB64: base64Encode(jpegBytes),
+      timestamp: DateTime.now(),
+    );
+    await _appendAndPublishTimeline(item);
+  }
+
+  /// Sends a compressed AAC voice message (<= 150KB) encrypted end-to-end inside chat.
+  Future<void> sendVoiceMessage(String audioB64, int durationSec) async {
+    var cleaned = audioB64.trim();
+    final commaIdx = cleaned.indexOf(',');
+    if (cleaned.startsWith('data:') && commaIdx != -1) {
+      cleaned = cleaned.substring(commaIdx + 1).trim();
+    }
+    if (cleaned.isEmpty) {
+      throw const FormatException('语音数据为空');
+    }
+    int byteLength;
+    try {
+      byteLength = base64Decode(cleaned).length;
+    } catch (_) {
+      byteLength = utf8.encode(cleaned).length;
+    }
+    if (byteLength > maxVoiceAudioBytes) {
+      throw const FormatException('语音超过 150KB 加密传输上限，请缩短录音时长');
+    }
+    final safeDuration = durationSec < 1 ? 1 : durationSec;
+    final item = TimelineItem(
+      id: _uuid.v4(),
+      senderId: state.session.myUserId,
+      isMe: true,
+      kind: TimelineKind.chat,
+      text: '[语音消息 $safeDuration″]',
+      audioB64: cleaned,
+      audioDurationSec: safeDuration,
       timestamp: DateTime.now(),
     );
     await _appendAndPublishTimeline(item);
@@ -1869,6 +2306,18 @@ class LvAppController extends Notifier<LvAppState> {
     unawaited(ref.read(localStoreProvider).saveGeofences(next));
   }
 
+  void updateGeofence(GeofencePlace updated) {
+    final exists = state.geofences.any((e) => e.id == updated.id);
+    final next = exists
+        ? state.geofences
+            .map((e) => e.id == updated.id ? updated : e)
+            .toList()
+        : [...state.geofences, updated];
+    _reportEngine?.updateGeofences(next);
+    state = state.copyWith(geofences: next);
+    unawaited(ref.read(localStoreProvider).saveGeofences(next));
+  }
+
   void removeGeofence(String id) {
     final next = state.geofences.where((e) => e.id != id).toList();
     _reportEngine?.updateGeofences(next);
@@ -1930,6 +2379,11 @@ class LvAppController extends Notifier<LvAppState> {
         );
     await _bootstrap();
   }
+
+  /// Resolves a canonical WGS-84 coordinate to a Chinese street address
+  /// (used by visual geofence crosshair placement & live telemetry).
+  Future<String?> reverseGeocodeCoordinate(GeoPoint wgsPoint) =>
+      reverseGeocode(wgsPoint);
 
   /// Optional online reverse geocoding via AMap REST (if key present) or OSM Nominatim.
   Future<String?> reverseGeocode(GeoPoint wgsPoint) async {
@@ -2069,6 +2523,9 @@ class LvAppController extends Notifier<LvAppState> {
     LocalUserProfile? savedProfile,
     List<GeofencePlace>? savedGeofences,
     Map<String, DailyPhoneReport> savedLocalReports = const {},
+    String? savedMoodId,
+    DateTime? savedAnniversaryDate,
+    CareReminderConfig savedCareReminders = const CareReminderConfig(),
   }) {
     final savedToday = savedLocalReports[todayKey];
     final lastLocalPoint =
@@ -2093,6 +2550,8 @@ class LvAppController extends Notifier<LvAppState> {
         status: PairingStatus.unpaired,
         safetyFingerprint: '------',
         isDemoMode: false,
+        anniversaryDate: savedAnniversaryDate,
+        careReminders: savedCareReminders,
       ),
       myState: PartnerLiveState(
         userId: '',
@@ -2100,6 +2559,7 @@ class LvAppController extends Notifier<LvAppState> {
         avatarEmoji: myAvatarEmoji,
         avatarKey: myAvatarKey,
         avatarImageB64: myAvatarPhoto,
+        moodId: savedMoodId,
         point: lastLocalPoint?.point ?? const GeoPoint(30.6574, 104.0658),
         speedKmh: 0,
         motionMode: MotionMode.unknown,
@@ -2525,7 +2985,7 @@ class LvAppController extends Notifier<LvAppState> {
       dayKey: _dayKey(yesterday),
       screenTimeMinutes: 284,
       unlockCount: 15,
-      lastUnlockAt: yesterday.add(const Duration(hours: 23, minutes: 10)),
+      lastUnlockAt: yesterday.add(const Duration(hours: 22, minutes: 48)),
       appOpenCount: 22,
       sensitiveCount: 0,
       sensitiveEvents: const [],
@@ -2553,6 +3013,144 @@ class LvAppController extends Notifier<LvAppState> {
       ],
       trackPoints: myYesterdayTrack,
     );
+
+    // Seed days -6..-3 so 7-day weekly insights & top frequent places are rich immediately
+    DailyPhoneReport buildPastDemoReport({
+      required DateTime day,
+      required int screenTimeMinutes,
+      required int unlockCount,
+      required int lastUnlockHour,
+      required int lastUnlockMin,
+      required bool forPartner,
+    }) {
+      final homePt = const GeoPoint(30.6215, 104.0598);
+      final workPt = forPartner
+          ? const GeoPoint(30.6548, 104.0785)
+          : const GeoPoint(30.5904, 104.0643);
+      final workLabel = forPartner ? '公司 · 财富中心' : '金融城双子塔工作室';
+      final thirdPt = forPartner
+          ? const GeoPoint(30.6312, 104.0672)
+          : const GeoPoint(30.6382, 104.0412);
+      final thirdLabel = forPartner ? '武侯区广和二街南站公园' : '玉林西路手冲咖啡馆';
+
+      return DailyPhoneReport(
+        dayKey: _dayKey(day),
+        screenTimeMinutes: screenTimeMinutes,
+        unlockCount: unlockCount,
+        lastUnlockAt: day.add(
+          Duration(hours: lastUnlockHour, minutes: lastUnlockMin),
+        ),
+        appOpenCount: unlockCount + 9,
+        sensitiveCount: 0,
+        sensitiveEvents: const [],
+        networkIntervals: [
+          NetworkInterval(
+            label: 'WiFi:home999',
+            startTime: day,
+            endTime: day.add(const Duration(hours: 8, minutes: 45)),
+            isWifi: true,
+          ),
+          NetworkInterval(
+            label: forPartner ? 'WiFi:Office_5G' : 'WiFi:Studio_5G',
+            startTime: day.add(const Duration(hours: 9, minutes: 30)),
+            endTime: day.add(const Duration(hours: 18, minutes: 10)),
+            isWifi: true,
+          ),
+        ],
+        appUsages: const [
+          AppUsageEntry(
+            packageName: 'com.tencent.mm',
+            appName: '微信',
+            durationMinutes: 95,
+            openCount: 24,
+          ),
+          AppUsageEntry(
+            packageName: 'tv.danmaku.bili',
+            appName: '哔哩哔哩',
+            durationMinutes: 60,
+            openCount: 8,
+            isVideoOrSocial: true,
+          ),
+        ],
+        trackPoints: [
+          TrackPoint(
+            point: homePt,
+            timestamp: day.add(const Duration(hours: 7, minutes: 50)),
+            placeName: '家 · 鲁能星城外滩',
+          ),
+          TrackPoint(
+            point: const GeoPoint(30.6216, 104.0599),
+            timestamp: day.add(const Duration(hours: 8, minutes: 45)),
+            placeName: '家 · 鲁能星城外滩',
+          ),
+          TrackPoint(
+            point: workPt,
+            timestamp: day.add(const Duration(hours: 9, minutes: 30)),
+            placeName: workLabel,
+          ),
+          TrackPoint(
+            point: GeoPoint(workPt.lat + 0.0001, workPt.lng + 0.0001),
+            timestamp: day.add(const Duration(hours: 17, minutes: 40)),
+            placeName: workLabel,
+          ),
+          TrackPoint(
+            point: thirdPt,
+            timestamp: day.add(const Duration(hours: 18, minutes: 20)),
+            placeName: thirdLabel,
+          ),
+          TrackPoint(
+            point: GeoPoint(thirdPt.lat + 0.0001, thirdPt.lng + 0.0001),
+            timestamp: day.add(const Duration(hours: 19, minutes: 15)),
+            placeName: thirdLabel,
+          ),
+        ],
+      );
+    }
+
+    final partnerPastSpecs = [
+      (daysAgo: 6, screen: 342, unlocks: 16, h: 22, m: 45),
+      (daysAgo: 5, screen: 438, unlocks: 21, h: 23, m: 18),
+      (daysAgo: 4, screen: 386, unlocks: 18, h: 22, m: 55),
+      (daysAgo: 3, screen: 468, unlocks: 22, h: 23, m: 35),
+    ];
+    final myPastSpecs = [
+      (daysAgo: 6, screen: 268, unlocks: 13, h: 22, m: 30),
+      (daysAgo: 5, screen: 324, unlocks: 17, h: 22, m: 50),
+      (daysAgo: 4, screen: 295, unlocks: 14, h: 22, m: 40),
+      (daysAgo: 3, screen: 348, unlocks: 18, h: 23, m: 05),
+    ];
+
+    final partnerReportsMap = <String, DailyPhoneReport>{
+      for (final s in partnerPastSpecs)
+        _dayKey(dayStart.subtract(Duration(days: s.daysAgo))):
+            buildPastDemoReport(
+          day: dayStart.subtract(Duration(days: s.daysAgo)),
+          screenTimeMinutes: s.screen,
+          unlockCount: s.unlocks,
+          lastUnlockHour: s.h,
+          lastUnlockMin: s.m,
+          forPartner: true,
+        ),
+      _dayKey(twoDaysAgo): twoDaysAgoReport,
+      _dayKey(yesterday): yesterdayReport,
+      todayKey: todayReport,
+    };
+
+    final myReportsMap = <String, DailyPhoneReport>{
+      for (final s in myPastSpecs)
+        _dayKey(dayStart.subtract(Duration(days: s.daysAgo))):
+            buildPastDemoReport(
+          day: dayStart.subtract(Duration(days: s.daysAgo)),
+          screenTimeMinutes: s.screen,
+          unlockCount: s.unlocks,
+          lastUnlockHour: s.h,
+          lastUnlockMin: s.m,
+          forPartner: false,
+        ),
+      _dayKey(twoDaysAgo): twoDaysAgoReport,
+      _dayKey(yesterday): myYesterdayReport,
+      todayKey: myTodayReport,
+    };
 
     final initialTimeline = <TimelineItem>[
       TimelineItem(
@@ -2631,7 +3229,7 @@ class LvAppController extends Notifier<LvAppState> {
     return LvAppState(
       isInitialized: false,
       config: AppConfig.fromEnvironment,
-      session: const CoupleSession(
+      session: CoupleSession(
         coupleId: 'demo-couple-lvleme-001',
         myUserId: 'me_local',
         partnerUserId: 'partner_local',
@@ -2640,12 +3238,14 @@ class LvAppController extends Notifier<LvAppState> {
         status: PairingStatus.active,
         safetyFingerprint: '842-917',
         isDemoMode: true,
+        anniversaryDate: dayStart.subtract(const Duration(days: 107)),
       ),
       myState: PartnerLiveState(
         userId: 'me_local',
         nickname: '我',
         avatarEmoji: '🐻',
         avatarKey: 'avatar_bear',
+        moodId: 'happy',
         point: myLoc,
         speedKmh: 3.2,
         motionMode: MotionMode.walking,
@@ -2664,6 +3264,7 @@ class LvAppController extends Notifier<LvAppState> {
         nickname: 'Doris',
         avatarEmoji: '🥑',
         avatarKey: 'avatar_cat',
+        moodId: 'missing',
         point: partnerLoc,
         speedKmh: 4.0,
         motionMode: MotionMode.walking,
@@ -2679,16 +3280,8 @@ class LvAppController extends Notifier<LvAppState> {
       ),
       timeline: initialTimeline,
       geofences: geofences,
-      partnerDailyReports: {
-        _dayKey(twoDaysAgo): twoDaysAgoReport,
-        _dayKey(yesterday): yesterdayReport,
-        todayKey: todayReport,
-      },
-      myDailyReports: {
-        _dayKey(twoDaysAgo): twoDaysAgoReport,
-        _dayKey(yesterday): myYesterdayReport,
-        todayKey: myTodayReport,
-      },
+      partnerDailyReports: partnerReportsMap,
+      myDailyReports: myReportsMap,
       selectedDayKey: todayKey,
       isPartnerTyping: false,
       backgroundGuardRunning: false,
@@ -2697,6 +3290,18 @@ class LvAppController extends Notifier<LvAppState> {
       hasMyRealLocation: true,
     );
   }
+}
+
+class _PlaceAccumulator {
+  _PlaceAccumulator({
+    required this.category,
+    required this.totalMinutes,
+    required this.visitCount,
+  });
+
+  final String category;
+  int totalMinutes;
+  int visitCount;
 }
 
 /// Helper to calculate map bounds zoom level cleanly.

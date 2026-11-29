@@ -1,7 +1,6 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:uuid/uuid.dart';
 
 import '../../core/models/lv_models.dart';
 import '../../core/plugins/activity_plugin.dart';
@@ -10,12 +9,16 @@ import '../../core/theme/lv_illustrations.dart';
 import '../../core/theme/lv_theme.dart';
 import '../auth_pairing/pairing_screen.dart';
 import '../auth_pairing/permission_wizard_screen.dart';
+import 'geofence_editor_screen.dart';
 
-/// Settings, profile/avatar editor, permission health center, home widget guide,
-/// geofence places, map engine switcher, E2EE ciphertext auditor, bidirectional
-/// privacy toggles, planned extensions, and Supabase cloud/self-host config.
+/// Settings, profile/avatar editor, permission health center, anniversary &
+/// care reminders, home widget guide, visual geofence editor, map engine
+/// switcher, E2EE ciphertext auditor, bidirectional privacy toggles, planned
+/// extensions, and Supabase cloud/self-host config.
 class SettingsScreen extends ConsumerStatefulWidget {
-  const SettingsScreen({super.key});
+  const SettingsScreen({super.key, this.enableNetworkTiles = true});
+
+  final bool enableNetworkTiles;
 
   @override
   ConsumerState<SettingsScreen> createState() => _SettingsScreenState();
@@ -303,110 +306,96 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     nameCtrl.dispose();
   }
 
-  Future<void> _addGeofenceDialog(BuildContext context, LvAppState app) async {
-    final nameCtrl = TextEditingController();
-    var category = 'home';
-
-    const categories = [
-      ('home', '家'),
-      ('company', '公司'),
-      ('school', '学校'),
-      ('park', '公园'),
-      ('cafe', '咖啡馆'),
-      ('custom', '其他'),
-    ];
-
-    final added = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(24),
-          ),
-          title: const Text('添加常用地点围栏'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  for (final entry in categories)
-                    GestureDetector(
-                      onTap: () => setDialogState(() => category = entry.$1),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 6,
-                        ),
-                        decoration: BoxDecoration(
-                          color: category == entry.$1
-                              ? LvColors.limeTint
-                              : LvColors.surfaceBg,
-                          borderRadius: BorderRadius.circular(14),
-                          border: Border.all(
-                            color: category == entry.$1
-                                ? LvColors.charcoal
-                                : LvColors.cardBorder,
-                            width: category == entry.$1 ? 1.5 : 1.0,
-                          ),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            LvPlaceCategoryIcon(
-                              category: entry.$1,
-                              size: 24,
-                            ),
-                            const SizedBox(width: 6),
-                            Text(
-                              entry.$2,
-                              style: const TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: nameCtrl,
-                decoration: const InputDecoration(
-                  hintText: '例如：健身房 / 学校图书馆（默认取当前坐标）',
-                ),
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: const Text('取消'),
-            ),
-            ElevatedButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('添加'),
-            ),
-          ],
+  Future<void> _openGeofenceEditor(
+    BuildContext context, {
+    GeofencePlace? existingPlace,
+  }) async {
+    final saved = await Navigator.of(context).push<GeofencePlace>(
+      MaterialPageRoute<GeofencePlace>(
+        builder: (_) => GeofenceEditorScreen(
+          existingPlace: existingPlace,
+          enableNetworkTiles: widget.enableNetworkTiles,
         ),
       ),
     );
-    if (added == true && nameCtrl.text.trim().isNotEmpty) {
-      ref.read(lvAppProvider.notifier).addGeofence(
-            GeofencePlace(
-              id: const Uuid().v4(),
-              name: nameCtrl.text.trim(),
-              category: category,
-              center: app.myState.point,
-              radiusMeters: 160,
+    if (saved != null && context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            existingPlace != null
+                ? '已更新电子围栏「${saved.name}」(${saved.radiusMeters.round()}米)'
+                : '已添加电子围栏「${saved.name}」(${saved.radiusMeters.round()}米)',
+          ),
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    }
+  }
+
+  String _formatChineseDate(DateTime date) =>
+      '${date.year}年${date.month.toString().padLeft(2, '0')}月${date.day.toString().padLeft(2, '0')}日';
+
+  Future<void> _pickAnniversaryDate(
+    BuildContext context,
+    LvAppState app,
+  ) async {
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final current = app.anniversaryDate ?? today;
+    final initial = current.isAfter(today) ? today : current;
+
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: initial,
+      firstDate: DateTime(1990, 1, 1),
+      lastDate: today,
+      helpText: '选择我们的恋爱纪念日',
+      confirmText: '确定',
+      cancelText: '取消',
+    );
+    if (picked != null) {
+      await ref.read(lvAppProvider.notifier).updateAnniversaryDate(picked);
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('已将恋爱纪念日更新为 ${_formatChineseDate(picked)}'),
+            duration: const Duration(seconds: 2),
+          ),
+        );
+      }
+    }
+  }
+
+  Future<void> _pickBedtime(BuildContext context, LvAppState app) async {
+    final picked = await showTimePicker(
+      context: context,
+      initialTime: TimeOfDay(
+        hour: app.careReminders.bedtimeHour,
+        minute: app.careReminders.bedtimeMinute,
+      ),
+      helpText: '选择晚安作息提醒时间',
+      confirmText: '确定',
+      cancelText: '取消',
+    );
+    if (picked != null) {
+      await ref.read(lvAppProvider.notifier).updateCareReminders(
+            app.careReminders.copyWith(
+              bedtimeEnabled: true,
+              bedtimeHour: picked.hour,
+              bedtimeMinute: picked.minute,
             ),
           );
+      if (context.mounted) {
+        final hh = picked.hour.toString().padLeft(2, '0');
+        final mm = picked.minute.toString().padLeft(2, '0');
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('晚安作息提醒时间已设为 $hh:$mm'),
+            duration: const Duration(seconds: 2),
+          ),
+        );
+      }
     }
-    nameCtrl.dispose();
   }
 
   void _showE2eeAuditSheet(BuildContext context, LvAppState app) {
@@ -756,7 +745,249 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
 
           const SizedBox(height: 14),
 
-          // 4. Android 4x2 Home Screen Widget Guide Card
+          // 4. Warm Couple Anniversary & Care Reminders Card
+          LvSurfaceCard(
+            radius: 22,
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const LvSectionHeader(
+                  title: '恋爱纪念日 & 关爱提醒',
+                  subtitle: '记录相爱的每一天，温柔提醒彼此按时喝水与早睡',
+                  leading: LvCoupleHeartsDoodle(size: 32),
+                  padding: EdgeInsets.only(bottom: 12),
+                ),
+                Material(
+                  color: Colors.transparent,
+                  borderRadius: BorderRadius.circular(18),
+                  child: Ink(
+                    decoration: BoxDecoration(
+                      gradient: LvColors.limeBannerGradient,
+                      borderRadius: BorderRadius.circular(18),
+                      border: Border.all(
+                        color: LvColors.charcoal.withValues(alpha: 0.08),
+                      ),
+                    ),
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(18),
+                      onTap: () => _pickAnniversaryDate(context, app),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 12,
+                        ),
+                        child: Row(
+                          children: [
+                            Container(
+                              width: 40,
+                              height: 40,
+                              decoration: BoxDecoration(
+                                color: Colors.white.withValues(alpha: 0.82),
+                                borderRadius: BorderRadius.circular(14),
+                              ),
+                              child: const Icon(
+                                Icons.favorite_rounded,
+                                color: LvColors.coral,
+                                size: 20,
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    app.daysTogether != null
+                                        ? '在一起第 ${app.daysTogether} 天'
+                                        : '设置恋爱纪念日',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 15.5,
+                                      fontWeight: FontWeight.w900,
+                                      color: LvColors.charcoal,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    app.anniversaryDate != null
+                                        ? '纪念日：${_formatChineseDate(app.anniversaryDate!)}'
+                                        : '选择相恋起始日期，将在地图页展示相恋天数',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: LvColors.charcoalSoft,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            LvPillBadge(
+                              label: app.anniversaryDate != null
+                                  ? '修改日期'
+                                  : '选择日期',
+                              icon: Icons.calendar_month_rounded,
+                              backgroundColor: LvColors.charcoal,
+                              foregroundColor: LvColors.limePrimary,
+                              fontSize: 10.5,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 9,
+                                vertical: 5,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 10),
+                  child: Divider(height: 1),
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  secondary: Container(
+                    width: 36,
+                    height: 36,
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFE1F5FF),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: const Icon(
+                      Icons.water_drop_rounded,
+                      size: 19,
+                      color: LvColors.infoBlue,
+                    ),
+                  ),
+                  title: const Text(
+                    '每日喝水关怀提醒',
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  subtitle: const Text(
+                    '白天轻声提醒彼此多喝温水，保持满满元气',
+                    style: TextStyle(fontSize: 11.5),
+                  ),
+                  value: app.careReminders.waterEnabled,
+                  onChanged: (v) => ref
+                      .read(lvAppProvider.notifier)
+                      .updateCareReminders(
+                        app.careReminders.copyWith(waterEnabled: v),
+                      ),
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  secondary: Container(
+                    width: 36,
+                    height: 36,
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFEDE8FF),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: const Icon(
+                      Icons.bedtime_rounded,
+                      size: 19,
+                      color: Color(0xFF6D5DF6),
+                    ),
+                  ),
+                  title: const Text(
+                    '晚安作息提醒',
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  subtitle: Text(
+                    app.careReminders.bedtimeEnabled
+                        ? '每晚 ${app.careReminders.formattedBedtime} 提醒放下手机早点安睡'
+                        : '开启后可在设定时间互相提醒早点休息',
+                    style: const TextStyle(fontSize: 11.5),
+                  ),
+                  value: app.careReminders.bedtimeEnabled,
+                  onChanged: (v) => ref
+                      .read(lvAppProvider.notifier)
+                      .updateCareReminders(
+                        app.careReminders.copyWith(bedtimeEnabled: v),
+                      ),
+                ),
+                AnimatedSize(
+                  duration: const Duration(milliseconds: 200),
+                  curve: Curves.easeOutCubic,
+                  child: app.careReminders.bedtimeEnabled
+                      ? Padding(
+                          padding: const EdgeInsets.only(top: 6),
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(14),
+                            onTap: () => _pickBedtime(context, app),
+                            child: Container(
+                              width: double.infinity,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 10,
+                              ),
+                              decoration: BoxDecoration(
+                                color: LvColors.surfaceBg,
+                                borderRadius: BorderRadius.circular(14),
+                                border: Border.all(color: LvColors.cardBorder),
+                              ),
+                              child: Row(
+                                children: [
+                                  const Icon(
+                                    Icons.schedule_rounded,
+                                    size: 17,
+                                    color: Color(0xFF6D5DF6),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  const Expanded(
+                                    child: Text(
+                                      '晚安提醒时间',
+                                      style: TextStyle(
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w700,
+                                        color: LvColors.charcoal,
+                                      ),
+                                    ),
+                                  ),
+                                  LvPillBadge(
+                                    label: app.careReminders.formattedBedtime,
+                                    backgroundColor: LvColors.cardWhite,
+                                    foregroundColor: LvColors.charcoal,
+                                    borderColor: LvColors.cardBorder,
+                                    fontSize: 12,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                      vertical: 4,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 4),
+                                  const Icon(
+                                    Icons.chevron_right_rounded,
+                                    size: 18,
+                                    color: LvColors.textMuted,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        )
+                      : const SizedBox.shrink(),
+                ),
+              ],
+            ),
+          ),
+
+          const SizedBox(height: 14),
+
+          // 5. Android 4x2 Home Screen Widget Guide Card
           LvSurfaceCard(
             radius: 22,
             padding: const EdgeInsets.all(16),
@@ -886,7 +1117,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
 
           const SizedBox(height: 14),
 
-          // 6. Geofence Manager using LvPlaceCategoryIcon
+          // 7. Geofence Manager using LvPlaceCategoryIcon + Visual Geofence Editor
           LvSurfaceCard(
             radius: 22,
             padding: const EdgeInsets.all(16),
@@ -895,19 +1126,19 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               children: [
                 LvSectionHeader(
                   title: '常用地点自动报备围栏',
-                  subtitle: '进出这些熟悉地点时会自动轻声报备',
+                  subtitle: '进出熟悉地点时自动轻声报备，点击可进入地图可视化调整',
                   padding: const EdgeInsets.only(bottom: 8),
                   trailing: TextButton.icon(
-                    onPressed: () => _addGeofenceDialog(context, app),
-                    icon: const Icon(Icons.add_rounded, size: 18),
-                    label: const Text('添加'),
+                    onPressed: () => _openGeofenceEditor(context),
+                    icon: const Icon(Icons.add_location_alt_rounded, size: 18),
+                    label: const Text('地图添加'),
                   ),
                 ),
                 if (app.geofences.isEmpty)
                   const Padding(
                     padding: EdgeInsets.symmetric(vertical: 8),
                     child: Text(
-                      '还没有添加常用地点，点右上角「添加」把家、公司或学校加进来吧。',
+                      '还没有添加常用地点，点右上角「地图添加」在地图上圈定家、公司或学校吧。',
                       style: TextStyle(
                         fontSize: 12.5,
                         color: LvColors.textSecondary,
@@ -917,47 +1148,74 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 else
                   for (final fence in app.geofences)
                     Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 6),
-                      child: Row(
-                        children: [
-                          LvPlaceCategoryIcon(
-                            category: fence.category,
-                            size: 40,
+                      padding: const EdgeInsets.symmetric(vertical: 3),
+                      child: Material(
+                        color: Colors.transparent,
+                        borderRadius: BorderRadius.circular(16),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(16),
+                          onTap: () => _openGeofenceEditor(
+                            context,
+                            existingPlace: fence,
                           ),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 4,
+                              vertical: 6,
+                            ),
+                            child: Row(
                               children: [
-                                Text(
-                                  fence.name,
-                                  style: const TextStyle(
-                                    fontSize: 14,
-                                    fontWeight: FontWeight.w700,
-                                    color: LvColors.textPrimary,
+                                LvPlaceCategoryIcon(
+                                  category: fence.category,
+                                  size: 40,
+                                ),
+                                const SizedBox(width: 12),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        fence.name,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontSize: 14,
+                                          fontWeight: FontWeight.w700,
+                                          color: LvColors.textPrimary,
+                                        ),
+                                      ),
+                                      Text(
+                                        '触发半径 ${fence.radiusMeters.round()} 米 · 点此编辑落点与范围',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontSize: 11.5,
+                                          color: LvColors.textSecondary,
+                                        ),
+                                      ),
+                                    ],
                                   ),
                                 ),
-                                Text(
-                                  '触发半径 ${fence.radiusMeters.round()} 米',
-                                  style: const TextStyle(
-                                    fontSize: 11.5,
-                                    color: LvColors.textSecondary,
+                                const Icon(
+                                  Icons.edit_location_alt_outlined,
+                                  size: 18,
+                                  color: LvColors.limeDeep,
+                                ),
+                                IconButton(
+                                  tooltip: '删除围栏',
+                                  icon: const Icon(
+                                    Icons.delete_outline_rounded,
+                                    color: LvColors.textMuted,
                                   ),
+                                  onPressed: () => ref
+                                      .read(lvAppProvider.notifier)
+                                      .removeGeofence(fence.id),
                                 ),
                               ],
                             ),
                           ),
-                          IconButton(
-                            tooltip: '删除围栏',
-                            icon: const Icon(
-                              Icons.delete_outline_rounded,
-                              color: LvColors.textMuted,
-                            ),
-                            onPressed: () => ref
-                                .read(lvAppProvider.notifier)
-                                .removeGeofence(fence.id),
-                          ),
-                        ],
+                        ),
                       ),
                     ),
               ],

@@ -6,6 +6,8 @@ import 'package:material_ui/material_ui.dart';
 
 import 'lv_theme.dart';
 
+export '../models/lv_models.dart' show kMoodIds;
+
 /// Metadata for the 6 unified illustrated couple mascot presets bundled under
 /// `assets/avatars/`.
 class LvAvatarPreset {
@@ -37,7 +39,21 @@ class LvStickerPreset {
   final Color tintColor;
 }
 
-/// Central catalog for illustrated mascot avatars and quick-poke stickers.
+/// Metadata for bespoke live couple mood badges (zero raw system emojis).
+class LvMoodPreset {
+  const LvMoodPreset({
+    required this.id,
+    required this.label,
+    required this.tintColor,
+  });
+
+  final String id;
+  final String label;
+  final Color tintColor;
+}
+
+/// Central catalog for illustrated mascot avatars, live mood badges, and
+/// quick-poke stickers.
 class LvBrandCatalog {
   LvBrandCatalog._();
 
@@ -115,6 +131,39 @@ class LvBrandCatalog {
     ),
   ];
 
+  static const List<LvMoodPreset> moods = [
+    LvMoodPreset(
+      id: 'happy',
+      label: '开心',
+      tintColor: Color(0xFFFFF5C8),
+    ),
+    LvMoodPreset(
+      id: 'missing',
+      label: '想你啦',
+      tintColor: Color(0xFFFFEAE4),
+    ),
+    LvMoodPreset(
+      id: 'working',
+      label: '搬砖中',
+      tintColor: Color(0xFFE4F1FF),
+    ),
+    LvMoodPreset(
+      id: 'slacking',
+      label: '摸鱼中',
+      tintColor: Color(0xFFE5FCE2),
+    ),
+    LvMoodPreset(
+      id: 'sleepy',
+      label: '犯困中',
+      tintColor: Color(0xFFEDE8FF),
+    ),
+    LvMoodPreset(
+      id: 'eating',
+      label: '干饭中',
+      tintColor: Color(0xFFFFF0D6),
+    ),
+  ];
+
   /// Normalizes any avatar key, shorthand, or legacy symbol into one of the
   /// 6 bundled `avatar_*` keys so UI widgets never render raw OS emojis.
   static String normalizeAvatarKey(String? raw) {
@@ -173,6 +222,22 @@ class LvBrandCatalog {
       if (item.id == normalized) return item;
     }
     return stickers.first;
+  }
+
+  static String normalizeMoodId(String? raw) {
+    final normalized = (raw ?? '').trim().toLowerCase();
+    for (final item in moods) {
+      if (item.id == normalized) return item.id;
+    }
+    return moods.first.id;
+  }
+
+  static LvMoodPreset moodPresetFor(String? id) {
+    final normalized = normalizeMoodId(id);
+    for (final item in moods) {
+      if (item.id == normalized) return item;
+    }
+    return moods.first;
   }
 }
 
@@ -1218,6 +1283,423 @@ class _LvStickerPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _LvStickerPainter oldDelegate) =>
       oldDelegate.stickerId != stickerId;
+}
+
+/// Bespoke zero-emoji thick-ink live mood badge for `happy`, `missing`,
+/// `working`, `slacking`, `sleepy`, and `eating`.
+///
+/// Renders either a compact square/circular icon badge (`showLabel: false`) or
+/// an editorial pill pairing the vector doodle with its Chinese mood label
+/// (`showLabel: true`).
+class LvMoodBadge extends StatelessWidget {
+  const LvMoodBadge({
+    super.key,
+    required this.moodId,
+    this.size = 32,
+    this.showLabel = false,
+  });
+
+  final String moodId;
+  final double size;
+  final bool showLabel;
+
+  @override
+  Widget build(BuildContext context) {
+    final preset = LvBrandCatalog.moodPresetFor(moodId);
+
+    if (!showLabel) {
+      return Container(
+        width: size,
+        height: size,
+        decoration: BoxDecoration(
+          color: preset.tintColor,
+          shape: BoxShape.circle,
+          border: Border.all(
+            color: LvColors.charcoal.withValues(alpha: 0.14),
+            width: 1.15,
+          ),
+          boxShadow: [
+            BoxShadow(
+              color: LvColors.charcoal.withValues(alpha: 0.06),
+              blurRadius: 6,
+              offset: const Offset(0, 2),
+            ),
+          ],
+        ),
+        child: CustomPaint(
+          painter: _LvMoodPainter(moodId: preset.id),
+        ),
+      );
+    }
+
+    final iconDim = math.max(18.0, size * 0.82);
+    final labelFont = (size * 0.39).clamp(11.0, 14.0);
+    return Container(
+      padding: EdgeInsets.symmetric(
+        horizontal: math.max(8.0, size * 0.30),
+        vertical: math.max(3.5, size * 0.12),
+      ),
+      decoration: BoxDecoration(
+        color: preset.tintColor,
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(
+          color: LvColors.charcoal.withValues(alpha: 0.14),
+          width: 1.1,
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: LvColors.charcoal.withValues(alpha: 0.05),
+            blurRadius: 6,
+            offset: const Offset(0, 2),
+          ),
+        ],
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          SizedBox(
+            width: iconDim,
+            height: iconDim,
+            child: CustomPaint(
+              painter: _LvMoodPainter(moodId: preset.id),
+            ),
+          ),
+          const SizedBox(width: 5),
+          Text(
+            preset.label,
+            style: TextStyle(
+              color: LvColors.charcoal,
+              fontSize: labelFont,
+              fontWeight: FontWeight.w800,
+              height: 1.12,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _LvMoodPainter extends CustomPainter {
+  const _LvMoodPainter({required this.moodId});
+
+  final String moodId;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final s = size.shortestSide;
+    final ink = Paint()
+      ..color = LvColors.charcoal
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = s * 0.065
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+
+    switch (moodId) {
+      case 'happy':
+        // Sunny smiling orb with joyful ^ ^ eyes, coral blush & crown spark rays
+        final rayPaint = Paint()
+          ..color = LvColors.coral
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = s * 0.055
+          ..strokeCap = StrokeCap.round;
+        canvas.drawLine(
+          Offset(s * 0.50, s * 0.11),
+          Offset(s * 0.50, s * 0.19),
+          rayPaint,
+        );
+        canvas.drawLine(
+          Offset(s * 0.24, s * 0.20),
+          Offset(s * 0.30, s * 0.26),
+          rayPaint,
+        );
+        canvas.drawLine(
+          Offset(s * 0.76, s * 0.20),
+          Offset(s * 0.70, s * 0.26),
+          rayPaint,
+        );
+
+        final faceCenter = Offset(s * 0.50, s * 0.56);
+        final faceRadius = s * 0.29;
+        canvas.drawCircle(
+          faceCenter,
+          faceRadius,
+          Paint()..color = const Color(0xFFFFDC52),
+        );
+        canvas.drawCircle(faceCenter, faceRadius, ink);
+
+        // Joyful squinting eyes (^ ^)
+        final eyeStroke = Paint()
+          ..color = LvColors.charcoal
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = s * 0.058
+          ..strokeCap = StrokeCap.round;
+        canvas.drawPath(
+          Path()
+            ..moveTo(s * 0.35, s * 0.53)
+            ..quadraticBezierTo(s * 0.40, s * 0.45, s * 0.45, s * 0.53),
+          eyeStroke,
+        );
+        canvas.drawPath(
+          Path()
+            ..moveTo(s * 0.55, s * 0.53)
+            ..quadraticBezierTo(s * 0.60, s * 0.45, s * 0.65, s * 0.53),
+          eyeStroke,
+        );
+        // Rosy blush ovals
+        final blush = Paint()..color = LvColors.coral.withValues(alpha: 0.75);
+        canvas.drawOval(
+          Rect.fromCenter(
+            center: Offset(s * 0.33, s * 0.61),
+            width: s * 0.11,
+            height: s * 0.065,
+          ),
+          blush,
+        );
+        canvas.drawOval(
+          Rect.fromCenter(
+            center: Offset(s * 0.67, s * 0.61),
+            width: s * 0.11,
+            height: s * 0.065,
+          ),
+          blush,
+        );
+        // Wide happy smile
+        canvas.drawPath(
+          Path()
+            ..moveTo(s * 0.41, s * 0.63)
+            ..quadraticBezierTo(s * 0.50, s * 0.75, s * 0.59, s * 0.63),
+          eyeStroke,
+        );
+        break;
+
+      case 'missing':
+        // Plump coral heart with tiny smiling face + floating lime mini-heart
+        final mainHeart = _buildHeartPath(Offset(s * 0.46, s * 0.56), s * 0.54);
+        canvas.drawPath(mainHeart, Paint()..color = LvColors.coral);
+        canvas.drawPath(mainHeart, ink);
+
+        // Cute white specular eyes & smile inside heart
+        canvas.drawCircle(
+          Offset(s * 0.38, s * 0.52),
+          s * 0.036,
+          Paint()..color = Colors.white,
+        );
+        canvas.drawCircle(
+          Offset(s * 0.54, s * 0.52),
+          s * 0.036,
+          Paint()..color = Colors.white,
+        );
+        canvas.drawPath(
+          Path()
+            ..moveTo(s * 0.41, s * 0.61)
+            ..quadraticBezierTo(s * 0.46, s * 0.67, s * 0.51, s * 0.61),
+          Paint()
+            ..color = Colors.white
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = s * 0.048
+            ..strokeCap = StrokeCap.round,
+        );
+
+        // Floating lime mini heart + sparkle
+        final miniHeart = _buildHeartPath(Offset(s * 0.76, s * 0.28), s * 0.22);
+        canvas.drawPath(miniHeart, Paint()..color = LvColors.limePrimary);
+        canvas.drawPath(miniHeart, ink..strokeWidth = s * 0.045);
+        _drawSparklePath(
+          canvas,
+          center: Offset(s * 0.22, s * 0.25),
+          radius: s * 0.09,
+          color: LvColors.coral,
+        );
+        break;
+
+      case 'working':
+        // Crisp thick-ink laptop with focus spark & lime status bar
+        _drawSparklePath(
+          canvas,
+          center: Offset(s * 0.76, s * 0.20),
+          radius: s * 0.095,
+          color: LvColors.limeDeep,
+        );
+        final screenOuter = RRect.fromRectAndRadius(
+          Rect.fromLTWH(s * 0.22, s * 0.26, s * 0.56, s * 0.39),
+          Radius.circular(s * 0.08),
+        );
+        canvas.drawRRect(screenOuter, Paint()..color = Colors.white);
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            Rect.fromLTWH(s * 0.28, s * 0.32, s * 0.44, s * 0.27),
+            Radius.circular(s * 0.04),
+          ),
+          Paint()..color = const Color(0xFF93C5FD),
+        );
+        // Code / progress lines inside screen
+        final linePaint = Paint()
+          ..color = LvColors.charcoal
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = s * 0.048
+          ..strokeCap = StrokeCap.round;
+        canvas.drawLine(
+          Offset(s * 0.34, s * 0.41),
+          Offset(s * 0.56, s * 0.41),
+          linePaint,
+        );
+        canvas.drawLine(
+          Offset(s * 0.34, s * 0.50),
+          Offset(s * 0.63, s * 0.50),
+          linePaint..color = LvColors.limePrimary,
+        );
+        canvas.drawRRect(screenOuter, ink);
+
+        // Laptop keyboard deck
+        final deck = RRect.fromRectAndRadius(
+          Rect.fromLTWH(s * 0.14, s * 0.66, s * 0.72, s * 0.12),
+          Radius.circular(s * 0.06),
+        );
+        canvas.drawRRect(deck, Paint()..color = LvColors.limePrimary);
+        canvas.drawRRect(deck, ink);
+        break;
+
+      case 'slacking':
+        // Playful smiling little fish ("摸鱼") gliding over gentle wave lines
+        final tail = Path()
+          ..moveTo(s * 0.64, s * 0.44)
+          ..lineTo(s * 0.84, s * 0.30)
+          ..lineTo(s * 0.84, s * 0.58)
+          ..close();
+        canvas.drawPath(tail, Paint()..color = LvColors.coral);
+        canvas.drawPath(tail, ink);
+
+        final fishBody = Rect.fromCenter(
+          center: Offset(s * 0.44, s * 0.44),
+          width: s * 0.50,
+          height: s * 0.34,
+        );
+        canvas.drawOval(fishBody, Paint()..color = LvColors.limePrimary);
+        canvas.drawOval(fishBody, ink);
+
+        // Cute eye & happy smile on fish
+        canvas.drawCircle(
+          Offset(s * 0.33, s * 0.40),
+          s * 0.038,
+          Paint()..color = LvColors.charcoal,
+        );
+        canvas.drawCircle(
+          Offset(s * 0.25, s * 0.24),
+          s * 0.042,
+          Paint()..color = const Color(0xFF60A5FA),
+        );
+
+        // Gentle aqua wave arcs below fish
+        final wavePaint = Paint()
+          ..color = const Color(0xFF3B82F6)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = s * 0.056
+          ..strokeCap = StrokeCap.round;
+        final wave = Path()
+          ..moveTo(s * 0.16, s * 0.74)
+          ..quadraticBezierTo(s * 0.32, s * 0.65, s * 0.48, s * 0.74)
+          ..quadraticBezierTo(s * 0.64, s * 0.83, s * 0.82, s * 0.73);
+        canvas.drawPath(wave, wavePaint);
+        break;
+
+      case 'sleepy':
+        // Cozy golden crescent moon resting on puffy white cloud + vector Z strokes
+        final moon = Path()
+          ..moveTo(s * 0.46, s * 0.17)
+          ..cubicTo(s * 0.24, s * 0.21, s * 0.19, s * 0.44, s * 0.32, s * 0.58)
+          ..cubicTo(s * 0.44, s * 0.70, s * 0.62, s * 0.64, s * 0.66, s * 0.52)
+          ..cubicTo(s * 0.52, s * 0.55, s * 0.41, s * 0.46, s * 0.41, s * 0.34)
+          ..cubicTo(s * 0.41, s * 0.26, s * 0.43, s * 0.21, s * 0.46, s * 0.17)
+          ..close();
+        canvas.drawPath(moon, Paint()..color = const Color(0xFFFFD15C));
+        canvas.drawPath(moon, ink);
+
+        // Puffy cloud cushion along bottom
+        final cloud = Path()
+          ..moveTo(s * 0.22, s * 0.78)
+          ..lineTo(s * 0.76, s * 0.78)
+          ..cubicTo(s * 0.86, s * 0.78, s * 0.86, s * 0.61, s * 0.74, s * 0.61)
+          ..cubicTo(s * 0.72, s * 0.50, s * 0.56, s * 0.49, s * 0.52, s * 0.58)
+          ..cubicTo(s * 0.44, s * 0.53, s * 0.31, s * 0.57, s * 0.30, s * 0.65)
+          ..cubicTo(s * 0.17, s * 0.64, s * 0.14, s * 0.78, s * 0.22, s * 0.78)
+          ..close();
+        canvas.drawPath(cloud, Paint()..color = Colors.white);
+        canvas.drawPath(cloud, ink);
+
+        // Crisp vector "Z" sleep stroke (pure Path, zero glyph/emoji)
+        final zPaint = Paint()
+          ..color = const Color(0xFF7C6CF6)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = s * 0.056
+          ..strokeCap = StrokeCap.round
+          ..strokeJoin = StrokeJoin.round;
+        final zPath = Path()
+          ..moveTo(s * 0.61, s * 0.22)
+          ..lineTo(s * 0.79, s * 0.22)
+          ..lineTo(s * 0.61, s * 0.40)
+          ..lineTo(s * 0.79, s * 0.40);
+        canvas.drawPath(zPath, zPaint);
+        break;
+
+      default: // 'eating'
+        // Charming round rice bowl ("干饭") with fluffy rice mound & chopsticks
+        final riceDome = Path()
+          ..moveTo(s * 0.23, s * 0.50)
+          ..cubicTo(s * 0.24, s * 0.28, s * 0.76, s * 0.28, s * 0.77, s * 0.50)
+          ..close();
+        canvas.drawPath(riceDome, Paint()..color = Colors.white);
+        canvas.drawPath(riceDome, ink);
+
+        // Twin angled chopsticks resting across the rice
+        final chopstickPaint = Paint()
+          ..color = const Color(0xFFD97706)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = s * 0.055
+          ..strokeCap = StrokeCap.round;
+        canvas.drawLine(
+          Offset(s * 0.42, s * 0.39),
+          Offset(s * 0.82, s * 0.18),
+          chopstickPaint,
+        );
+        canvas.drawLine(
+          Offset(s * 0.50, s * 0.45),
+          Offset(s * 0.86, s * 0.28),
+          chopstickPaint,
+        );
+
+        // Bowl body with warm coral stripe
+        final bowl = Path()
+          ..moveTo(s * 0.18, s * 0.50)
+          ..lineTo(s * 0.82, s * 0.50)
+          ..cubicTo(s * 0.80, s * 0.73, s * 0.68, s * 0.80, s * 0.50, s * 0.80)
+          ..cubicTo(s * 0.32, s * 0.80, s * 0.20, s * 0.73, s * 0.18, s * 0.50)
+          ..close();
+        canvas.drawPath(bowl, Paint()..color = LvColors.coral);
+        // Lime accent stripe across bowl rim
+        canvas.drawLine(
+          Offset(s * 0.23, s * 0.58),
+          Offset(s * 0.77, s * 0.58),
+          Paint()
+            ..color = LvColors.limePrimary
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = s * 0.065
+            ..strokeCap = StrokeCap.round,
+        );
+        canvas.drawPath(bowl, ink);
+        // Bowl base foot
+        canvas.drawLine(
+          Offset(s * 0.36, s * 0.82),
+          Offset(s * 0.64, s * 0.82),
+          ink,
+        );
+        break;
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _LvMoodPainter oldDelegate) =>
+      oldDelegate.moodId != moodId;
 }
 
 /// Watermark motifs for Phone Report metric cards.

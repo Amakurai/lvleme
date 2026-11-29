@@ -29,6 +29,26 @@ const Map<String, String> kQuickStickerLabels = {
   'hug': '隔空给你一个大大的抱抱',
 };
 
+/// Supported live couple mood badge identifiers.
+const List<String> kMoodIds = [
+  'happy',
+  'missing',
+  'working',
+  'slacking',
+  'sleepy',
+  'eating',
+];
+
+/// Friendly Chinese labels for each live couple mood identifier.
+const Map<String, String> kMoodLabels = {
+  'happy': '开心',
+  'missing': '想你啦',
+  'working': '搬砖中',
+  'slacking': '摸鱼中',
+  'sleepy': '犯困中',
+  'eating': '干饭中',
+};
+
 /// Returns the bundled asset path for an illustrated avatar key.
 String avatarAssetPath(String avatarKey) {
   final normalized =
@@ -171,6 +191,7 @@ class PartnerLiveState {
     this.avatarEmoji = '🥑',
     this.avatarKey = 'avatar_cat',
     this.avatarImageB64,
+    this.moodId,
     required this.point,
     required this.speedKmh,
     required this.motionMode,
@@ -195,6 +216,10 @@ class PartnerLiveState {
   /// Optional compressed JPEG avatar (<= 45KB), Base64-encoded and synced
   /// strictly inside AES-256-GCM encrypted events (never unencrypted in DB).
   final String? avatarImageB64;
+
+  /// Optional live mood badge identifier from [kMoodIds] (`happy`, `missing`,
+  /// `working`, `slacking`, `sleepy`, `eating`), synced inside E2EE events.
+  final String? moodId;
 
   final GeoPoint point; // Always canonical WGS-84
   final double speedKmh;
@@ -224,6 +249,8 @@ class PartnerLiveState {
     String? avatarKey,
     String? avatarImageB64,
     bool clearAvatarImage = false,
+    String? moodId,
+    bool clearMoodId = false,
     GeoPoint? point,
     double? speedKmh,
     MotionMode? motionMode,
@@ -245,6 +272,7 @@ class PartnerLiveState {
       avatarKey: avatarKey ?? this.avatarKey,
       avatarImageB64:
           clearAvatarImage ? null : (avatarImageB64 ?? this.avatarImageB64),
+      moodId: clearMoodId ? null : (moodId ?? this.moodId),
       point: point ?? this.point,
       speedKmh: speedKmh ?? this.speedKmh,
       motionMode: motionMode ?? this.motionMode,
@@ -276,6 +304,7 @@ class PartnerLiveState {
           'avatar_image_b64': avatarImageB64,
         if (avatarImageCleared) 'avatar_image_cleared': true,
         if (profileOnly) 'profile_only': true,
+        if (moodId != null && moodId!.isNotEmpty) 'mood_id': moodId,
         'lat': point.lat,
         'lng': point.lng,
         'speed_kmh': speedKmh,
@@ -298,12 +327,14 @@ class PartnerLiveState {
         ? rawKey
         : inferAvatarKeyFromEmoji(emoji);
     final rawPhoto = json['avatar_image_b64'] as String?;
+    final rawMood = json['mood_id'] as String?;
     return PartnerLiveState(
       userId: json['user_id'] as String? ?? 'partner',
       nickname: json['nickname'] as String? ?? '另一半',
       avatarEmoji: emoji,
       avatarKey: resolvedKey,
       avatarImageB64: (rawPhoto != null && rawPhoto.isNotEmpty) ? rawPhoto : null,
+      moodId: (rawMood != null && kMoodIds.contains(rawMood)) ? rawMood : null,
       point: GeoPoint(
         (json['lat'] as num?)?.toDouble() ?? 0.0,
         (json['lng'] as num?)?.toDouble() ?? 0.0,
@@ -340,6 +371,22 @@ class GeofencePlace {
   final String category; // 'home' | 'company' | 'school' | 'park' | 'cafe' | 'custom'
   final GeoPoint center; // WGS-84
   final double radiusMeters;
+
+  GeofencePlace copyWith({
+    String? id,
+    String? name,
+    String? category,
+    GeoPoint? center,
+    double? radiusMeters,
+  }) {
+    return GeofencePlace(
+      id: id ?? this.id,
+      name: name ?? this.name,
+      category: category ?? this.category,
+      center: center ?? this.center,
+      radiusMeters: radiusMeters ?? this.radiusMeters,
+    );
+  }
 
   Map<String, dynamic> toJson() => {
         'id': id,
@@ -396,6 +443,8 @@ class TimelineItem {
     this.metadata = const {},
     this.isE2eeVerified = true,
     this.imageB64,
+    this.audioB64,
+    this.audioDurationSec,
     this.stickerId,
     this.linkedPlace,
     this.linkedTabIndex,
@@ -415,6 +464,12 @@ class TimelineItem {
   /// Optional compressed encrypted photo (<= 160KB), Base64-encoded.
   final String? imageB64;
 
+  /// Optional compressed encrypted AAC voice message (<= 150KB), Base64-encoded.
+  final String? audioB64;
+
+  /// Optional voice message duration in seconds.
+  final int? audioDurationSec;
+
   /// Optional cute poke / care sticker identifier (`miss_you`, `drink_water`,
   /// `good_night`, `safe_home`, `hug`).
   final String? stickerId;
@@ -427,6 +482,7 @@ class TimelineItem {
   final int? linkedTabIndex;
 
   bool get hasImage => imageB64 != null && imageB64!.isNotEmpty;
+  bool get hasAudio => audioB64 != null && audioB64!.isNotEmpty;
   bool get hasSticker => stickerId != null && stickerId!.isNotEmpty;
   bool get hasDeepLink =>
       linkedTabIndex != null || (linkedPlace != null && linkedPlace!.isNotEmpty);
@@ -443,6 +499,8 @@ class TimelineItem {
     Map<String, dynamic>? metadata,
     bool? isE2eeVerified,
     String? imageB64,
+    String? audioB64,
+    int? audioDurationSec,
     String? stickerId,
     String? linkedPlace,
     int? linkedTabIndex,
@@ -459,6 +517,8 @@ class TimelineItem {
       metadata: metadata ?? this.metadata,
       isE2eeVerified: isE2eeVerified ?? this.isE2eeVerified,
       imageB64: imageB64 ?? this.imageB64,
+      audioB64: audioB64 ?? this.audioB64,
+      audioDurationSec: audioDurationSec ?? this.audioDurationSec,
       stickerId: stickerId ?? this.stickerId,
       linkedPlace: linkedPlace ?? this.linkedPlace,
       linkedTabIndex: linkedTabIndex ?? this.linkedTabIndex,
@@ -475,6 +535,8 @@ class TimelineItem {
         'sub_label': subLabel,
         'metadata': metadata,
         if (imageB64 != null && imageB64!.isNotEmpty) 'image_b64': imageB64,
+        if (audioB64 != null && audioB64!.isNotEmpty) 'audio_b64': audioB64,
+        if (audioDurationSec != null) 'audio_duration_sec': audioDurationSec,
         if (stickerId != null && stickerId!.isNotEmpty) 'sticker_id': stickerId,
         if (linkedPlace != null && linkedPlace!.isNotEmpty)
           'linked_place': linkedPlace,
@@ -488,6 +550,7 @@ class TimelineItem {
     final sender = json['sender_id'] as String? ?? '';
     final reportName = json['report_type'] as String?;
     final rawImage = json['image_b64'] as String?;
+    final rawAudio = json['audio_b64'] as String?;
     final rawSticker = json['sticker_id'] as String?;
     final rawPlace = json['linked_place'] as String?;
     return TimelineItem(
@@ -514,6 +577,8 @@ class TimelineItem {
         (json['metadata'] as Map?) ?? const {},
       ),
       imageB64: (rawImage != null && rawImage.isNotEmpty) ? rawImage : null,
+      audioB64: (rawAudio != null && rawAudio.isNotEmpty) ? rawAudio : null,
+      audioDurationSec: (json['audio_duration_sec'] as num?)?.toInt(),
       stickerId:
           (rawSticker != null && rawSticker.isNotEmpty) ? rawSticker : null,
       linkedPlace:
@@ -875,6 +940,109 @@ class EmergencyAlert {
       );
 }
 
+/// Local gentle care reminder preferences (hydration & bedtime check-ins).
+class CareReminderConfig {
+  const CareReminderConfig({
+    this.waterEnabled = false,
+    this.bedtimeEnabled = false,
+    this.bedtimeHour = 23,
+    this.bedtimeMinute = 30,
+  });
+
+  final bool waterEnabled;
+  final bool bedtimeEnabled;
+  final int bedtimeHour;
+  final int bedtimeMinute;
+
+  String get formattedBedtime =>
+      '${bedtimeHour.toString().padLeft(2, '0')}:${bedtimeMinute.toString().padLeft(2, '0')}';
+
+  CareReminderConfig copyWith({
+    bool? waterEnabled,
+    bool? bedtimeEnabled,
+    int? bedtimeHour,
+    int? bedtimeMinute,
+  }) {
+    return CareReminderConfig(
+      waterEnabled: waterEnabled ?? this.waterEnabled,
+      bedtimeEnabled: bedtimeEnabled ?? this.bedtimeEnabled,
+      bedtimeHour: (bedtimeHour ?? this.bedtimeHour).clamp(0, 23),
+      bedtimeMinute: (bedtimeMinute ?? this.bedtimeMinute).clamp(0, 59),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'water_enabled': waterEnabled,
+        'bedtime_enabled': bedtimeEnabled,
+        'bedtime_hour': bedtimeHour,
+        'bedtime_minute': bedtimeMinute,
+      };
+
+  factory CareReminderConfig.fromJson(Map<String, dynamic> json) =>
+      CareReminderConfig(
+        waterEnabled: json['water_enabled'] as bool? ?? false,
+        bedtimeEnabled: json['bedtime_enabled'] as bool? ?? false,
+        bedtimeHour:
+            ((json['bedtime_hour'] as num?)?.toInt() ?? 23).clamp(0, 23),
+        bedtimeMinute:
+            ((json['bedtime_minute'] as num?)?.toInt() ?? 30).clamp(0, 59),
+      );
+}
+
+/// Single day's summary point for the 7-day screen-time & unlock trend chart.
+class DailyTrendPoint {
+  const DailyTrendPoint({
+    required this.dayKey,
+    required this.shortLabel,
+    required this.screenTimeMinutes,
+    required this.unlockCount,
+  });
+
+  final String dayKey;
+  final String shortLabel;
+  final int screenTimeMinutes;
+  final int unlockCount;
+
+  double get screenTimeHours => screenTimeMinutes / 60.0;
+}
+
+/// Aggregated frequently visited place metric computed via [StayClusterer].
+class FrequentPlaceStat {
+  const FrequentPlaceStat({
+    required this.placeLabel,
+    required this.category,
+    required this.totalMinutes,
+    required this.visitCount,
+  });
+
+  final String placeLabel;
+  final String category; // 'home' | 'company' | 'school' | 'park' | 'cafe' | 'custom'
+  final int totalMinutes;
+  final int visitCount;
+
+  String get formattedTotalDuration {
+    if (totalMinutes < 60) return '$totalMinutes分钟';
+    final h = totalMinutes ~/ 60;
+    final m = totalMinutes % 60;
+    return m == 0 ? '$h小时' : '$h小时$m分';
+  }
+}
+
+/// Sleep rhythm summary derived from late-night unlocks & morning first activity.
+class SleepRhythmSummary {
+  const SleepRhythmSummary({
+    required this.lastNightActiveLabel,
+    required this.morningFirstUnlockLabel,
+    required this.isLateNight,
+    required this.sleepQualityNote,
+  });
+
+  final String lastNightActiveLabel;
+  final String morningFirstUnlockLabel;
+  final bool isLateNight;
+  final String sleepQualityNote;
+}
+
 class CoupleSession {
   const CoupleSession({
     required this.coupleId,
@@ -890,6 +1058,8 @@ class CoupleSession {
     this.sharePhoneReport = true,
     this.shareAutoReport = true,
     this.mapEngine = MapEngineType.amap,
+    this.anniversaryDate,
+    this.careReminders = const CareReminderConfig(),
   });
 
   final String coupleId;
@@ -905,6 +1075,8 @@ class CoupleSession {
   final bool sharePhoneReport;
   final bool shareAutoReport;
   final MapEngineType mapEngine;
+  final DateTime? anniversaryDate;
+  final CareReminderConfig careReminders;
 
   CoupleSession copyWith({
     String? coupleId,
@@ -920,6 +1092,9 @@ class CoupleSession {
     bool? sharePhoneReport,
     bool? shareAutoReport,
     MapEngineType? mapEngine,
+    DateTime? anniversaryDate,
+    bool clearAnniversaryDate = false,
+    CareReminderConfig? careReminders,
   }) {
     return CoupleSession(
       coupleId: coupleId ?? this.coupleId,
@@ -935,6 +1110,10 @@ class CoupleSession {
       sharePhoneReport: sharePhoneReport ?? this.sharePhoneReport,
       shareAutoReport: shareAutoReport ?? this.shareAutoReport,
       mapEngine: mapEngine ?? this.mapEngine,
+      anniversaryDate: clearAnniversaryDate
+          ? null
+          : (anniversaryDate ?? this.anniversaryDate),
+      careReminders: careReminders ?? this.careReminders,
     );
   }
 }

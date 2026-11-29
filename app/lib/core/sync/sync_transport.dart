@@ -57,6 +57,8 @@ class PartnerProfileSync {
     this.avatarImageB64,
     this.avatarImageCleared = false,
     this.deviceModel,
+    this.moodId,
+    this.anniversaryDate,
   });
 
   final String? nickname;
@@ -65,6 +67,8 @@ class PartnerProfileSync {
   final String? avatarImageB64;
   final bool avatarImageCleared;
   final String? deviceModel;
+  final String? moodId;
+  final DateTime? anniversaryDate;
 }
 
 /// Historical data restored from the encrypted relay when launching the app.
@@ -265,7 +269,12 @@ class DemoE2eeSyncTransport implements SyncTransport {
     if (category == 'chat') {
       final stickerId = payload['sticker_id'] as String?;
       final hasImage = (payload['image_b64'] as String?)?.isNotEmpty ?? false;
-      final replyText = _demoReplyFor(stickerId: stickerId, hasImage: hasImage);
+      final hasAudio = (payload['audio_b64'] as String?)?.isNotEmpty ?? false;
+      final replyText = _demoReplyFor(
+        stickerId: stickerId,
+        hasImage: hasImage,
+        hasAudio: hasAudio,
+      );
 
       _typingCtrl.add(true);
       Future<void>.delayed(const Duration(milliseconds: 1100), () async {
@@ -285,7 +294,14 @@ class DemoE2eeSyncTransport implements SyncTransport {
     }
   }
 
-  String _demoReplyFor({String? stickerId, required bool hasImage}) {
+  String _demoReplyFor({
+    String? stickerId,
+    required bool hasImage,
+    required bool hasAudio,
+  }) {
+    if (hasAudio) {
+      return '听完你的加密语音啦，声音好好听，忙完马上来找你～';
+    }
     if (hasImage) {
       return '收到你的加密照片啦，清晰度超棒！';
     }
@@ -777,6 +793,8 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
     String? newestPartnerEmoji;
     String? newestPartnerAvatarB64;
     String? newestPartnerDeviceModel;
+    String? newestPartnerMoodId;
+    DateTime? newestAnniversaryDate;
     bool avatarStateResolved = false;
     bool avatarExplicitlyCleared = false;
 
@@ -810,7 +828,7 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
           final isProfileOnly =
               category == 'profile_sync' || decrypted['profile_only'] == true;
 
-          // Capture the newest encrypted profile/avatar metadata from partner
+          // Capture the newest encrypted profile/avatar/mood metadata from partner
           newestPartnerNickname ??= decrypted['nickname'] as String?;
           newestPartnerEmoji ??= decrypted['avatar_emoji'] as String?;
           newestPartnerDeviceModel ??= decrypted['device_model'] as String?;
@@ -819,6 +837,25 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
               rawKey != null &&
               kDefaultAvatarKeys.contains(rawKey)) {
             newestPartnerAvatarKey = rawKey;
+          }
+          final rawMood = decrypted['mood_id'] as String?;
+          if (newestPartnerMoodId == null &&
+              rawMood != null &&
+              kMoodIds.contains(rawMood)) {
+            newestPartnerMoodId = rawMood;
+          }
+          final rawAnniv = decrypted['anniversary_date'] as String?;
+          if (newestAnniversaryDate == null &&
+              rawAnniv != null &&
+              rawAnniv.isNotEmpty) {
+            final parsedAnniv = DateTime.tryParse(rawAnniv);
+            if (parsedAnniv != null) {
+              newestAnniversaryDate = DateTime(
+                parsedAnniv.year,
+                parsedAnniv.month,
+                parsedAnniv.day,
+              );
+            }
           }
           if (!avatarStateResolved) {
             if (decrypted['avatar_image_cleared'] == true) {
@@ -864,7 +901,7 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
       }
     }
 
-    // Merge newest encrypted avatar photo / profile fields onto latestLoc
+    // Merge newest encrypted avatar photo / profile / mood fields onto latestLoc
     if (latestLoc != null) {
       latestLoc = latestLoc.copyWith(
         nickname: newestPartnerNickname ?? latestLoc.nickname,
@@ -874,12 +911,15 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
             ? null
             : (newestPartnerAvatarB64 ?? latestLoc.avatarImageB64),
         clearAvatarImage: avatarExplicitlyCleared,
+        moodId: newestPartnerMoodId ?? latestLoc.moodId,
       );
     }
 
     final hasProfileSync = newestPartnerNickname != null ||
         newestPartnerAvatarKey != null ||
         newestPartnerAvatarB64 != null ||
+        newestPartnerMoodId != null ||
+        newestAnniversaryDate != null ||
         avatarExplicitlyCleared;
     final profileSync = hasProfileSync
         ? PartnerProfileSync(
@@ -890,6 +930,8 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
                 avatarExplicitlyCleared ? null : newestPartnerAvatarB64,
             avatarImageCleared: avatarExplicitlyCleared,
             deviceModel: newestPartnerDeviceModel,
+            moodId: newestPartnerMoodId,
+            anniversaryDate: newestAnniversaryDate,
           )
         : null;
 

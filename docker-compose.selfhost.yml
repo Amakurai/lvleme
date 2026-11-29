@@ -1,0 +1,32 @@
+# 绿了么 (LvLeMe) — 零成本云端 / 自托管迁移说明
+#
+# 默认推荐直接使用 Supabase 免费云托管起步（0 服务器成本 + E2EE 零信任）。
+# 当你需要将后端完全迁回私人 VPS 或家庭 NAS 时，因为客户端通过 `SUPABASE_URL`
+# 与 `SyncTransport` 完全解耦，只需将官方 Supabase Docker 栈跑起来，
+# 挂载本仓库的 `./supabase/migrations` 即可无缝切换！
+#
+# 官方自托管快速指引：
+#   git clone --depth 1 https://github.com/supabase/supabase
+#   cd supabase/docker
+#   cp .env.example .env   # 修改 POSTGRES_PASSWORD / JWT_SECRET / ANON_KEY
+#   docker compose up -d
+#
+# 下方提供一个最简本地 PostgreSQL 验证栈（可用于本地验证 SQL 迁移与 RLS 策略）：
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: lvleme-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: lvleme_dev_password
+      POSTGRES_DB: lvleme
+    ports:
+      - "54322:5432"
+    volumes:
+      - lvleme_pgdata:/var/lib/postgresql/data
+      - ./supabase/migrations:/docker-entrypoint-initdb.d:ro
+
+volumes:
+  lvleme_pgdata:

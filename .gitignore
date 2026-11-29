@@ -1,0 +1,41 @@
+# OS & IDE
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.iml
+
+# Local agent & maintainer notes (strictly local, never commit)
+agent.md
+AGENTS.md
+
+# Environment secrets
+.env
+.env.local
+*.jks
+*.keystore
+key.properties
+GoogleService-Info.plist
+google-services.json
+
+# Flutter / Dart
+app/.dart_tool/
+app/.flutter-plugins
+app/.flutter-plugins-dependencies
+app/.packages
+app/build/
+app/coverage/
+app/ios/Pods/
+app/ios/.symlinks/
+app/android/.gradle/
+app/android/local.properties
+app/android/captures/
+app/android/gradlew
+app/android/gradlew.bat
+
+# Built release artifacts (distributed via GitHub Releases, not git history)
+dist/
+
+# Supabase local
+supabase/.temp/
+supabase/.branches/

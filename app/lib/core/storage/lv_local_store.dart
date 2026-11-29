@@ -1,0 +1,326 @@
+import 'dart:convert';
+
+import 'package:shared_preferences/shared_preferences.dart';
+
+import '../geo/stay_clusterer.dart';
+import '../models/lv_models.dart';
+
+/// Persists non-secret local state via [SharedPreferences] JSON so restarting
+/// the app NEVER wipes today's footprints, network switch intervals, unlock
+/// count, geofences, user profile (including local avatar photo), or wizard state.
+///
+/// Supports `inMemoryOnly: true` and graceful in-memory fallback for headless
+/// unit/widget tests where platform channels are unavailable.
+class LvLocalStore {
+  LvLocalStore({this.inMemoryOnly = false});
+
+  final bool inMemoryOnly;
+  final Map<String, Object> _memory = {};
+  final StayClusterer _clusterer = const StayClusterer();
+  bool _prefsUnavailable = false;
+
+  static const _kUserProfile = 'lv_local_user_profile_v1';
+  static const _kGeofences = 'lv_local_geofences_v1';
+  static const _kDailyReports = 'lv_local_daily_reports_v1';
+  static const _kPermWizardDismissed = 'lv_local_perm_wizard_dismissed_v1';
+  static const _kMapEngine = 'lv_local_map_engine_v1';
+
+  static const int _maxTrackPointsPerDay = 360;
+  static const int _maxNetworkIntervalsPerDay = 120;
+
+  Future<SharedPreferences?> _getPrefs() async {
+    if (inMemoryOnly || _prefsUnavailable) return null;
+    try {
+      return await SharedPreferences.getInstance()
+          .timeout(const Duration(seconds: 2));
+    } catch (_) {
+      _prefsUnavailable = true;
+      return null;
+    }
+  }
+
+  Future<String?> _readString(String key) async {
+    final prefs = await _getPrefs();
+    if (prefs == null) return _memory[key] as String?;
+    try {
+      final val = prefs.getString(key);
+      if (val != null) {
+        _memory[key] = val;
+        return val;
+      }
+      return _memory[key] as String?;
+    } catch (_) {
+      return _memory[key] as String?;
+    }
+  }
+
+  Future<void> _writeString(String key, String value) async {
+    _memory[key] = value;
+    final prefs = await _getPrefs();
+    if (prefs == null) return;
+    try {
+      await prefs.setString(key, value);
+    } catch (_) {
+      // Keep in-memory fallback when platform SharedPreferences is unavailable.
+    }
+  }
+
+  Future<bool?> _readBool(String key) async {
+    final prefs = await _getPrefs();
+    if (prefs == null) return _memory[key] as bool?;
+    try {
+      final val = prefs.getBool(key);
+      if (val != null) {
+        _memory[key] = val;
+        return val;
+      }
+      return _memory[key] as bool?;
+    } catch (_) {
+      return _memory[key] as bool?;
+    }
+  }
+
+  Future<void> _writeBool(String key, bool value) async {
+    _memory[key] = value;
+    final prefs = await _getPrefs();
+    if (prefs == null) return;
+    try {
+      await prefs.setBool(key, value);
+    } catch (_) {}
+  }
+
+  Future<void> _remove(String key) async {
+    _memory.remove(key);
+    final prefs = await _getPrefs();
+    if (prefs == null) return;
+    try {
+      await prefs.remove(key);
+    } catch (_) {}
+  }
+
+  // ---------------------------------------------------------------------------
+  // User Profile (nickname, avatarKey, avatarEmoji, avatarImageB64)
+  // ---------------------------------------------------------------------------
+
+  Future<LocalUserProfile?> loadUserProfile() async {
+    final raw = await _readString(_kUserProfile);
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic>) {
+        return LocalUserProfile.fromJson(decoded);
+      }
+      if (decoded is Map) {
+        return LocalUserProfile.fromJson(Map<String, dynamic>.from(decoded));
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<void> saveUserProfile(LocalUserProfile profile) async {
+    await _writeString(_kUserProfile, jsonEncode(profile.toJson()));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Geofences
+  // ---------------------------------------------------------------------------
+
+  Future<List<GeofencePlace>?> loadGeofences() async {
+    final raw = await _readString(_kGeofences);
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        return decoded
+            .whereType<Map>()
+            .map((e) => GeofencePlace.fromJson(Map<String, dynamic>.from(e)))
+            .toList();
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<void> saveGeofences(List<GeofencePlace> geofences) async {
+    final encoded = jsonEncode(geofences.map((e) => e.toJson()).toList());
+    await _writeString(_kGeofences, encoded);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Daily Reports (track points, network switch intervals, unlock count, usage)
+  // ---------------------------------------------------------------------------
+
+  Future<Map<String, DailyPhoneReport>> loadDailyReports({
+    int maxDays = 7,
+  }) async {
+    final raw = await _readString(_kDailyReports);
+    if (raw == null || raw.isEmpty) return {};
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return {};
+      final result = <String, DailyPhoneReport>{};
+      for (final entry in decoded.entries) {
+        final key = entry.key.toString();
+        final value = entry.value;
+        if (value is Map) {
+          try {
+            result[key] =
+                DailyPhoneReport.fromJson(Map<String, dynamic>.from(value));
+          } catch (_) {
+            // Skip malformed single-day record without losing other days.
+          }
+        }
+      }
+      return _pruneOldDays(result, maxDays: maxDays);
+    } catch (_) {
+      return {};
+    }
+  }
+
+  Future<DailyPhoneReport?> loadDailyReport(String dayKey) async {
+    final all = await loadDailyReports();
+    return all[dayKey];
+  }
+
+  Future<void> saveDailyReport(
+    DailyPhoneReport report, {
+    int maxDays = 7,
+  }) async {
+    final all = await loadDailyReports(maxDays: maxDays);
+    all[report.dayKey] = _compactReport(report);
+    final pruned = _pruneOldDays(all, maxDays: maxDays);
+    final jsonMap = {
+      for (final entry in pruned.entries) entry.key: entry.value.toJson(),
+    };
+    await _writeString(_kDailyReports, jsonEncode(jsonMap));
+  }
+
+  Future<void> saveAllDailyReports(
+    Map<String, DailyPhoneReport> reports, {
+    int maxDays = 7,
+  }) async {
+    final compacted = {
+      for (final entry in reports.entries)
+        entry.key: _compactReport(entry.value),
+    };
+    final pruned = _pruneOldDays(compacted, maxDays: maxDays);
+    final jsonMap = {
+      for (final entry in pruned.entries) entry.key: entry.value.toJson(),
+    };
+    await _writeString(_kDailyReports, jsonEncode(jsonMap));
+  }
+
+  Future<List<TrackPoint>> loadTodayTrackPoints(String dayKey) async {
+    final report = await loadDailyReport(dayKey);
+    return report?.trackPoints ?? const [];
+  }
+
+  Future<void> saveTodayTrackPoints(
+    String dayKey,
+    List<TrackPoint> points,
+  ) async {
+    final existing =
+        await loadDailyReport(dayKey) ?? DailyPhoneReport.empty(dayKey);
+    await saveDailyReport(existing.copyWith(trackPoints: points));
+  }
+
+  Future<List<NetworkInterval>> loadTodayNetworkIntervals(String dayKey) async {
+    final report = await loadDailyReport(dayKey);
+    return report?.networkIntervals ?? const [];
+  }
+
+  Future<void> saveTodayNetworkIntervals(
+    String dayKey,
+    List<NetworkInterval> intervals,
+  ) async {
+    final existing =
+        await loadDailyReport(dayKey) ?? DailyPhoneReport.empty(dayKey);
+    await saveDailyReport(existing.copyWith(networkIntervals: intervals));
+  }
+
+  Future<int> loadTodayUnlockCount(String dayKey) async {
+    final report = await loadDailyReport(dayKey);
+    return report?.unlockCount ?? 0;
+  }
+
+  Future<void> saveTodayUnlockCount(
+    String dayKey,
+    int unlockCount, {
+    DateTime? lastUnlockAt,
+  }) async {
+    final existing =
+        await loadDailyReport(dayKey) ?? DailyPhoneReport.empty(dayKey);
+    await saveDailyReport(
+      existing.copyWith(
+        unlockCount: unlockCount,
+        lastUnlockAt: lastUnlockAt ?? existing.lastUnlockAt,
+      ),
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Permission Wizard Dismissed Flag & Map Engine Preference
+  // ---------------------------------------------------------------------------
+
+  Future<bool> isPermissionWizardDismissed() async {
+    return (await _readBool(_kPermWizardDismissed)) ?? false;
+  }
+
+  Future<void> setPermissionWizardDismissed(bool dismissed) async {
+    await _writeBool(_kPermWizardDismissed, dismissed);
+  }
+
+  Future<MapEngineType?> loadMapEngine() async {
+    final raw = await _readString(_kMapEngine);
+    if (raw == null || raw.isEmpty) return null;
+    for (final engine in MapEngineType.values) {
+      if (engine.name == raw) return engine;
+    }
+    return null;
+  }
+
+  Future<void> saveMapEngine(MapEngineType engine) async {
+    await _writeString(_kMapEngine, engine.name);
+  }
+
+  Future<void> clearDailyData() async {
+    await _remove(_kDailyReports);
+  }
+
+  DailyPhoneReport _compactReport(DailyPhoneReport report) {
+    var points = report.trackPoints;
+    if (points.length > _maxTrackPointsPerDay) {
+      points = _clusterer.simplifyTrack(points, toleranceMeters: 15.0);
+      if (points.length > _maxTrackPointsPerDay) {
+        final step = (points.length - 1) / (_maxTrackPointsPerDay - 1);
+        points = List.generate(
+          _maxTrackPointsPerDay,
+          (i) => points[(i * step).round().clamp(0, points.length - 1)],
+        );
+      }
+    }
+
+    var intervals = report.networkIntervals;
+    if (intervals.length > _maxNetworkIntervalsPerDay) {
+      intervals = intervals.sublist(
+        intervals.length - _maxNetworkIntervalsPerDay,
+      );
+    }
+
+    return report.copyWith(
+      trackPoints: points,
+      networkIntervals: intervals,
+    );
+  }
+
+  Map<String, DailyPhoneReport> _pruneOldDays(
+    Map<String, DailyPhoneReport> source, {
+    required int maxDays,
+  }) {
+    if (source.length <= maxDays) return source;
+    final sortedKeys = source.keys.toList()..sort();
+    final keepKeys = sortedKeys.sublist(sortedKeys.length - maxDays);
+    return {
+      for (final k in keepKeys) k: source[k]!,
+    };
+  }
+}

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Branded launch splash for LvLeMe: clean warm lime tint + centered emblem -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <gradient
+                android:type="linear"
+                android:angle="270"
+                android:startColor="#EBFDD0"
+                android:centerColor="#F4FCEB"
+                android:endColor="#F6F7F2" />
+        </shape>
+    </item>
+    <item>
+        <bitmap
+            android:gravity="center"
+            android:src="@mipmap/ic_launcher_splash" />
+    </item>
+</layer-list>

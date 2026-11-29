@@ -1,0 +1,21 @@
+# Supabase project configuration for 绿了么 (LvLeMe)
+project_id = "lvleme"
+
+[api]
+enabled = true
+port = 54321
+schemas = ["public"]
+extra_search_path = ["public"]
+max_rows = 1000
+
+[db]
+port = 54322
+major_version = 16
+
+[realtime]
+enabled = true
+
+[auth]
+enabled = true
+enable_signup = true
+enable_anonymous_sign_ins = true

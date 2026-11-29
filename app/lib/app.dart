@@ -1,0 +1,342 @@
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
+
+import 'core/models/lv_models.dart';
+import 'core/state/lv_app_controller.dart';
+import 'core/theme/lv_theme.dart';
+import 'features/auth_pairing/onboarding_pairing_screen.dart';
+import 'features/auth_pairing/permission_wizard_screen.dart';
+import 'features/auto_report/auto_report_chat_screen.dart';
+import 'features/emergency/emergency_overlay_screen.dart';
+import 'features/footprints/footprints_screen.dart';
+import 'features/map_live/live_map_screen.dart';
+import 'features/phone_report/phone_report_screen.dart';
+import 'features/settings/settings_screen.dart';
+
+/// Root MaterialApp widget for 「绿了么 (LvLeMe)」.
+class LvLeMeApp extends StatelessWidget {
+  const LvLeMeApp({super.key, this.enableNetworkTiles = true});
+
+  final bool enableNetworkTiles;
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: '绿了么 LvLeMe',
+      debugShowCheckedModeBanner: false,
+      theme: LvTheme.lightTheme,
+      home: LvHomeShell(enableNetworkTiles: enableNetworkTiles),
+    );
+  }
+}
+
+class LvHomeShell extends ConsumerStatefulWidget {
+  const LvHomeShell({super.key, this.enableNetworkTiles = true});
+
+  final bool enableNetworkTiles;
+
+  @override
+  ConsumerState<LvHomeShell> createState() => _LvHomeShellState();
+}
+
+class _LvHomeShellState extends ConsumerState<LvHomeShell> {
+  int _tabIndex = 0;
+
+  void _selectTab(int idx) {
+    if (idx < 0 || idx > 3) return;
+    setState(() => _tabIndex = idx);
+    ref.read(lvAppProvider.notifier).setActiveTabIndex(idx);
+  }
+
+  void _openSettings() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(builder: (_) => const SettingsScreen()),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // Deep-link cross-tab navigation (e.g. tapping an auto-report card in Chat)
+    ref.listen<LvAppState>(lvAppProvider, (previous, next) {
+      final targetTab = next.pendingTabIndex;
+      if (targetTab != null && targetTab >= 0 && targetTab < 4) {
+        if (_tabIndex != targetTab) {
+          setState(() => _tabIndex = targetTab);
+        }
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) {
+            final notifier = ref.read(lvAppProvider.notifier);
+            notifier.setActiveTabIndex(targetTab);
+            notifier.clearPendingNavigation();
+          }
+        });
+      }
+    });
+
+    final app = ref.watch(lvAppProvider);
+
+    // When connected to a live Supabase backend before pairing completes,
+    // show the dedicated mutual-pairing onboarding flow.
+    if (!app.session.isDemoMode &&
+        app.session.status == PairingStatus.unpaired) {
+      return const OnboardingPairingScreen();
+    }
+
+    final unreadReportCount = app.unreadTimelineCount;
+
+    final pages = [
+      TickerMode(
+        enabled: _tabIndex == 0,
+        child: LiveMapScreen(
+          enableNetworkTiles: widget.enableNetworkTiles,
+          onOpenChat: () => _selectTab(1),
+          onOpenSettings: _openSettings,
+        ),
+      ),
+      const AutoReportChatScreen(),
+      FootprintsScreen(enableNetworkTiles: widget.enableNetworkTiles),
+      const PhoneReportScreen(),
+    ];
+
+    return Stack(
+      children: [
+        Scaffold(
+          backgroundColor: LvColors.surfaceBg,
+          body: IndexedStack(
+            index: _tabIndex,
+            children: pages,
+          ),
+          bottomNavigationBar: _FloatingPillDock(
+            selectedIndex: _tabIndex,
+            unreadReportCount: unreadReportCount,
+            onSelect: _selectTab,
+          ),
+        ),
+
+        // Post-pairing one-tap permission health wizard (real cloud mode)
+        if (!app.session.isDemoMode &&
+            app.session.status == PairingStatus.active &&
+            app.needsPermissionWizard)
+          const Positioned.fill(
+            child: PermissionWizardScreen(isModal: true),
+          ),
+
+        // Full-screen emergency takeover whenever an incoming alert arrives
+        if (app.activeEmergency != null)
+          Positioned.fill(
+            child: EmergencyOverlayScreen(
+              alert: app.activeEmergency!,
+              partnerAvatarEmoji: app.partnerState.avatarEmoji,
+              partnerAvatarKey: app.partnerState.avatarKey,
+              partnerAvatarImageB64: app.partnerState.avatarImageB64,
+              onAcknowledge: () =>
+                  ref.read(lvAppProvider.notifier).acknowledgeEmergency(),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+class _DockDestination {
+  const _DockDestination({
+    required this.label,
+    required this.icon,
+    required this.selectedIcon,
+  });
+
+  final String label;
+  final IconData icon;
+  final IconData selectedIcon;
+}
+
+class _FloatingPillDock extends StatelessWidget {
+  const _FloatingPillDock({
+    required this.selectedIndex,
+    required this.unreadReportCount,
+    required this.onSelect,
+  });
+
+  final int selectedIndex;
+  final int unreadReportCount;
+  final ValueChanged<int> onSelect;
+
+  static const _destinations = [
+    _DockDestination(
+      label: '定位',
+      icon: Icons.location_on_outlined,
+      selectedIcon: Icons.location_on_rounded,
+    ),
+    _DockDestination(
+      label: '报备',
+      icon: Icons.chat_bubble_outline_rounded,
+      selectedIcon: Icons.chat_bubble_rounded,
+    ),
+    _DockDestination(
+      label: '足迹',
+      icon: Icons.route_outlined,
+      selectedIcon: Icons.route_rounded,
+    ),
+    _DockDestination(
+      label: '手机报告',
+      icon: Icons.phone_android_outlined,
+      selectedIcon: Icons.phone_android_rounded,
+    ),
+  ];
+
+  @override
+  Widget build(BuildContext context) {
+    return ColoredBox(
+      color: LvColors.surfaceBg,
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 6, 16, 10),
+          child: Container(
+            height: 62,
+            padding: const EdgeInsets.all(5),
+            decoration: BoxDecoration(
+              color: Colors.white.withValues(alpha: 0.96),
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(
+                color: LvColors.cardBorder,
+                width: 1,
+              ),
+              boxShadow: [
+                BoxShadow(
+                  color: LvColors.charcoal.withValues(alpha: 0.08),
+                  blurRadius: 18,
+                  offset: const Offset(0, 6),
+                ),
+                BoxShadow(
+                  color: LvColors.charcoal.withValues(alpha: 0.03),
+                  blurRadius: 3,
+                  offset: const Offset(0, 1),
+                ),
+              ],
+            ),
+            child: Row(
+              children: [
+                for (var i = 0; i < _destinations.length; i++)
+                  Expanded(
+                    child: _FloatingDockItem(
+                      destination: _destinations[i],
+                      selected: selectedIndex == i,
+                      unreadCount: i == 1 ? unreadReportCount : 0,
+                      onTap: () => onSelect(i),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _FloatingDockItem extends StatelessWidget {
+  const _FloatingDockItem({
+    required this.destination,
+    required this.selected,
+    required this.unreadCount,
+    required this.onTap,
+  });
+
+  final _DockDestination destination;
+  final bool selected;
+  final int unreadCount;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: destination.label,
+      child: GestureDetector(
+        onTap: onTap,
+        behavior: HitTestBehavior.opaque,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+          height: double.infinity,
+          decoration: BoxDecoration(
+            gradient: selected ? LvColors.limeBannerGradient : null,
+            color: selected ? null : Colors.transparent,
+            borderRadius: BorderRadius.circular(999),
+            boxShadow: selected
+                ? [
+                    BoxShadow(
+                      color: LvColors.limeDeep.withValues(alpha: 0.16),
+                      blurRadius: 10,
+                      offset: const Offset(0, 3),
+                    ),
+                  ]
+                : null,
+          ),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  Icon(
+                    selected ? destination.selectedIcon : destination.icon,
+                    size: 20,
+                    color: selected
+                        ? LvColors.charcoal
+                        : LvColors.textSecondary,
+                  ),
+                  if (unreadCount > 0)
+                    Positioned(
+                      top: -4,
+                      right: -10,
+                      child: Container(
+                        key: const ValueKey('dock-unread-badge'),
+                        constraints: const BoxConstraints(
+                          minWidth: 16,
+                          minHeight: 16,
+                        ),
+                        padding: const EdgeInsets.symmetric(horizontal: 4),
+                        decoration: BoxDecoration(
+                          color: LvColors.coral,
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(
+                            color: Colors.white,
+                            width: 1.5,
+                          ),
+                        ),
+                        alignment: Alignment.center,
+                        child: Text(
+                          unreadCount > 99 ? '99+' : '$unreadCount',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 9,
+                            fontWeight: FontWeight.w800,
+                            height: 1.0,
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 2),
+              Text(
+                destination.label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 10.5,
+                  fontWeight: selected ? FontWeight.w800 : FontWeight.w600,
+                  color: selected ? LvColors.charcoal : LvColors.textSecondary,
+                  height: 1.1,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}

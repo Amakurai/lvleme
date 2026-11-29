@@ -4,6 +4,7 @@ import UIKit
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private let telemetryManager = LocationTelemetryManager()
+  private let voiceMediaManager = VoiceMediaManager()
 
   override func application(
     _ application: UIApplication,
@@ -79,6 +80,41 @@ import UIKit
         result(true)
       case "stopAlarm":
         result(true)
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+
+    let mediaChannel = FlutterMethodChannel(
+      name: "top.lvleme/media",
+      binaryMessenger: messenger
+    )
+    mediaChannel.setMethodCallHandler { [weak self] call, result in
+      guard let self = self else {
+        result(nil)
+        return
+      }
+      switch call.method {
+      case "startRecording":
+        result(self.voiceMediaManager.startRecording())
+      case "stopRecording":
+        let args = call.arguments as? [String: Any]
+        let cancel = (call.arguments as? Bool) ?? (args?["cancel"] as? Bool) ?? false
+        result(self.voiceMediaManager.stopRecording(cancel: cancel))
+      case "playAudio":
+        let args = call.arguments as? [String: Any]
+        let audioB64 =
+          (call.arguments as? String)
+          ?? (args?["audio_b64"] as? String)
+          ?? (args?["audioB64"] as? String)
+          ?? ""
+        if audioB64.isEmpty {
+          result(false)
+        } else {
+          result(self.voiceMediaManager.playAudio(audioB64: audioB64))
+        }
+      case "stopAudio":
+        result(self.voiceMediaManager.stopAudio())
       default:
         result(FlutterMethodNotImplemented)
       }

@@ -25,6 +25,9 @@
         android:name="android.permission.PACKAGE_USAGE_STATS"
         tools:ignore="ProtectedPermissions" />
 
+    <!-- Encrypted Voice Message Recording (explicit runtime permission) -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
     <application
         android:label="绿了么"
         android:name="${applicationName}"

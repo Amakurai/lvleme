@@ -21,6 +21,7 @@ import io.flutter.plugin.common.MethodChannel
 class MainActivity : FlutterActivity() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var voiceMediaManager: VoiceMediaManager? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -187,6 +188,47 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+
+        val mediaManager = VoiceMediaManager(this)
+        voiceMediaManager = mediaManager
+
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "top.lvleme/media"
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "startRecording" -> {
+                    result.success(mediaManager.startRecording())
+                }
+                "stopRecording" -> {
+                    val cancel = (call.arguments as? Boolean)
+                        ?: (if (call.arguments is Map<*, *>) call.argument<Boolean>("cancel") else null)
+                        ?: false
+                    result.success(mediaManager.stopRecording(cancel))
+                }
+                "playAudio" -> {
+                    val audioB64 = (call.arguments as? String)
+                        ?: (if (call.arguments is Map<*, *>) {
+                            call.argument<String>("audio_b64") ?: call.argument<String>("audioB64")
+                        } else null)
+                    if (audioB64.isNullOrEmpty()) {
+                        result.success(false)
+                    } else {
+                        result.success(mediaManager.playAudio(audioB64))
+                    }
+                }
+                "stopAudio" -> {
+                    result.success(mediaManager.stopAudio())
+                }
+                else -> result.notImplemented()
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        voiceMediaManager?.release()
+        voiceMediaManager = null
+        super.onDestroy()
     }
 
     private fun showDecryptedNotification(title: String, body: String) {

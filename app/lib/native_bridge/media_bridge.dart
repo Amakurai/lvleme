@@ -1,5 +1,67 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+/// Detailed start outcome returned by [MediaBridge.startRecordingWithStatus].
+enum VoiceRecordStartStatus {
+  started,
+  permissionPending,
+  permissionDenied,
+  error,
+}
+
+/// Native audio playback & recording lifecycle event type emitted over
+/// `EventChannel('top.lvleme/media_events')`.
+enum MediaPlaybackEventType {
+  playbackCompleted,
+  playbackError,
+  recordingMaxReached,
+}
+
+/// Structured event pushed by native Android/iOS `VoiceMediaManager` via
+/// `top.lvleme/media_events`.
+class MediaPlaybackEvent {
+  const MediaPlaybackEvent({
+    required this.type,
+    this.message,
+  });
+
+  final MediaPlaybackEventType type;
+  final String? message;
+
+  static MediaPlaybackEvent? fromMap(Map<dynamic, dynamic> map) {
+    final rawType = map['type'] as String?;
+    final type = switch (rawType) {
+      'playback_completed' || 'playbackCompleted' =>
+        MediaPlaybackEventType.playbackCompleted,
+      'playback_error' || 'playbackError' =>
+        MediaPlaybackEventType.playbackError,
+      'recording_max_reached' || 'recordingMaxReached' =>
+        MediaPlaybackEventType.recordingMaxReached,
+      _ => null,
+    };
+    if (type == null) return null;
+    final rawMessage = map['message'];
+    final message =
+        rawMessage is String && rawMessage.isNotEmpty ? rawMessage : null;
+    return MediaPlaybackEvent(type: type, message: message);
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is MediaPlaybackEvent &&
+        other.type == type &&
+        other.message == message;
+  }
+
+  @override
+  int get hashCode => Object.hash(type, message);
+
+  @override
+  String toString() => 'MediaPlaybackEvent(type: $type, message: $message)';
+}
 
 /// Encoded AAC/M4A voice clip returned by native recording (`top.lvleme/media`).
 class VoiceRecordingResult {
@@ -32,28 +94,106 @@ class VoiceRecordingResult {
 
 /// Bridge to dependency-free Android Kotlin (`VoiceMediaManager.kt`) and
 /// iOS Swift (`VoiceMediaManager.swift`) voice recording & playback via
-/// `MethodChannel('top.lvleme/media')`.
+/// `MethodChannel('top.lvleme/media')` and `EventChannel('top.lvleme/media_events')`.
 class MediaBridge {
   MediaBridge({this.enablePlatformChannels = true});
 
   final bool enablePlatformChannels;
 
   static const MethodChannel _channel = MethodChannel('top.lvleme/media');
+  static const EventChannel _eventChannel =
+      EventChannel('top.lvleme/media_events');
   static const int maxDurationSec = 30;
   static const int maxAudioBytes = 150 * 1024;
 
-  /// Minimal valid ISO-BMFF M4A container header (32 bytes) used as a safe,
-  /// non-empty payload in demo / headless / widget-test environments where the
-  /// native `top.lvleme/media` plugin is unavailable.
+  /// Minimal valid ISO-BMFF M4A container header (32 bytes) used strictly in
+  /// mock/test mode (`enablePlatformChannels == false`).
   static const String _mockAudioB64 =
       'AAAAGGZ0eXBNNEEgAAAAAE00QSBpc29tAAAACGZyZWU=';
 
   DateTime? _recordingStartedAt;
+  Stream<MediaPlaybackEvent>? _cachedMediaEvents;
+  final StreamController<MediaPlaybackEvent> _mockEventsCtrl =
+      StreamController<MediaPlaybackEvent>.broadcast();
+
+  /// Broadcast stream of native playback/recording lifecycle events from
+  /// `EventChannel('top.lvleme/media_events')`.
+  ///
+  /// When [enablePlatformChannels] is `false`, returns an in-memory broadcast
+  /// stream that unit/widget tests can drive via [emitMockEvent].
+  Stream<MediaPlaybackEvent> get mediaEvents {
+    if (!enablePlatformChannels) {
+      return _mockEventsCtrl.stream;
+    }
+    _cachedMediaEvents ??= _eventChannel
+        .receiveBroadcastStream()
+        .where((event) => event is Map)
+        .map((event) => MediaPlaybackEvent.fromMap(event as Map))
+        .where((event) => event != null)
+        .cast<MediaPlaybackEvent>()
+        .handleError((_) {});
+    return _cachedMediaEvents!;
+  }
+
+  /// Emits a synthetic [MediaPlaybackEvent] when running in mock/test mode
+  /// (`enablePlatformChannels == false`).
+  void emitMockEvent(MediaPlaybackEvent event) {
+    if (!enablePlatformChannels && !_mockEventsCtrl.isClosed) {
+      _mockEventsCtrl.add(event);
+    }
+  }
+
+  /// Releases local mock stream resources.
+  void dispose() {
+    if (!_mockEventsCtrl.isClosed) {
+      _mockEventsCtrl.close();
+    }
+  }
+
+  /// Starts recording low-bitrate AAC/M4A (16kHz mono, 24kbps, max 30s) and
+  /// returns a structured [VoiceRecordStartStatus] distinguishing active
+  /// recording from pending/denied microphone permission or plugin errors.
+  Future<VoiceRecordStartStatus> startRecordingWithStatus() async {
+    _recordingStartedAt = DateTime.now();
+    if (!enablePlatformChannels) {
+      return VoiceRecordStartStatus.started;
+    }
+    try {
+      final raw = await _channel.invokeMethod<dynamic>(
+        'startRecordingWithStatus',
+      );
+      final status = _parseStartStatus(raw);
+      if (status != VoiceRecordStartStatus.started) {
+        _recordingStartedAt = null;
+      }
+      return status;
+    } on MissingPluginException {
+      // Fallback for older native builds that only expose `startRecording`.
+      try {
+        final started = await _channel.invokeMethod<bool>('startRecording');
+        if (started == true) {
+          return VoiceRecordStartStatus.started;
+        }
+        _recordingStartedAt = null;
+        return VoiceRecordStartStatus.error;
+      } on MissingPluginException {
+        _recordingStartedAt = null;
+        return VoiceRecordStartStatus.error;
+      } on PlatformException {
+        _recordingStartedAt = null;
+        return VoiceRecordStartStatus.error;
+      }
+    } on PlatformException {
+      _recordingStartedAt = null;
+      return VoiceRecordStartStatus.error;
+    }
+  }
 
   /// Starts recording low-bitrate AAC/M4A (16kHz mono, 24kbps, max 30s).
   ///
-  /// Returns `true` immediately when [enablePlatformChannels] is `false` or
-  /// when running without a native plugin (`MissingPluginException`).
+  /// Returns `true` immediately when [enablePlatformChannels] is `false`.
+  /// On real platforms (`enablePlatformChannels == true`), returns `false` if
+  /// the native plugin is missing or fails to start.
   Future<bool> startRecording() async {
     _recordingStartedAt = DateTime.now();
     if (!enablePlatformChannels) {
@@ -67,7 +207,8 @@ class MediaBridge {
       }
       return ok;
     } on MissingPluginException {
-      return true;
+      _recordingStartedAt = null;
+      return false;
     } on PlatformException {
       _recordingStartedAt = null;
       return false;
@@ -75,11 +216,11 @@ class MediaBridge {
   }
 
   /// Stops the active recording and returns the Base64-encoded AAC clip and
-  /// duration in seconds (1..30), or `null` when [cancel] is `true` or no
-  /// valid recording was produced.
+  /// duration in seconds (1..30), or `null` when [cancel] is `true`, no valid
+  /// recording was produced, or the native plugin is unavailable.
   ///
-  /// Gracefully handles `MissingPluginException` by returning a tiny valid
-  /// mock payload in demo/headless mode when [cancel] is `false`.
+  /// Only returns a synthetic mock payload when [enablePlatformChannels] is
+  /// explicitly `false`.
   Future<VoiceRecordingResult?> stopRecording({bool cancel = false}) async {
     final fallbackSec = _consumeFallbackDurationSec();
     if (!enablePlatformChannels) {
@@ -109,11 +250,7 @@ class MediaBridge {
         durationSec: durationSec,
       );
     } on MissingPluginException {
-      if (cancel) return null;
-      return VoiceRecordingResult(
-        audioB64: _mockAudioB64,
-        durationSec: fallbackSec,
-      );
+      return null;
     } on PlatformException {
       return null;
     }
@@ -136,7 +273,7 @@ class MediaBridge {
       );
       return ok ?? false;
     } on MissingPluginException {
-      return true;
+      return false;
     } on PlatformException {
       return false;
     }
@@ -150,10 +287,27 @@ class MediaBridge {
     try {
       await _channel.invokeMethod<bool>('stopAudio');
     } on MissingPluginException {
-      // Demo / headless mode.
+      // Headless / unsupported platform.
     } on PlatformException {
       // Ignore cleanup errors gracefully.
     }
+  }
+
+  VoiceRecordStartStatus _parseStartStatus(dynamic raw) {
+    if (raw is bool) {
+      return raw ? VoiceRecordStartStatus.started : VoiceRecordStartStatus.error;
+    }
+    final statusStr = raw is Map
+        ? raw['status'] as String?
+        : (raw is String ? raw : null);
+    return switch (statusStr) {
+      'started' => VoiceRecordStartStatus.started,
+      'permission_pending' || 'permissionPending' =>
+        VoiceRecordStartStatus.permissionPending,
+      'permission_denied' || 'permissionDenied' =>
+        VoiceRecordStartStatus.permissionDenied,
+      _ => VoiceRecordStartStatus.error,
+    };
   }
 
   int _consumeFallbackDurationSec() {
@@ -167,4 +321,8 @@ class MediaBridge {
   }
 }
 
-final mediaBridgeProvider = Provider<MediaBridge>((ref) => MediaBridge());
+final mediaBridgeProvider = Provider<MediaBridge>((ref) {
+  final bridge = MediaBridge();
+  ref.onDispose(bridge.dispose);
+  return bridge;
+});

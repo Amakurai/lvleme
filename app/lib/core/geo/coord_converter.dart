@@ -7,18 +7,34 @@ class GeoPoint {
   final double lat;
   final double lng;
 
+  static const double _quantizeScale = 1e7;
+
+  int get _latE7 => (lat * _quantizeScale).round();
+  int get _lngE7 => (lng * _quantizeScale).round();
+
   @override
   String toString() => 'GeoPoint($lat, $lng)';
 
   @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is GeoPoint &&
-          (lat - other.lat).abs() < 1e-9 &&
-          (lng - other.lng).abs() < 1e-9;
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    if (other is! GeoPoint) return false;
+    if (!lat.isFinite ||
+        !lng.isFinite ||
+        !other.lat.isFinite ||
+        !other.lng.isFinite) {
+      return lat == other.lat && lng == other.lng;
+    }
+    return _latE7 == other._latE7 && _lngE7 == other._lngE7;
+  }
 
   @override
-  int get hashCode => Object.hash(lat.toStringAsFixed(6), lng.toStringAsFixed(6));
+  int get hashCode {
+    if (!lat.isFinite || !lng.isFinite) {
+      return Object.hash(lat, lng);
+    }
+    return Object.hash(_latE7, _lngE7);
+  }
 }
 
 /// Coordinate system conversion & geodesic utilities.
@@ -75,12 +91,13 @@ class CoordConverter {
     final lat1 = _degToRad(a.lat);
     final lat2 = _degToRad(b.lat);
 
-    final h = math.sin(dLat / 2) * math.sin(dLat / 2) +
+    final rawH = math.sin(dLat / 2) * math.sin(dLat / 2) +
         math.cos(lat1) *
             math.cos(lat2) *
             math.sin(dLng / 2) *
             math.sin(dLng / 2);
-    final c = 2 * math.atan2(math.sqrt(h), math.sqrt(1 - h));
+    final h = rawH.clamp(0.0, 1.0);
+    final c = 2 * math.atan2(math.sqrt(h), math.sqrt(1.0 - h));
     return _earthRadiusMeters * c;
   }
 

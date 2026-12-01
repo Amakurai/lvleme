@@ -69,6 +69,11 @@ class NativeDeviceTelemetry {
           DateTime.fromMillisecondsSinceEpoch(rawLastUnlock.toInt());
     }
 
+    final rawBgLocation = map['has_background_location_permission'];
+    final hasLocationAlways = rawBgLocation is bool
+        ? rawBgLocation
+        : (map['has_location_permission'] as bool? ?? false);
+
     return NativeDeviceTelemetry(
       deviceModel: map['device_model'] as String? ?? 'Unknown Device',
       batteryPct: (map['battery_pct'] as num?)?.toInt() ?? 100,
@@ -79,8 +84,7 @@ class NativeDeviceTelemetry {
       unlockCount: (map['unlock_count'] as num?)?.toInt() ?? 0,
       isMockLocationDetected: map['is_mock'] as bool? ?? false,
       hasUsageStatsPermission: map['has_usage_permission'] as bool? ?? false,
-      hasLocationAlwaysPermission:
-          map['has_location_permission'] as bool? ?? false,
+      hasLocationAlwaysPermission: hasLocationAlways,
       appUsages: rawApps
           .whereType<Map>()
           .map((e) => AppUsageEntry.fromJson(Map<String, dynamic>.from(e)))
@@ -118,10 +122,18 @@ class TelemetryBridge {
     }
     _cachedStream ??= _eventChannel
         .receiveBroadcastStream()
+        .where((event) => event is Map)
         .map((event) => Map<String, dynamic>.from(event as Map))
         .handleError((_) {});
     return _cachedStream!;
   }
+
+  /// Dedicated stream surfacing deep-link `invite_code` payloads pushed via
+  /// `top.lvleme/telemetry_events` (while keeping them in [telemetryEvents]).
+  Stream<String> get inviteCodeStream => telemetryEvents
+      .map((event) => event['invite_code'])
+      .where((raw) => raw is String && raw.trim().isNotEmpty)
+      .map((raw) => (raw as String).trim());
 
   Future<bool> startBackgroundGuard({
     LocationPowerMode powerMode = LocationPowerMode.adaptive,
@@ -239,6 +251,84 @@ class TelemetryBridge {
         'updatedTime': updatedTime,
       });
       return ok ?? true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  /// Clears cached partner data from the native Home Screen Widget /
+  /// UserDefaults snapshot and resets it to the unpaired placeholder state.
+  Future<bool> clearHomeWidget() async {
+    if (!enablePlatformChannels) return false;
+    try {
+      final ok = await _methodChannel.invokeMethod<bool>('clearHomeWidget');
+      return ok ?? false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  /// Consumes and returns any initial 6-char couple invite code launched via
+  /// `lvleme://pair?code=XXXXXX`, or `null` if no deep-link invite is pending.
+  Future<String?> getInitialInviteCode() async {
+    if (!enablePlatformChannels) return null;
+    try {
+      final raw =
+          await _methodChannel.invokeMethod<String>('getInitialInviteCode');
+      final trimmed = raw?.trim();
+      return (trimmed != null && trimmed.isNotEmpty) ? trimmed : null;
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  /// Requests a single OS runtime permission (`fineLocation`,
+  /// `backgroundLocation`, `notifications`, `phoneState`, or
+  /// `activityRecognition`) and resolves with the real grant outcome.
+  Future<bool> requestSinglePermission(String permission) async {
+    if (!enablePlatformChannels) return false;
+    try {
+      final granted = await _methodChannel.invokeMethod<bool>(
+        'requestSinglePermission',
+        {'permission': permission},
+      );
+      return granted ?? false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  /// Checks whether the OS currently permits full-screen emergency alarm
+  /// intents (Android 14+ `USE_FULL_SCREEN_INTENT`; `true` on older Android/iOS).
+  Future<bool> canUseFullScreenIntent() async {
+    if (!enablePlatformChannels) return true;
+    try {
+      final ok =
+          await _methodChannel.invokeMethod<bool>('canUseFullScreenIntent');
+      return ok ?? true;
+    } on MissingPluginException {
+      return true;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  /// Opens Android 14+ full-screen intent permission settings (no-op returning
+  /// `false` on unsupported platforms).
+  Future<bool> openFullScreenIntentSettings() async {
+    if (!enablePlatformChannels) return false;
+    try {
+      final ok = await _methodChannel
+          .invokeMethod<bool>('openFullScreenIntentSettings');
+      return ok ?? false;
     } on MissingPluginException {
       return false;
     } on PlatformException {

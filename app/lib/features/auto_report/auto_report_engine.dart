@@ -56,7 +56,10 @@ class AutoReportEngine {
   final bool isMe;
 
   /// When true (e.g. Solo personal diary mode), uses first-person `"我"`
-  /// copy for self-directed reminders like late-night unlocks & screen milestones.
+  /// across ALL auto-report events. When false (paired couple mode), uses
+  /// consistent partner-facing `"Ta"` phrasing across geofence, transit,
+  /// battery, sleep, call, and screen-time reports so a timeline never mixes
+  /// `"我"` and `"Ta"` for the same sender.
   final bool useSelfPronoun;
   final Uuid _uuid = const Uuid();
   List<GeofencePlace> _geofences;
@@ -69,12 +72,36 @@ class AutoReportEngine {
   NetworkKind? _lastNetworkKind;
   String? _lastWifiSsid;
   int _lastScreenMilestoneHour = 0;
+  String? _lastScreenMilestoneDayKey;
   DateTime? _lastWalkingPhoneAlertAt;
   DateTime? _lastMockAlertAt;
   DateTime? _lastInactivityAlertAt;
 
   void updateGeofences(List<GeofencePlace> geofences) {
     _geofences = List.of(geofences);
+  }
+
+  /// Resets daily-scoped milestone state (invoked automatically across local
+  /// midnight, and callable manually when switching days or modes).
+  void resetDailyState() {
+    _lastScreenMilestoneHour = 0;
+    _lastScreenMilestoneDayKey = null;
+  }
+
+  /// Clears all stateful tracking and throttle windows (e.g. on unpairing).
+  void reset() {
+    _currentGeofenceId = null;
+    _currentGeofenceName = null;
+    _lastMotionMode = null;
+    _lastCharging = null;
+    _lowBatteryNotified = false;
+    _lastNetworkKind = null;
+    _lastWifiSsid = null;
+    _lastScreenMilestoneHour = 0;
+    _lastScreenMilestoneDayKey = null;
+    _lastWalkingPhoneAlertAt = null;
+    _lastMockAlertAt = null;
+    _lastInactivityAlertAt = null;
   }
 
   /// Checks whether the partner has had no heartbeat or unlock activity for
@@ -145,7 +172,9 @@ class AutoReportEngine {
         events.add(_make(
           type: AutoReportType.leftPlace,
           kind: TimelineKind.autoReport,
-          text: isMe ? '我离开了 $leftPlaceName' : 'Ta 离开了 $leftPlaceName',
+          text: useSelfPronoun
+              ? '我离开了 $leftPlaceName'
+              : 'Ta 离开了 $leftPlaceName',
           ts: sample.timestamp,
           linkedPlace: leftPlaceName,
           linkedTabIndex: 2,
@@ -156,7 +185,9 @@ class AutoReportEngine {
       events.add(_make(
         type: AutoReportType.arrivedPlace,
         kind: TimelineKind.autoReport,
-        text: isMe ? '我到了 ${insideFence.name}' : 'Ta 到达了 ${insideFence.name}',
+        text: useSelfPronoun
+            ? '我到了 ${insideFence.name}'
+            : 'Ta 到达了 ${insideFence.name}',
         ts: sample.timestamp,
         linkedPlace: insideFence.name,
         linkedTabIndex: 2,
@@ -168,7 +199,7 @@ class AutoReportEngine {
       events.add(_make(
         type: AutoReportType.leftPlace,
         kind: TimelineKind.autoReport,
-        text: isMe ? '我离开了 $leftName' : 'Ta 离开了 $leftName',
+        text: useSelfPronoun ? '我离开了 $leftName' : 'Ta 离开了 $leftName',
         ts: sample.timestamp,
         linkedPlace: leftName,
         linkedTabIndex: 2,
@@ -183,7 +214,7 @@ class AutoReportEngine {
         events.add(_make(
           type: AutoReportType.exitedVehicle,
           kind: TimelineKind.autoReport,
-          text: isMe ? '我下车了' : 'Ta 下车了',
+          text: useSelfPronoun ? '我下车了' : 'Ta 下车了',
           ts: sample.timestamp,
           linkedTabIndex: 2,
         ));
@@ -192,7 +223,7 @@ class AutoReportEngine {
         events.add(_make(
           type: AutoReportType.boardedVehicle,
           kind: TimelineKind.autoReport,
-          text: isMe ? '我上车出发了' : 'Ta 上车出发了',
+          text: useSelfPronoun ? '我上车出发了' : 'Ta 上车出发了',
           ts: sample.timestamp,
           linkedTabIndex: 2,
         ));
@@ -320,16 +351,24 @@ class AutoReportEngine {
       ));
     }
 
-    // 8. Screen time milestone (every 2 hours starting at 4h)
+    // 8. Screen time milestone (every 2 hours starting at 4h; resets across local midnight)
+    final sampleDayKey = _localDayKey(sample.timestamp);
+    if (_lastScreenMilestoneDayKey != null &&
+        _lastScreenMilestoneDayKey != sampleDayKey) {
+      resetDailyState();
+    }
+    _lastScreenMilestoneDayKey = sampleDayKey;
+
     final hours = sample.dailyScreenMinutes ~/ 60;
-    if (hours >= 4 && hours % 2 == 0 && hours > _lastScreenMilestoneHour) {
-      _lastScreenMilestoneHour = hours;
+    final milestoneHour = (hours ~/ 2) * 2;
+    if (milestoneHour >= 4 && milestoneHour > _lastScreenMilestoneHour) {
+      _lastScreenMilestoneHour = milestoneHour;
       events.add(_make(
         type: AutoReportType.screenTimeMilestone,
         kind: TimelineKind.autoReport,
         text: useSelfPronoun
-            ? '我今天手机屏幕已使用满 $hours 小时'
-            : 'Ta 今天手机屏幕已使用满 $hours 小时',
+            ? '我今天手机屏幕已使用满 $milestoneHour 小时'
+            : 'Ta 今天手机屏幕已使用满 $milestoneHour 小时',
         ts: sample.timestamp,
         linkedTabIndex: 3,
       ));
@@ -362,6 +401,11 @@ class AutoReportEngine {
   }
 
   bool _isDaytime(DateTime ts) => ts.hour >= 8 && ts.hour < 23;
+
+  static String _localDayKey(DateTime ts) {
+    final local = ts.isUtc ? ts.toLocal() : ts;
+    return '${local.year}-${local.month.toString().padLeft(2, '0')}-${local.day.toString().padLeft(2, '0')}';
+  }
 
   String _formatCallDuration(int seconds) {
     final m = seconds ~/ 60;

@@ -13,12 +13,28 @@ import '../sync/sync_outbox.dart';
 /// Supports `inMemoryOnly: true` and graceful in-memory fallback for headless
 /// unit/widget tests where platform channels are unavailable.
 class LvLocalStore {
-  LvLocalStore({this.inMemoryOnly = false});
+  LvLocalStore({
+    this.inMemoryOnly = false,
+    this.prefsRetryBackoff = const Duration(seconds: 30),
+    DateTime Function()? clock,
+    this.prefsProvider,
+  }) : _clock = clock ?? DateTime.now;
 
   final bool inMemoryOnly;
+  final Duration prefsRetryBackoff;
+  final DateTime Function() _clock;
+  final Future<SharedPreferences> Function()? prefsProvider;
+
   final Map<String, Object> _memory = {};
   final StayClusterer _clusterer = const StayClusterer();
-  bool _prefsUnavailable = false;
+
+  SharedPreferences? _cachedPrefs;
+  DateTime? _prefsRetryAfter;
+
+  final Map<String, Map<String, DailyPhoneReport>> _dailyCache = {};
+  final Map<String, Set<String>> _dailyIndexCache = {};
+  final Set<String> _dailyCacheHydratedScopes = {};
+  bool _legacyDailyReportsMigrated = false;
 
   static const _kUserProfile = 'lv_local_user_profile_v1';
   static const _kPartnerProfileCache = 'lv_local_partner_profile_v1';
@@ -26,6 +42,8 @@ class LvLocalStore {
   static const _kSoloTimeline = 'lv_local_solo_timeline_v1';
   static const _kGeofences = 'lv_local_geofences_v1';
   static const _kDailyReports = 'lv_local_daily_reports_v1';
+  static const _kDailyReportPrefix = 'lv_local_daily_report_v2_';
+  static const _kDailyReportIndexPrefix = 'lv_local_daily_report_index_v2_';
   static const _kPermWizardDismissed = 'lv_local_perm_wizard_dismissed_v1';
   static const _kMapEngine = 'lv_local_map_engine_v1';
   static const _kLocationPowerMode = 'lv_local_location_power_mode_v1';
@@ -34,18 +52,36 @@ class LvLocalStore {
   static const _kCareReminders = 'lv_local_care_reminders_v1';
   static const _kCareFiredSlots = 'lv_local_care_fired_slots_v1';
   static const _kEncryptedOutbox = 'lv_local_encrypted_outbox_v1';
+  static const _kPrivacyPreferences = 'lv_local_privacy_preferences_v1';
+  static const _kDarkModePreference = 'lv_local_dark_mode_v1';
 
   static const int _maxTrackPointsPerDay = 360;
   static const int _maxNetworkIntervalsPerDay = 120;
   static const int _maxSoloTimelineItems = 100;
 
+  static String _scope(bool isPartner) => isPartner ? 'partner' : 'me';
+
+  static String _dailyReportKey(String dayKey, {bool isPartner = false}) =>
+      '$_kDailyReportPrefix${_scope(isPartner)}_$dayKey';
+
+  static String _dailyReportIndexKey({bool isPartner = false}) =>
+      '$_kDailyReportIndexPrefix${_scope(isPartner)}';
+
   Future<SharedPreferences?> _getPrefs() async {
-    if (inMemoryOnly || _prefsUnavailable) return null;
+    if (inMemoryOnly) return null;
+    if (_cachedPrefs != null) return _cachedPrefs;
+    final retryAfter = _prefsRetryAfter;
+    if (retryAfter != null && _clock().isBefore(retryAfter)) {
+      return null;
+    }
     try {
-      return await SharedPreferences.getInstance()
-          .timeout(const Duration(seconds: 2));
+      final loader = prefsProvider ?? SharedPreferences.getInstance;
+      final prefs = await loader().timeout(const Duration(seconds: 2));
+      _cachedPrefs = prefs;
+      _prefsRetryAfter = null;
+      return prefs;
     } catch (_) {
-      _prefsUnavailable = true;
+      _prefsRetryAfter = _clock().add(prefsRetryBackoff);
       return null;
     }
   }
@@ -246,12 +282,23 @@ class LvLocalStore {
     if (raw == null || raw.isEmpty) return null;
     try {
       final decoded = jsonDecode(raw);
-      if (decoded is List) {
-        return decoded
-            .whereType<Map>()
-            .map((e) => GeofencePlace.fromJson(Map<String, dynamic>.from(e)))
-            .toList();
+      if (decoded is! List) return null;
+      final places = <GeofencePlace>[];
+      for (final entry in decoded) {
+        if (entry is Map) {
+          try {
+            places.add(
+              GeofencePlace.fromJson(Map<String, dynamic>.from(entry)),
+            );
+          } catch (_) {
+            // Isolate corrupted single geofence without dropping valid ones.
+          }
+        }
       }
+      if (decoded.isNotEmpty && places.isEmpty) {
+        return null;
+      }
+      return places;
     } catch (_) {}
     return null;
   }
@@ -262,99 +309,301 @@ class LvLocalStore {
   }
 
   // ---------------------------------------------------------------------------
-  // Daily Reports (track points, network switch intervals, unlock count, usage)
+  // Daily Reports (per-day sharded storage + in-memory cache + v1 migration)
   // ---------------------------------------------------------------------------
 
-  Future<Map<String, DailyPhoneReport>> loadDailyReports({
-    int maxDays = 7,
-  }) async {
+  Future<void> _ensureLegacyDailyReportsMigrated() async {
+    if (_legacyDailyReportsMigrated) return;
     final raw = await _readString(_kDailyReports);
-    if (raw == null || raw.isEmpty) return {};
+    if (inMemoryOnly || _cachedPrefs != null || (raw != null && raw.isNotEmpty)) {
+      _legacyDailyReportsMigrated = true;
+    }
+    if (raw == null || raw.isEmpty) return;
+
     try {
       final decoded = jsonDecode(raw);
-      if (decoded is! Map) return {};
-      final result = <String, DailyPhoneReport>{};
+      if (decoded is! Map) {
+        return;
+      }
+      final existingKeys = await _loadDayIndex(isPartner: false);
+      final updatedKeys = Set<String>.of(existingKeys);
+      final meCache = _dailyCache.putIfAbsent('me', () => {});
+
       for (final entry in decoded.entries) {
-        final key = entry.key.toString();
+        final dayKey = entry.key.toString();
         final value = entry.value;
-        if (value is Map) {
-          try {
-            result[key] =
-                DailyPhoneReport.fromJson(Map<String, dynamic>.from(value));
-          } catch (_) {
-            // Skip malformed single-day record without losing other days.
+        if (value is! Map) continue;
+        try {
+          final report =
+              DailyPhoneReport.fromJson(Map<String, dynamic>.from(value));
+          if (!existingKeys.contains(dayKey)) {
+            final compacted = _compactReport(report);
+            await _writeString(
+              _dailyReportKey(dayKey, isPartner: false),
+              jsonEncode(compacted.toJson()),
+            );
+            meCache[dayKey] = compacted;
+            updatedKeys.add(dayKey);
           }
+        } catch (_) {
+          // Skip malformed single-day legacy entry without losing other days.
         }
       }
-      return _pruneOldDays(result, maxDays: maxDays);
+
+      if (updatedKeys.length != existingKeys.length ||
+          !updatedKeys.containsAll(existingKeys)) {
+        await _writeDayIndex(updatedKeys, isPartner: false);
+      }
+      await _remove(_kDailyReports);
     } catch (_) {
-      return {};
+      // Ignore corrupt legacy JSON cleanly without crashing startup.
     }
   }
 
-  Future<DailyPhoneReport?> loadDailyReport(String dayKey) async {
-    final all = await loadDailyReports();
-    return all[dayKey];
+  Future<Set<String>> _loadDayIndex({required bool isPartner}) async {
+    final scope = _scope(isPartner);
+    final cached = _dailyIndexCache[scope];
+    if (cached != null) {
+      return Set<String>.of(cached);
+    }
+
+    final raw = await _readString(_dailyReportIndexKey(isPartner: isPartner));
+    final keys = <String>{};
+    if (raw != null && raw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is List) {
+          for (final entry in decoded) {
+            final dayKey = entry.toString().trim();
+            if (dayKey.isNotEmpty) {
+              keys.add(dayKey);
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    if (inMemoryOnly || _cachedPrefs != null || keys.isNotEmpty) {
+      _dailyIndexCache[scope] = Set<String>.of(keys);
+    }
+    return keys;
+  }
+
+  Future<void> _writeDayIndex(
+    Set<String> keys, {
+    required bool isPartner,
+  }) async {
+    final scope = _scope(isPartner);
+    final sorted = keys.toList()..sort();
+    _dailyIndexCache[scope] = Set<String>.of(sorted);
+    final indexKey = _dailyReportIndexKey(isPartner: isPartner);
+    if (sorted.isEmpty) {
+      await _remove(indexKey);
+      return;
+    }
+    await _writeString(indexKey, jsonEncode(sorted));
+  }
+
+  Future<DailyPhoneReport?> _readSingleDailyReportFromDisk(
+    String dayKey, {
+    required bool isPartner,
+  }) async {
+    final raw = await _readString(
+      _dailyReportKey(dayKey, isPartner: isPartner),
+    );
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        return DailyPhoneReport.fromJson(Map<String, dynamic>.from(decoded));
+      }
+    } catch (_) {
+      // Isolate corrupted single-day payload cleanly.
+    }
+    return null;
+  }
+
+  Future<Map<String, DailyPhoneReport>> loadDailyReports({
+    int maxDays = 7,
+    bool isPartner = false,
+  }) async {
+    if (maxDays <= 0) return {};
+    if (!isPartner) {
+      await _ensureLegacyDailyReportsMigrated();
+    }
+
+    final scope = _scope(isPartner);
+    if (_dailyCacheHydratedScopes.contains(scope)) {
+      return _pruneOldDays(
+        Map<String, DailyPhoneReport>.of(_dailyCache[scope] ?? const {}),
+        maxDays: maxDays,
+      );
+    }
+
+    final keys = await _loadDayIndex(isPartner: isPartner);
+    final scopeCache = _dailyCache.putIfAbsent(scope, () => {});
+    for (final dayKey in keys) {
+      if (scopeCache.containsKey(dayKey)) continue;
+      final parsed = await _readSingleDailyReportFromDisk(
+        dayKey,
+        isPartner: isPartner,
+      );
+      if (parsed != null) {
+        scopeCache[dayKey] = parsed;
+      }
+    }
+
+    if (inMemoryOnly || _cachedPrefs != null) {
+      _dailyCacheHydratedScopes.add(scope);
+    }
+    return _pruneOldDays(
+      Map<String, DailyPhoneReport>.of(scopeCache),
+      maxDays: maxDays,
+    );
+  }
+
+  Future<DailyPhoneReport?> loadDailyReport(
+    String dayKey, {
+    bool isPartner = false,
+  }) async {
+    if (!isPartner) {
+      await _ensureLegacyDailyReportsMigrated();
+    }
+    final scope = _scope(isPartner);
+    final cached = _dailyCache[scope]?[dayKey];
+    if (cached != null) return cached;
+
+    final parsed = await _readSingleDailyReportFromDisk(
+      dayKey,
+      isPartner: isPartner,
+    );
+    if (parsed != null) {
+      _dailyCache.putIfAbsent(scope, () => {})[dayKey] = parsed;
+    }
+    return parsed;
   }
 
   Future<void> saveDailyReport(
     DailyPhoneReport report, {
     int maxDays = 7,
+    bool isPartner = false,
   }) async {
-    final all = await loadDailyReports(maxDays: maxDays);
-    all[report.dayKey] = _compactReport(report);
-    final pruned = _pruneOldDays(all, maxDays: maxDays);
-    final jsonMap = {
-      for (final entry in pruned.entries) entry.key: entry.value.toJson(),
-    };
-    await _writeString(_kDailyReports, jsonEncode(jsonMap));
+    if (!isPartner) {
+      await _ensureLegacyDailyReportsMigrated();
+    }
+    final scope = _scope(isPartner);
+    final compacted = _compactReport(report);
+
+    // Serialize and persist ONLY this single day instead of rewriting all 7 days.
+    await _writeString(
+      _dailyReportKey(report.dayKey, isPartner: isPartner),
+      jsonEncode(compacted.toJson()),
+    );
+    _dailyCache.putIfAbsent(scope, () => {})[report.dayKey] = compacted;
+
+    var keys = await _loadDayIndex(isPartner: isPartner);
+    var indexChanged = keys.add(report.dayKey);
+
+    if (maxDays > 0 && keys.length > maxDays) {
+      final sorted = keys.toList()..sort();
+      final evicted = sorted.sublist(0, sorted.length - maxDays);
+      final keep = sorted.sublist(sorted.length - maxDays).toSet();
+      for (final oldKey in evicted) {
+        await _remove(_dailyReportKey(oldKey, isPartner: isPartner));
+        _dailyCache[scope]?.remove(oldKey);
+      }
+      keys = keep;
+      indexChanged = true;
+    }
+
+    if (indexChanged) {
+      await _writeDayIndex(keys, isPartner: isPartner);
+    }
   }
 
   Future<void> saveAllDailyReports(
     Map<String, DailyPhoneReport> reports, {
     int maxDays = 7,
+    bool isPartner = false,
   }) async {
+    if (!isPartner) {
+      await _ensureLegacyDailyReportsMigrated();
+    }
+    final scope = _scope(isPartner);
     final compacted = {
       for (final entry in reports.entries)
         entry.key: _compactReport(entry.value),
     };
-    final pruned = _pruneOldDays(compacted, maxDays: maxDays);
-    final jsonMap = {
-      for (final entry in pruned.entries) entry.key: entry.value.toJson(),
-    };
-    await _writeString(_kDailyReports, jsonEncode(jsonMap));
+    final pruned = maxDays <= 0
+        ? <String, DailyPhoneReport>{}
+        : _pruneOldDays(compacted, maxDays: maxDays);
+
+    final prevKeys = await _loadDayIndex(isPartner: isPartner);
+    for (final oldKey in prevKeys) {
+      if (!pruned.containsKey(oldKey)) {
+        await _remove(_dailyReportKey(oldKey, isPartner: isPartner));
+      }
+    }
+
+    for (final entry in pruned.entries) {
+      await _writeString(
+        _dailyReportKey(entry.key, isPartner: isPartner),
+        jsonEncode(entry.value.toJson()),
+      );
+    }
+
+    await _writeDayIndex(pruned.keys.toSet(), isPartner: isPartner);
+    _dailyCache[scope] = Map<String, DailyPhoneReport>.of(pruned);
+    _dailyCacheHydratedScopes.add(scope);
   }
 
-  Future<List<TrackPoint>> loadTodayTrackPoints(String dayKey) async {
-    final report = await loadDailyReport(dayKey);
+  Future<List<TrackPoint>> loadTodayTrackPoints(
+    String dayKey, {
+    bool isPartner = false,
+  }) async {
+    final report = await loadDailyReport(dayKey, isPartner: isPartner);
     return report?.trackPoints ?? const [];
   }
 
   Future<void> saveTodayTrackPoints(
     String dayKey,
-    List<TrackPoint> points,
-  ) async {
-    final existing =
-        await loadDailyReport(dayKey) ?? DailyPhoneReport.empty(dayKey);
-    await saveDailyReport(existing.copyWith(trackPoints: points));
+    List<TrackPoint> points, {
+    bool isPartner = false,
+  }) async {
+    final existing = await loadDailyReport(dayKey, isPartner: isPartner) ??
+        DailyPhoneReport.empty(dayKey);
+    await saveDailyReport(
+      existing.copyWith(trackPoints: points),
+      isPartner: isPartner,
+    );
   }
 
-  Future<List<NetworkInterval>> loadTodayNetworkIntervals(String dayKey) async {
-    final report = await loadDailyReport(dayKey);
+  Future<List<NetworkInterval>> loadTodayNetworkIntervals(
+    String dayKey, {
+    bool isPartner = false,
+  }) async {
+    final report = await loadDailyReport(dayKey, isPartner: isPartner);
     return report?.networkIntervals ?? const [];
   }
 
   Future<void> saveTodayNetworkIntervals(
     String dayKey,
-    List<NetworkInterval> intervals,
-  ) async {
-    final existing =
-        await loadDailyReport(dayKey) ?? DailyPhoneReport.empty(dayKey);
-    await saveDailyReport(existing.copyWith(networkIntervals: intervals));
+    List<NetworkInterval> intervals, {
+    bool isPartner = false,
+  }) async {
+    final existing = await loadDailyReport(dayKey, isPartner: isPartner) ??
+        DailyPhoneReport.empty(dayKey);
+    await saveDailyReport(
+      existing.copyWith(networkIntervals: intervals),
+      isPartner: isPartner,
+    );
   }
 
-  Future<int> loadTodayUnlockCount(String dayKey) async {
-    final report = await loadDailyReport(dayKey);
+  Future<int> loadTodayUnlockCount(
+    String dayKey, {
+    bool isPartner = false,
+  }) async {
+    final report = await loadDailyReport(dayKey, isPartner: isPartner);
     return report?.unlockCount ?? 0;
   }
 
@@ -362,14 +611,16 @@ class LvLocalStore {
     String dayKey,
     int unlockCount, {
     DateTime? lastUnlockAt,
+    bool isPartner = false,
   }) async {
-    final existing =
-        await loadDailyReport(dayKey) ?? DailyPhoneReport.empty(dayKey);
+    final existing = await loadDailyReport(dayKey, isPartner: isPartner) ??
+        DailyPhoneReport.empty(dayKey);
     await saveDailyReport(
       existing.copyWith(
         unlockCount: unlockCount,
         lastUnlockAt: lastUnlockAt ?? existing.lastUnlockAt,
       ),
+      isPartner: isPartner,
     );
   }
 
@@ -522,8 +773,71 @@ class LvLocalStore {
     await _writeString(_kCareReminders, jsonEncode(config.toJson()));
   }
 
-  Future<void> clearDailyData() async {
-    await _remove(_kDailyReports);
+  // ---------------------------------------------------------------------------
+  // Privacy Preferences & Theme (Dark Mode) Preference
+  // ---------------------------------------------------------------------------
+
+  Future<PrivacyPreferences?> loadPrivacyPreferences() async {
+    final raw = await _readString(_kPrivacyPreferences);
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic>) {
+        return PrivacyPreferences.fromJson(decoded);
+      }
+      if (decoded is Map) {
+        return PrivacyPreferences.fromJson(Map<String, dynamic>.from(decoded));
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<void> savePrivacyPreferences(PrivacyPreferences preferences) async {
+    await _writeString(_kPrivacyPreferences, jsonEncode(preferences.toJson()));
+  }
+
+  Future<void> clearPrivacyPreferences() async {
+    await _remove(_kPrivacyPreferences);
+  }
+
+  /// Loads theme mode preference (`'system'`, `'light'`, or `'dark'`).
+  Future<String> loadDarkModePreference() async {
+    final raw = await _readString(_kDarkModePreference);
+    if (raw == 'light' || raw == 'dark' || raw == 'system') {
+      return raw!;
+    }
+    return 'system';
+  }
+
+  /// Saves theme mode preference (`'system'`, `'light'`, or `'dark'`).
+  Future<void> saveDarkModePreference(String mode) async {
+    final normalized =
+        (mode == 'light' || mode == 'dark' || mode == 'system')
+            ? mode
+            : 'system';
+    await _writeString(_kDarkModePreference, normalized);
+  }
+
+  Future<void> clearDailyData({bool? isPartner}) async {
+    final targets = isPartner == null ? const [false, true] : [isPartner];
+    for (final partnerFlag in targets) {
+      final scope = _scope(partnerFlag);
+      final keys = <String>{
+        ...await _loadDayIndex(isPartner: partnerFlag),
+        ...?_dailyCache[scope]?.keys,
+      };
+      for (final dayKey in keys) {
+        await _remove(_dailyReportKey(dayKey, isPartner: partnerFlag));
+      }
+      await _remove(_dailyReportIndexKey(isPartner: partnerFlag));
+      _dailyCache.remove(scope);
+      _dailyIndexCache.remove(scope);
+      _dailyCacheHydratedScopes.remove(scope);
+      if (!partnerFlag) {
+        await _remove(_kDailyReports);
+        _legacyDailyReportsMigrated = true;
+      }
+    }
   }
 
   DailyPhoneReport _compactReport(DailyPhoneReport report) {

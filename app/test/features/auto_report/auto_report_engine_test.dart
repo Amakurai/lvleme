@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lvleme/core/geo/coord_converter.dart';
 import 'package:lvleme/core/models/lv_models.dart';
+import 'package:lvleme/core/state/care_reminder_scheduler.dart';
 import 'package:lvleme/features/auto_report/auto_report_engine.dart';
 
 void main() {
@@ -282,6 +283,398 @@ void main() {
       );
       expect(secondAlert, isNotNull);
       expect(secondAlert!.reportType, equals(AutoReportType.inactivityAlert));
+    });
+
+    test('resets screen time milestone automatically across local midnight', () {
+      final engine = AutoReportEngine(
+        senderId: 'me',
+        isMe: true,
+        useSelfPronoun: true,
+      );
+
+      // Day 1: reaches 4h and 6h milestones
+      final day1At4h = engine.processSample(
+        TelemetrySample(
+          timestamp: DateTime(2026, 11, 29, 15, 0),
+          point: homeCenter,
+          speedKmh: 0,
+          motionMode: MotionMode.still,
+          batteryPct: 80,
+          isCharging: false,
+          networkKind: NetworkKind.wifi,
+          dailyScreenMinutes: 245,
+        ),
+      );
+      expect(
+        day1At4h.any(
+          (e) =>
+              e.reportType == AutoReportType.screenTimeMilestone &&
+              e.text.contains('4 小时'),
+        ),
+        isTrue,
+      );
+
+      final day1At6h = engine.processSample(
+        TelemetrySample(
+          timestamp: DateTime(2026, 11, 29, 21, 0),
+          point: homeCenter,
+          speedKmh: 0,
+          motionMode: MotionMode.still,
+          batteryPct: 60,
+          isCharging: false,
+          networkKind: NetworkKind.wifi,
+          dailyScreenMinutes: 370,
+        ),
+      );
+      expect(
+        day1At6h.any(
+          (e) =>
+              e.reportType == AutoReportType.screenTimeMilestone &&
+              e.text.contains('6 小时'),
+        ),
+        isTrue,
+      );
+
+      // Still Day 1 at 6h30m -> must NOT duplicate
+      final day1Dup = engine.processSample(
+        TelemetrySample(
+          timestamp: DateTime(2026, 11, 29, 22, 0),
+          point: homeCenter,
+          speedKmh: 0,
+          motionMode: MotionMode.still,
+          batteryPct: 55,
+          isCharging: false,
+          networkKind: NetworkKind.wifi,
+          dailyScreenMinutes: 390,
+        ),
+      );
+      expect(
+        day1Dup.any((e) => e.reportType == AutoReportType.screenTimeMilestone),
+        isFalse,
+      );
+
+      // Day 2 after midnight -> 4h milestone must trigger again (even if jumped to 5h)
+      final day2At5h = engine.processSample(
+        TelemetrySample(
+          timestamp: DateTime(2026, 11, 30, 14, 0),
+          point: homeCenter,
+          speedKmh: 0,
+          motionMode: MotionMode.still,
+          batteryPct: 75,
+          isCharging: false,
+          networkKind: NetworkKind.wifi,
+          dailyScreenMinutes: 305,
+        ),
+      );
+      expect(
+        day2At5h.any(
+          (e) =>
+              e.reportType == AutoReportType.screenTimeMilestone &&
+              e.text.contains('4 小时'),
+        ),
+        isTrue,
+      );
+
+      // Day 2 later reaches 8h
+      final day2At8h = engine.processSample(
+        TelemetrySample(
+          timestamp: DateTime(2026, 11, 30, 22, 30),
+          point: homeCenter,
+          speedKmh: 0,
+          motionMode: MotionMode.still,
+          batteryPct: 40,
+          isCharging: false,
+          networkKind: NetworkKind.wifi,
+          dailyScreenMinutes: 485,
+        ),
+      );
+      expect(
+        day2At8h.any(
+          (e) =>
+              e.reportType == AutoReportType.screenTimeMilestone &&
+              e.text.contains('8 小时'),
+        ),
+        isTrue,
+      );
+    });
+
+    test(
+        'maintains uniform pronouns in paired mode (Ta) vs solo mode (我) across all report types',
+        () {
+      // Paired mode: sender is me (`isMe: true`), partner-facing (`useSelfPronoun: false`)
+      final pairedEngine = AutoReportEngine(
+        senderId: 'me',
+        isMe: true,
+        geofences: const [homeFence],
+        useSelfPronoun: false,
+      );
+      final t0 = DateTime(2026, 11, 29, 0, 30);
+
+      final p1 = pairedEngine.processSample(
+        TelemetrySample(
+          timestamp: t0,
+          point: homeCenter,
+          speedKmh: 0,
+          motionMode: MotionMode.still,
+          batteryPct: 12,
+          isCharging: false,
+          networkKind: NetworkKind.wifi,
+          wifiSsid: 'HomeWiFi',
+          isScreenOn: true,
+          justUnlocked: true,
+          isWalkingWithPhone: true,
+          endedCallDurationSec: 40,
+          dailyScreenMinutes: 250,
+        ),
+      );
+      final p2 = pairedEngine.processSample(
+        TelemetrySample(
+          timestamp: t0.add(const Duration(minutes: 10)),
+          point: farAway,
+          speedKmh: 35,
+          motionMode: MotionMode.driving,
+          batteryPct: 50,
+          isCharging: false,
+          networkKind: NetworkKind.mobile5g,
+        ),
+      );
+      final p3 = pairedEngine.processSample(
+        TelemetrySample(
+          timestamp: t0.add(const Duration(minutes: 25)),
+          point: farAway,
+          speedKmh: 3,
+          motionMode: MotionMode.walking,
+          batteryPct: 48,
+          isCharging: false,
+          networkKind: NetworkKind.mobile5g,
+        ),
+      );
+
+      final allPaired = [...p1, ...p2, ...p3];
+      expect(
+        allPaired.any((e) => e.text == 'Ta 到达了 家'),
+        isTrue,
+      );
+      expect(
+        allPaired.any((e) => e.text == 'Ta 离开了 家'),
+        isTrue,
+      );
+      expect(allPaired.any((e) => e.text == 'Ta 上车出发了'), isTrue);
+      expect(allPaired.any((e) => e.text == 'Ta 下车了'), isTrue);
+      expect(allPaired.any((e) => e.text.startsWith('Ta 手机电量仅剩 12%')), isTrue);
+      expect(allPaired.any((e) => e.text.startsWith('我')), isFalse);
+
+      // Solo mode (`useSelfPronoun: true`): EVERY pronoun event uses "我"
+      final soloEngine = AutoReportEngine(
+        senderId: 'me',
+        isMe: true,
+        geofences: const [homeFence],
+        useSelfPronoun: true,
+      );
+      final s1 = soloEngine.processSample(
+        TelemetrySample(
+          timestamp: t0,
+          point: homeCenter,
+          speedKmh: 0,
+          motionMode: MotionMode.still,
+          batteryPct: 12,
+          isCharging: false,
+          networkKind: NetworkKind.wifi,
+          isScreenOn: true,
+          justUnlocked: true,
+          isWalkingWithPhone: true,
+          endedCallDurationSec: 40,
+          dailyScreenMinutes: 250,
+        ),
+      );
+      final s2 = soloEngine.processSample(
+        TelemetrySample(
+          timestamp: t0.add(const Duration(minutes: 10)),
+          point: farAway,
+          speedKmh: 35,
+          motionMode: MotionMode.driving,
+          batteryPct: 50,
+          isCharging: false,
+          networkKind: NetworkKind.mobile5g,
+        ),
+      );
+      final s3 = soloEngine.processSample(
+        TelemetrySample(
+          timestamp: t0.add(const Duration(minutes: 25)),
+          point: farAway,
+          speedKmh: 3,
+          motionMode: MotionMode.walking,
+          batteryPct: 48,
+          isCharging: false,
+          networkKind: NetworkKind.mobile5g,
+        ),
+      );
+
+      final allSolo = [...s1, ...s2, ...s3];
+      expect(allSolo.any((e) => e.text == '我到了 家'), isTrue);
+      expect(allSolo.any((e) => e.text == '我离开了 家'), isTrue);
+      expect(allSolo.any((e) => e.text == '我上车出发了'), isTrue);
+      expect(allSolo.any((e) => e.text == '我下车了'), isTrue);
+      expect(allSolo.any((e) => e.text.startsWith('我手机电量仅剩 12%')), isTrue);
+      expect(allSolo.any((e) => e.text.startsWith('Ta ')), isFalse);
+    });
+
+    test('resetDailyState and reset clear stateful history cleanly', () {
+      final engine = AutoReportEngine(
+        senderId: 'me',
+        isMe: true,
+        geofences: const [homeFence],
+        useSelfPronoun: true,
+      );
+      final t0 = DateTime(2026, 11, 29, 15, 0);
+
+      final first = engine.processSample(
+        TelemetrySample(
+          timestamp: t0,
+          point: homeCenter,
+          speedKmh: 0,
+          motionMode: MotionMode.still,
+          batteryPct: 14,
+          isCharging: false,
+          networkKind: NetworkKind.wifi,
+          dailyScreenMinutes: 240,
+        ),
+      );
+      expect(first.any((e) => e.reportType == AutoReportType.arrivedPlace), isTrue);
+      expect(
+        first.any((e) => e.reportType == AutoReportType.screenTimeMilestone),
+        isTrue,
+      );
+
+      // resetDailyState only clears daily milestone, keeping geofence state
+      engine.resetDailyState();
+      final afterDailyReset = engine.processSample(
+        TelemetrySample(
+          timestamp: t0.add(const Duration(minutes: 5)),
+          point: homeCenter,
+          speedKmh: 0,
+          motionMode: MotionMode.still,
+          batteryPct: 13,
+          isCharging: false,
+          networkKind: NetworkKind.wifi,
+          dailyScreenMinutes: 245,
+        ),
+      );
+      expect(
+        afterDailyReset.any((e) => e.reportType == AutoReportType.arrivedPlace),
+        isFalse,
+      );
+      expect(
+        afterDailyReset
+            .any((e) => e.reportType == AutoReportType.screenTimeMilestone),
+        isTrue,
+      );
+
+      // Full reset clears geofence & low-battery state (e.g. unpair wipe)
+      engine.reset();
+      final afterFullReset = engine.processSample(
+        TelemetrySample(
+          timestamp: t0.add(const Duration(minutes: 10)),
+          point: homeCenter,
+          speedKmh: 0,
+          motionMode: MotionMode.still,
+          batteryPct: 12,
+          isCharging: false,
+          networkKind: NetworkKind.wifi,
+          dailyScreenMinutes: 250,
+        ),
+      );
+      expect(
+        afterFullReset.any((e) => e.reportType == AutoReportType.arrivedPlace),
+        isTrue,
+      );
+      expect(
+        afterFullReset.any((e) => e.reportType == AutoReportType.lowBattery),
+        isTrue,
+      );
+    });
+  });
+
+  group('CareReminderScheduler boundary determinism', () {
+    const scheduler = CareReminderScheduler();
+
+    test('respects disabled toggles, exact window edges, and year-end midnight crossover',
+        () {
+      // Both disabled -> never fires
+      expect(
+        scheduler.evaluate(
+          config: const CareReminderConfig(
+            waterEnabled: false,
+            bedtimeEnabled: false,
+          ),
+          now: DateTime(2026, 12, 31, 10, 30),
+          firedSlotKeys: const {},
+        ),
+        isEmpty,
+      );
+
+      const bedtimeCfg = CareReminderConfig(
+        waterEnabled: false,
+        bedtimeEnabled: true,
+        bedtimeHour: 23,
+        bedtimeMinute: 45,
+      );
+
+      // 1 second before scheduled -> suppressed
+      expect(
+        scheduler.evaluate(
+          config: bedtimeCfg,
+          now: DateTime(2026, 12, 31, 23, 44, 59),
+          firedSlotKeys: const {},
+        ),
+        isEmpty,
+      );
+
+      // Crosses year-end midnight (2027-01-01 00:30 == exact +45m window end) -> fires once
+      final nyFire = scheduler.evaluate(
+        config: bedtimeCfg,
+        now: DateTime(2027, 1, 1, 0, 30),
+        firedSlotKeys: const {},
+        partnerNickname: '   ',
+      );
+      expect(nyFire.length, equals(1));
+      expect(nyFire.first.slotKey, equals('2026-12-31:bedtime:23:45'));
+      expect(nyFire.first.body, contains('另一半'));
+
+      // 1 second past +45m window -> suppressed
+      expect(
+        scheduler.evaluate(
+          config: bedtimeCfg,
+          now: DateTime(2027, 1, 1, 0, 30, 1),
+          firedSlotKeys: const {},
+        ),
+        isEmpty,
+      );
+
+      // UTC DateTime evaluates deterministically without local timezone shift
+      final utcFire = scheduler.evaluate(
+        config: bedtimeCfg,
+        now: DateTime.utc(2027, 1, 1, 0, 10),
+        firedSlotKeys: const {},
+      );
+      expect(utcFire.length, equals(1));
+      expect(utcFire.first.slotKey, equals('2026-12-31:bedtime:23:45'));
+
+      // pruneFiredKeys retains only today & calendar yesterday across year rollover
+      final pruned = scheduler.pruneFiredKeys(
+        {
+          '2026-12-29:water:10:30',
+          '2026-12-30:bedtime:23:45',
+          '2026-12-31:bedtime:23:45',
+          '2027-01-01:water:10:30',
+          '2027-01-02:water:10:30',
+        },
+        DateTime(2027, 1, 1, 11, 0),
+      );
+      expect(
+        pruned,
+        equals({'2026-12-31:bedtime:23:45', '2027-01-01:water:10:30'}),
+      );
     });
   });
 }

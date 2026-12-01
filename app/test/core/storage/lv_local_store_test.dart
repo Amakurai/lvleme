@@ -1,10 +1,14 @@
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lvleme/core/geo/coord_converter.dart';
 import 'package:lvleme/core/geo/stay_clusterer.dart';
 import 'package:lvleme/core/models/lv_models.dart';
 import 'package:lvleme/core/storage/lv_local_store.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
   group('LvLocalStore persistence', () {
     test('persists and restores LocalUserProfile with avatarKey and photo',
         () async {
@@ -170,6 +174,176 @@ void main() {
       expect(newest.trackPoints.length, lessThanOrEqualTo(360));
       expect(newest.networkIntervals.length, equals(120));
       expect(newest.networkIntervals.last.label, equals('Net-149'));
+    });
+
+    test(
+        'migrates legacy monolithic daily reports to per-day sharded keys and writes single day only',
+        () async {
+      final legacyPayload = {
+        '2026-11-28': DailyPhoneReport.empty('2026-11-28')
+            .copyWith(unlockCount: 11, screenTimeMinutes: 140)
+            .toJson(),
+        '2026-11-29': DailyPhoneReport.empty('2026-11-29')
+            .copyWith(unlockCount: 22, screenTimeMinutes: 260)
+            .toJson(),
+        '2026-11-bad': {'day_key': 12345}, // malformed single day
+      };
+      SharedPreferences.setMockInitialValues({
+        'lv_local_daily_reports_v1': jsonEncode(legacyPayload),
+      });
+
+      final store1 = LvLocalStore(inMemoryOnly: false);
+      final migrated = await store1.loadDailyReports(maxDays: 7);
+      expect(migrated.keys, containsAll(['2026-11-28', '2026-11-29']));
+      expect(migrated['2026-11-28']!.unlockCount, equals(11));
+      expect(migrated['2026-11-29']!.unlockCount, equals(22));
+
+      final prefs = await SharedPreferences.getInstance();
+      // Legacy monolithic key must be removed after migration
+      expect(prefs.containsKey('lv_local_daily_reports_v1'), isFalse);
+      expect(prefs.containsKey('lv_local_daily_report_v2_me_2026-11-28'), isTrue);
+      expect(prefs.containsKey('lv_local_daily_report_v2_me_2026-11-29'), isTrue);
+      expect(prefs.containsKey('lv_local_daily_report_index_v2_me'), isTrue);
+
+      // Update only 2026-11-29 and verify 2026-11-28 raw shard stays untouched
+      final day28Before = prefs.getString('lv_local_daily_report_v2_me_2026-11-28');
+      await store1.saveDailyReport(
+        migrated['2026-11-29']!.copyWith(unlockCount: 35),
+      );
+      expect(
+        prefs.getString('lv_local_daily_report_v2_me_2026-11-28'),
+        equals(day28Before),
+      );
+
+      // Partner scope is stored independently from 'me'
+      await store1.saveDailyReport(
+        DailyPhoneReport.empty('2026-11-29').copyWith(unlockCount: 99),
+        isPartner: true,
+      );
+      expect(
+        prefs.containsKey('lv_local_daily_report_v2_partner_2026-11-29'),
+        isTrue,
+      );
+
+      // Cold restart restores both scopes from sharded keys
+      final store2 = LvLocalStore(inMemoryOnly: false);
+      expect((await store2.loadDailyReport('2026-11-29'))?.unlockCount, equals(35));
+      expect(
+        (await store2.loadDailyReport('2026-11-29', isPartner: true))?.unlockCount,
+        equals(99),
+      );
+
+      // Saving an 8th day prunes the oldest shard key from SharedPreferences
+      for (var d = 23; d <= 27; d++) {
+        await store2.saveDailyReport(
+          DailyPhoneReport.empty('2026-11-$d').copyWith(unlockCount: d),
+          maxDays: 7,
+        );
+      }
+      await store2.saveDailyReport(
+        DailyPhoneReport.empty('2026-11-30').copyWith(unlockCount: 40),
+        maxDays: 7,
+      );
+      expect(prefs.containsKey('lv_local_daily_report_v2_me_2026-11-23'), isFalse);
+      expect(prefs.containsKey('lv_local_daily_report_v2_me_2026-11-30'), isTrue);
+    });
+
+    test('isolates corrupted geofence entries without losing valid geofences',
+        () async {
+      SharedPreferences.setMockInitialValues({
+        'lv_local_geofences_v1': jsonEncode([
+          const GeofencePlace(
+            id: 'home',
+            name: '温馨小屋',
+            category: 'home',
+            center: GeoPoint(30.6215, 104.0598),
+          ).toJson(),
+          {'id': 'corrupt', 'name': '缺坐标'}, // missing lat/lng
+          'not-a-map',
+          const GeofencePlace(
+            id: 'company',
+            name: '公司',
+            category: 'company',
+            center: GeoPoint(30.6548, 104.0785),
+          ).toJson(),
+        ]),
+      });
+
+      final store = LvLocalStore(inMemoryOnly: false);
+      final fences = await store.loadGeofences();
+      expect(fences, isNotNull);
+      expect(fences!.length, equals(2));
+      expect(fences.map((f) => f.id), equals(['home', 'company']));
+    });
+
+    test('retries SharedPreferences after backoff instead of permanently disabling',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      var now = DateTime(2026, 12, 1, 10, 0, 0);
+      var attempts = 0;
+      var shouldFail = true;
+
+      final store = LvLocalStore(
+        inMemoryOnly: false,
+        prefsRetryBackoff: const Duration(seconds: 30),
+        clock: () => now,
+        prefsProvider: () async {
+          attempts++;
+          if (shouldFail) {
+            throw StateError('Transient cold-start timeout');
+          }
+          return SharedPreferences.getInstance();
+        },
+      );
+
+      // 1. First write fails prefs lookup -> falls back to memory & enters 30s backoff
+      await store.saveDarkModePreference('dark');
+      expect(attempts, equals(1));
+      expect(await store.loadDarkModePreference(), equals('dark'));
+
+      // 2. Within backoff window (T+10s) -> does NOT retry prefsProvider yet
+      now = now.add(const Duration(seconds: 10));
+      await store.saveDarkModePreference('light');
+      expect(attempts, equals(1));
+
+      // 3. After 30s backoff expires -> retries, succeeds, and persists to SharedPreferences
+      now = now.add(const Duration(seconds: 25));
+      shouldFail = false;
+      await store.saveDarkModePreference('dark');
+      expect(attempts, equals(2));
+
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getString('lv_local_dark_mode_v1'), equals('dark'));
+    });
+
+    test('persists PrivacyPreferences and DarkModePreference cleanly', () async {
+      SharedPreferences.setMockInitialValues({});
+      final store = LvLocalStore(inMemoryOnly: false);
+
+      expect(await store.loadPrivacyPreferences(), isNull);
+      expect(await store.loadDarkModePreference(), equals('system'));
+
+      final prefsModel = PrivacyPreferences(
+        shareLocation: false,
+        sharePhoneReport: true,
+        shareAutoReport: false,
+        paused: true,
+        pausedUntil: DateTime(2026, 12, 1, 22, 0),
+        pausedBy: 'user-a',
+      );
+      await store.savePrivacyPreferences(prefsModel);
+      await store.saveDarkModePreference('dark');
+
+      final reloadedStore = LvLocalStore(inMemoryOnly: false);
+      final loadedPrivacy = await reloadedStore.loadPrivacyPreferences();
+      expect(loadedPrivacy, equals(prefsModel));
+      expect(await reloadedStore.loadDarkModePreference(), equals('dark'));
+
+      await reloadedStore.saveDarkModePreference('invalid_mode');
+      expect(await reloadedStore.loadDarkModePreference(), equals('system'));
+
+      await reloadedStore.clearPrivacyPreferences();
+      expect(await reloadedStore.loadPrivacyPreferences(), isNull);
     });
   });
 }

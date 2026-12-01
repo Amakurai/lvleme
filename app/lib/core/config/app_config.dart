@@ -13,25 +13,35 @@ class AppConfig {
 
   final String supabaseUrl;
   final String supabaseAnonKey;
+
+  /// Optional AMap Web REST key used for reverse geocoding.
   final String amapWebKey;
+
+  /// Legacy placeholder retained for backward constructor compatibility only.
+  /// Not consumed by the tile-based map renderer and excluded from [hasAmapKey].
   final String amapAndroidKey;
+
+  /// Legacy placeholder retained for backward constructor compatibility only.
+  /// Not consumed by the tile-based map renderer and excluded from [hasAmapKey].
   final String amapIosKey;
 
   static const AppConfig fromEnvironment = AppConfig(
     supabaseUrl: String.fromEnvironment('SUPABASE_URL'),
     supabaseAnonKey: String.fromEnvironment('SUPABASE_ANON_KEY'),
     amapWebKey: String.fromEnvironment('AMAP_WEB_KEY'),
-    amapAndroidKey: String.fromEnvironment('AMAP_ANDROID_KEY'),
-    amapIosKey: String.fromEnvironment('AMAP_IOS_KEY'),
   );
 
   bool get hasSupabaseConfig =>
       supabaseUrl.trim().isNotEmpty && supabaseAnonKey.trim().isNotEmpty;
 
-  bool get hasAmapKey =>
-      amapWebKey.trim().isNotEmpty ||
-      amapAndroidKey.trim().isNotEmpty ||
-      amapIosKey.trim().isNotEmpty;
+  /// Whether a usable AMap Web REST key is configured for reverse geocoding.
+  bool get hasAmapWebKey => amapWebKey.trim().isNotEmpty;
+
+  /// Backward-compatible alias for [hasAmapWebKey].
+  ///
+  /// Intentionally ignores unused legacy [amapAndroidKey] / [amapIosKey]
+  /// placeholders so callers are not misled when only native keys were set.
+  bool get hasAmapKey => hasAmapWebKey;
 
   AppConfig copyWith({
     String? supabaseUrl,

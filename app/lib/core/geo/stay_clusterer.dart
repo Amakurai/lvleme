@@ -82,10 +82,15 @@ class StayClusterer {
   const StayClusterer({
     this.stayRadiusMeters = 85.0,
     this.minStayDuration = const Duration(minutes: 5),
+    this.maxAccuracyMeters = 80.0,
   });
 
   final double stayRadiusMeters;
   final Duration minStayDuration;
+
+  /// GPS samples with `accuracyMeters > maxAccuracyMeters` are filtered out
+  /// during segmentation whenever at least one more accurate sample exists.
+  final double maxAccuracyMeters;
 
   /// Simplifies raw GPS points using Douglas-Peucker with a meter tolerance.
   List<TrackPoint> simplifyTrack(
@@ -128,8 +133,13 @@ class StayClusterer {
     final sorted = List<TrackPoint>.of(rawPoints)
       ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
 
-    if (sorted.length == 1) {
-      final p = sorted.first;
+    // Filter out low-accuracy GPS drift points whenever accurate samples exist.
+    final accurate =
+        sorted.where((p) => p.accuracyMeters <= maxAccuracyMeters).toList();
+    final filtered = accurate.isNotEmpty ? accurate : sorted;
+
+    if (filtered.length == 1) {
+      final p = filtered.first;
       return [
         JourneySegment(
           type: JourneySegmentType.stay,
@@ -143,52 +153,101 @@ class StayClusterer {
       ];
     }
 
-    // Step 1: Identify candidate stay clusters.
+    // Step 1: Identify candidate stay clusters using a running centroid and
+    // 1-point lookahead noise tolerance so a single indoor GPS drift spike
+    // never fragments a continuous stay.
     final stays = <_StayWindow>[];
     var i = 0;
-    while (i < sorted.length) {
+    while (i < filtered.length) {
+      var sumLat = filtered[i].point.lat;
+      var sumLng = filtered[i].point.lng;
+      var count = 1;
+      var lastInClusterIdx = i;
+      final memberIndices = <int>[i];
       var j = i + 1;
-      while (j < sorted.length) {
+
+      while (j < filtered.length) {
+        final centroid = GeoPoint(sumLat / count, sumLng / count);
         final dist =
-            CoordConverter.haversineMeters(sorted[i].point, sorted[j].point);
-        if (dist > stayRadiusMeters) {
-          break;
+            CoordConverter.haversineMeters(centroid, filtered[j].point);
+        if (dist <= stayRadiusMeters) {
+          sumLat += filtered[j].point.lat;
+          sumLng += filtered[j].point.lng;
+          count++;
+          memberIndices.add(j);
+          lastInClusterIdx = j;
+          j++;
+          continue;
         }
-        j++;
+        // Lookahead 1 sample to bridge an isolated noise jump without
+        // contaminating the cluster centroid or points.
+        if (j + 1 < filtered.length) {
+          final nextDist =
+              CoordConverter.haversineMeters(centroid, filtered[j + 1].point);
+          if (nextDist <= stayRadiusMeters) {
+            sumLat += filtered[j + 1].point.lat;
+            sumLng += filtered[j + 1].point.lng;
+            count++;
+            memberIndices.add(j + 1);
+            lastInClusterIdx = j + 1;
+            j += 2;
+            continue;
+          }
+        }
+        break;
       }
-      final endIdx = j - 1;
-      final duration =
-          sorted[endIdx].timestamp.difference(sorted[i].timestamp);
+
+      final duration = filtered[lastInClusterIdx]
+          .timestamp
+          .difference(filtered[i].timestamp);
       if (duration >= minStayDuration) {
-        stays.add(_StayWindow(startIndex: i, endIndex: endIdx));
-        i = j;
+        stays.add(
+          _StayWindow(
+            startIndex: i,
+            endIndex: lastInClusterIdx,
+            memberIndices: memberIndices,
+          ),
+        );
+        i = lastInClusterIdx + 1;
       } else {
         i++;
       }
     }
 
     if (stays.isEmpty) {
-      return [_buildMoveSegment(sorted)];
+      return [_buildMoveSegment(filtered)];
     }
 
     // Step 2: Interleave move segments between discovered stays.
+    // Avoid emitting bogus 2-point move segments when two stays are directly
+    // adjacent (`stay.startIndex == prevStayEnd + 1`) with no intermediate
+    // movement samples between them.
     final segments = <JourneySegment>[];
-    var cursor = 0;
+    int? prevStayEnd;
 
     for (final stay in stays) {
-      if (stay.startIndex > cursor) {
-        final moveSlice = sorted.sublist(cursor, stay.startIndex + 1);
-        if (moveSlice.length >= 2) {
+      if (prevStayEnd == null) {
+        if (stay.startIndex > 0) {
+          final leadingMove = filtered.sublist(0, stay.startIndex + 1);
+          if (leadingMove.length >= 2) {
+            segments.add(_buildMoveSegment(leadingMove));
+          }
+        }
+      } else if (stay.startIndex > prevStayEnd + 1) {
+        final moveSlice = filtered.sublist(prevStayEnd, stay.startIndex + 1);
+        if (moveSlice.length >= 3) {
           segments.add(_buildMoveSegment(moveSlice));
         }
       }
 
-      final staySlice = sorted.sublist(stay.startIndex, stay.endIndex + 1);
+      final staySlice = [
+        for (final idx in stay.memberIndices) filtered[idx],
+      ];
       final centroid = _centroid(staySlice);
       final label = staySlice
-              .map((e) => e.placeName)
-              .whereType<String>()
-              .firstWhere((e) => e.isNotEmpty, orElse: () => '停留点');
+          .map((e) => e.placeName)
+          .whereType<String>()
+          .firstWhere((e) => e.isNotEmpty, orElse: () => '停留点');
 
       segments.add(
         JourneySegment(
@@ -201,11 +260,11 @@ class StayClusterer {
           points: staySlice,
         ),
       );
-      cursor = stay.endIndex;
+      prevStayEnd = stay.endIndex;
     }
 
-    if (cursor < sorted.length - 1) {
-      final trailingMove = sorted.sublist(cursor);
+    if (prevStayEnd != null && prevStayEnd < filtered.length - 1) {
+      final trailingMove = filtered.sublist(prevStayEnd);
       if (trailingMove.length >= 2) {
         segments.add(_buildMoveSegment(trailingMove));
       }
@@ -245,6 +304,9 @@ class StayClusterer {
     return GeoPoint(lat / slice.length, lng / slice.length);
   }
 
+  /// Shortest distance in meters from [p] to the **finite line segment**
+  /// `[lineStart, lineEnd]`. Falls back to point-to-point distance when the
+  /// segment is degenerate so round-trip trajectories are never flattened.
   double _perpendicularDistanceMeters(
     GeoPoint p,
     GeoPoint lineStart,
@@ -255,19 +317,42 @@ class StayClusterer {
       return CoordConverter.haversineMeters(p, lineStart);
     }
     // Local equirectangular projection is accurate to centimeters over city spans.
-    final cosLat = math.cos(lineStart.lat * math.pi / 180.0);
+    final midLat = (lineStart.lat + lineEnd.lat) * 0.5;
+    final cosLat = math.cos(midLat * math.pi / 180.0);
     const mPerDeg = 111320.0;
-    final x0 = (p.lng - lineStart.lng) * mPerDeg * cosLat;
-    final y0 = (p.lat - lineStart.lat) * mPerDeg;
-    final x1 = (lineEnd.lng - lineStart.lng) * mPerDeg * cosLat;
-    final y1 = (lineEnd.lat - lineStart.lat) * mPerDeg;
-    final area2 = (x1 * y0 - y1 * x0).abs();
-    return area2 / math.sqrt(x1 * x1 + y1 * y1);
+    final apX = _deltaLng(lineStart.lng, p.lng) * mPerDeg * cosLat;
+    final apY = (p.lat - lineStart.lat) * mPerDeg;
+    final abX = _deltaLng(lineStart.lng, lineEnd.lng) * mPerDeg * cosLat;
+    final abY = (lineEnd.lat - lineStart.lat) * mPerDeg;
+    final abLenSq = abX * abX + abY * abY;
+    if (abLenSq < 1e-12) {
+      return CoordConverter.haversineMeters(p, lineStart);
+    }
+    final t = ((apX * abX + apY * abY) / abLenSq).clamp(0.0, 1.0);
+    final dx = apX - abX * t;
+    final dy = apY - abY * t;
+    return math.sqrt(dx * dx + dy * dy);
+  }
+
+  double _deltaLng(double fromLng, double toLng) {
+    var d = toLng - fromLng;
+    if (d > 180.0) {
+      d -= 360.0;
+    } else if (d < -180.0) {
+      d += 360.0;
+    }
+    return d;
   }
 }
 
 class _StayWindow {
-  const _StayWindow({required this.startIndex, required this.endIndex});
+  const _StayWindow({
+    required this.startIndex,
+    required this.endIndex,
+    required this.memberIndices,
+  });
+
   final int startIndex;
   final int endIndex;
+  final List<int> memberIndices;
 }

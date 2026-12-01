@@ -856,6 +856,33 @@ class PermissionHealthSnapshot {
 
   bool get isAllGranted => grantedCount == totalCount;
 
+  /// Platform-aware total permission count.
+  ///
+  /// Android audits all 6 permissions; iOS only supports 4 system items
+  /// (`fineLocation`, `backgroundLocation`, `notifications`, and
+  /// `batteryOptimizationIgnored`), excluding Android-only `phoneState` and
+  /// `usageStats`.
+  int totalCountFor({bool isIos = false}) => isIos ? 4 : totalCount;
+
+  /// Platform-aware granted permission count.
+  int grantedCountFor({bool isIos = false}) {
+    if (!isIos) return grantedCount;
+    return (fineLocation ? 1 : 0) +
+        (backgroundLocation ? 1 : 0) +
+        (notifications ? 1 : 0) +
+        (batteryOptimizationIgnored ? 1 : 0);
+  }
+
+  /// Platform-aware completion ratio in `[0.0, 1.0]`.
+  double completionRatioFor({bool isIos = false}) {
+    final total = totalCountFor(isIos: isIos);
+    return total == 0 ? 1.0 : grantedCountFor(isIos: isIos) / total;
+  }
+
+  /// Platform-aware check for whether all supported permissions are granted.
+  bool isAllGrantedFor({bool isIos = false}) =>
+      grantedCountFor(isIos: isIos) == totalCountFor(isIos: isIos);
+
   PermissionHealthSnapshot copyWith({
     bool? fineLocation,
     bool? backgroundLocation,
@@ -1070,6 +1097,109 @@ class SleepRhythmSummary {
   final String sleepQualityNote;
 }
 
+/// Locally persisted couple privacy sharing toggles & timed pause state.
+class PrivacyPreferences {
+  const PrivacyPreferences({
+    this.shareLocation = true,
+    this.sharePhoneReport = true,
+    this.shareAutoReport = true,
+    this.paused = false,
+    this.pausedUntil,
+    this.pausedBy,
+  });
+
+  final bool shareLocation;
+  final bool sharePhoneReport;
+  final bool shareAutoReport;
+  final bool paused;
+
+  /// Optional auto-resume timestamp when a timed pause is active.
+  final DateTime? pausedUntil;
+
+  /// Optional user ID that initiated the current pause.
+  final String? pausedBy;
+
+  /// Returns `true` when sharing is actively paused at [now].
+  ///
+  /// Automatically evaluates to `false` once [pausedUntil] has been reached.
+  bool isPausedAt(DateTime now) {
+    if (!paused) return false;
+    if (pausedUntil != null && !now.isBefore(pausedUntil!)) {
+      return false;
+    }
+    return true;
+  }
+
+  PrivacyPreferences copyWith({
+    bool? shareLocation,
+    bool? sharePhoneReport,
+    bool? shareAutoReport,
+    bool? paused,
+    DateTime? pausedUntil,
+    bool clearPausedUntil = false,
+    String? pausedBy,
+    bool clearPausedBy = false,
+  }) {
+    return PrivacyPreferences(
+      shareLocation: shareLocation ?? this.shareLocation,
+      sharePhoneReport: sharePhoneReport ?? this.sharePhoneReport,
+      shareAutoReport: shareAutoReport ?? this.shareAutoReport,
+      paused: paused ?? this.paused,
+      pausedUntil:
+          clearPausedUntil ? null : (pausedUntil ?? this.pausedUntil),
+      pausedBy: clearPausedBy ? null : (pausedBy ?? this.pausedBy),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'share_location': shareLocation,
+        'share_phone_report': sharePhoneReport,
+        'share_auto_report': shareAutoReport,
+        'paused': paused,
+        if (pausedUntil != null) 'paused_until': pausedUntil!.toIso8601String(),
+        if (pausedBy != null && pausedBy!.isNotEmpty) 'paused_by': pausedBy,
+      };
+
+  factory PrivacyPreferences.fromJson(Map<String, dynamic> json) {
+    final rawPausedUntil = json['paused_until'] as String?;
+    final rawPausedBy = json['paused_by'] as String?;
+    return PrivacyPreferences(
+      shareLocation: json['share_location'] as bool? ?? true,
+      sharePhoneReport: json['share_phone_report'] as bool? ?? true,
+      shareAutoReport: json['share_auto_report'] as bool? ?? true,
+      paused: json['paused'] as bool? ?? false,
+      pausedUntil: (rawPausedUntil != null && rawPausedUntil.isNotEmpty)
+          ? DateTime.tryParse(rawPausedUntil)
+          : null,
+      pausedBy: (rawPausedBy != null && rawPausedBy.isNotEmpty)
+          ? rawPausedBy
+          : null,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is PrivacyPreferences &&
+        other.shareLocation == shareLocation &&
+        other.sharePhoneReport == sharePhoneReport &&
+        other.shareAutoReport == shareAutoReport &&
+        other.paused == paused &&
+        other.pausedUntil == pausedUntil &&
+        other.pausedBy == pausedBy;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+        shareLocation,
+        sharePhoneReport,
+        shareAutoReport,
+        paused,
+        pausedUntil,
+        pausedBy,
+      );
+}
+
 class CoupleSession {
   const CoupleSession({
     required this.coupleId,
@@ -1085,6 +1215,7 @@ class CoupleSession {
     this.shareLocation = true,
     this.sharePhoneReport = true,
     this.shareAutoReport = true,
+    this.pausedUntil,
     this.mapEngine = MapEngineType.amap,
     this.locationPowerMode = LocationPowerMode.adaptive,
     this.anniversaryDate,
@@ -1108,6 +1239,7 @@ class CoupleSession {
   final bool shareLocation;
   final bool sharePhoneReport;
   final bool shareAutoReport;
+  final DateTime? pausedUntil;
   final MapEngineType mapEngine;
   final LocationPowerMode locationPowerMode;
   final DateTime? anniversaryDate;
@@ -1137,6 +1269,8 @@ class CoupleSession {
     bool? shareLocation,
     bool? sharePhoneReport,
     bool? shareAutoReport,
+    DateTime? pausedUntil,
+    bool clearPausedUntil = false,
     MapEngineType? mapEngine,
     LocationPowerMode? locationPowerMode,
     DateTime? anniversaryDate,
@@ -1157,6 +1291,8 @@ class CoupleSession {
       shareLocation: shareLocation ?? this.shareLocation,
       sharePhoneReport: sharePhoneReport ?? this.sharePhoneReport,
       shareAutoReport: shareAutoReport ?? this.shareAutoReport,
+      pausedUntil:
+          clearPausedUntil ? null : (pausedUntil ?? this.pausedUntil),
       mapEngine: mapEngine ?? this.mapEngine,
       locationPowerMode: locationPowerMode ?? this.locationPowerMode,
       anniversaryDate: clearAnniversaryDate

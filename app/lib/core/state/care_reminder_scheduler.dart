@@ -42,17 +42,23 @@ class CareReminderScheduler {
     bool isSoloMode = false,
     String partnerNickname = '另一半',
   }) {
+    if (triggerWindow.isNegative ||
+        (!config.waterEnabled && !config.bedtimeEnabled)) {
+      return const [];
+    }
+
+    final displayPartner =
+        partnerNickname.trim().isEmpty ? '另一半' : partnerNickname.trim();
     final triggered = <CareReminderTrigger>[];
-    final todayKey = _dayKey(now);
 
     if (config.waterEnabled) {
       for (final (hour, minute) in waterSlots) {
-        final scheduled = DateTime(now.year, now.month, now.day, hour, minute);
-        final diff = now.difference(scheduled);
-        if (!diff.isNegative && diff <= triggerWindow) {
+        final matched = _matchSlotWindow(now, hour: hour, minute: minute);
+        if (matched != null) {
+          final slotDayKey = _dayKey(matched);
           final hh = hour.toString().padLeft(2, '0');
           final mm = minute.toString().padLeft(2, '0');
-          final slotKey = '$todayKey:water:$hh:$mm';
+          final slotKey = '$slotDayKey:water:$hh:$mm';
           if (!firedSlotKeys.contains(slotKey)) {
             triggered.add(
               CareReminderTrigger(
@@ -60,7 +66,7 @@ class CareReminderScheduler {
                 title: '喝水关怀 · 绿了么',
                 body: isSoloMode
                     ? '忙了一会儿啦，记得起身喝杯温水补充能量哦'
-                    : '记得喝杯温水哦，也可以顺手提醒 $partnerNickname 补补水',
+                    : '记得喝杯温水哦，也可以顺手提醒 $displayPartner 补补水',
                 stickerId: 'drink_water',
               ),
             );
@@ -70,36 +76,28 @@ class CareReminderScheduler {
     }
 
     if (config.bedtimeEnabled) {
-      final todayScheduled = DateTime(
-        now.year,
-        now.month,
-        now.day,
-        config.bedtimeHour,
-        config.bedtimeMinute,
+      final bedtimeHour = config.bedtimeHour.clamp(0, 23);
+      final bedtimeMinute = config.bedtimeMinute.clamp(0, 59);
+      final matchedScheduled = _matchSlotWindow(
+        now,
+        hour: bedtimeHour,
+        minute: bedtimeMinute,
       );
-      final yesterdayScheduled =
-          todayScheduled.subtract(const Duration(days: 1));
-
-      DateTime? matchedScheduled;
-      final diffToday = now.difference(todayScheduled);
-      final diffYesterday = now.difference(yesterdayScheduled);
-      if (!diffToday.isNegative && diffToday <= triggerWindow) {
-        matchedScheduled = todayScheduled;
-      } else if (!diffYesterday.isNegative && diffYesterday <= triggerWindow) {
-        matchedScheduled = yesterdayScheduled;
-      }
 
       if (matchedScheduled != null) {
         final slotDayKey = _dayKey(matchedScheduled);
-        final slotKey = '$slotDayKey:bedtime:${config.formattedBedtime}';
+        final hh = bedtimeHour.toString().padLeft(2, '0');
+        final mm = bedtimeMinute.toString().padLeft(2, '0');
+        final formatted = '$hh:$mm';
+        final slotKey = '$slotDayKey:bedtime:$formatted';
         if (!firedSlotKeys.contains(slotKey)) {
           triggered.add(
             CareReminderTrigger(
               slotKey: slotKey,
               title: '晚安作息提醒 · 绿了么',
               body: isSoloMode
-                  ? '已经到 ${config.formattedBedtime} 啦，放下手机早点休息吧'
-                  : '已经到 ${config.formattedBedtime} 啦，和 $partnerNickname 说声晚安早点安睡吧',
+                  ? '已经到 $formatted 啦，放下手机早点休息吧'
+                  : '已经到 $formatted 啦，和 $displayPartner 说声晚安早点安睡吧',
               stickerId: 'good_night',
             ),
           );
@@ -110,13 +108,47 @@ class CareReminderScheduler {
     return triggered;
   }
 
-  /// Retains only slot keys from today and yesterday so local storage never grows.
+  /// Retains only slot keys from today and calendar yesterday so local storage
+  /// stays bounded deterministically across midnight, month/year rollovers, and
+  /// DST transitions.
   Set<String> pruneFiredKeys(Set<String> keys, DateTime now) {
+    if (keys.isEmpty) return <String>{};
     final today = _dayKey(now);
-    final yesterday = _dayKey(now.subtract(const Duration(days: 1)));
+    final yesterday = _dayKey(_atTime(now, dayOffset: -1, hour: 0, minute: 0));
     return keys
         .where((k) => k.startsWith('$today:') || k.startsWith('$yesterday:'))
         .toSet();
+  }
+
+  DateTime? _matchSlotWindow(
+    DateTime now, {
+    required int hour,
+    required int minute,
+  }) {
+    final todayScheduled = _atTime(now, dayOffset: 0, hour: hour, minute: minute);
+    final diffToday = now.difference(todayScheduled);
+    if (!diffToday.isNegative && diffToday <= triggerWindow) {
+      return todayScheduled;
+    }
+
+    final yesterdayScheduled =
+        _atTime(now, dayOffset: -1, hour: hour, minute: minute);
+    final diffYesterday = now.difference(yesterdayScheduled);
+    if (!diffYesterday.isNegative && diffYesterday <= triggerWindow) {
+      return yesterdayScheduled;
+    }
+    return null;
+  }
+
+  static DateTime _atTime(
+    DateTime ref, {
+    required int dayOffset,
+    required int hour,
+    required int minute,
+  }) {
+    return ref.isUtc
+        ? DateTime.utc(ref.year, ref.month, ref.day + dayOffset, hour, minute)
+        : DateTime(ref.year, ref.month, ref.day + dayOffset, hour, minute);
   }
 
   static String _dayKey(DateTime dt) =>

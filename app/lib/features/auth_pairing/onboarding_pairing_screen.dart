@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
@@ -8,9 +10,10 @@ import '../../core/models/lv_models.dart';
 import '../../core/state/lv_app_controller.dart';
 import '../../core/theme/lv_illustrations.dart';
 import '../../core/theme/lv_theme.dart';
+import 'pairing_screen.dart';
 
 /// Full-screen first-launch onboarding & real-time mutual pairing flow shown
-/// whenever connected to a live Supabase backend before pairing is completed.
+/// whenever connected to a live backend before pairing is completed.
 class OnboardingPairingScreen extends ConsumerStatefulWidget {
   const OnboardingPairingScreen({super.key});
 
@@ -21,6 +24,8 @@ class OnboardingPairingScreen extends ConsumerStatefulWidget {
 
 class _OnboardingPairingScreenState
     extends ConsumerState<OnboardingPairingScreen> {
+  static const Duration _inviteValidity = Duration(minutes: 15);
+
   final TextEditingController _nicknameCtrl = TextEditingController();
   final TextEditingController _codeCtrl = TextEditingController();
   final ImagePicker _picker = ImagePicker();
@@ -28,15 +33,113 @@ class _OnboardingPairingScreenState
   String _selectedAvatarKey = 'avatar_bear';
   bool _hydratedProfile = false;
   bool _userEditedProfile = false;
-  bool _busy = false;
+
+  // Independent loading states so actions never block unrelated buttons
+  bool _creatingInvite = false;
+  bool _redeemingInvite = false;
+  bool _enteringSolo = false;
+  bool _enteringDemo = false;
   bool _uploadingPhoto = false;
+
+  DateTime? _inviteExpiresAt;
+  Duration _inviteRemaining = Duration.zero;
+  Timer? _countdownTimer;
+  String? _trackedInviteCode;
+
   String? _errorMsg;
 
   @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _consumePendingDeepLinkCode();
+      final existingCode = ref.read(lvAppProvider).session.inviteCode;
+      if (existingCode != null && existingCode.isNotEmpty) {
+        _startInviteCountdown(existingCode);
+      }
+    });
+  }
+
+  @override
   void dispose() {
+    _countdownTimer?.cancel();
     _nicknameCtrl.dispose();
     _codeCtrl.dispose();
     super.dispose();
+  }
+
+  void _showSnack(String message) {
+    if (!mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(message),
+        duration: const Duration(seconds: 2),
+      ),
+    );
+  }
+
+  void _consumePendingDeepLinkCode() {
+    final pending =
+        ref.read(lvAppProvider.notifier).consumePendingDeepLinkInviteCode();
+    if (pending == null || pending.isEmpty) return;
+    final extracted =
+        extractPairingInviteCode(pending) ?? pending.trim().toUpperCase();
+    if (extracted.isEmpty) return;
+    _codeCtrl.text =
+        extracted.length > 6 ? extracted.substring(0, 6) : extracted;
+    _codeCtrl.selection =
+        TextSelection.collapsed(offset: _codeCtrl.text.length);
+    setState(() => _errorMsg = null);
+    _showSnack('已自动填入邀请链接中的配对码 ${_codeCtrl.text}');
+  }
+
+  void _startInviteCountdown(String code) {
+    if (_trackedInviteCode == code && _inviteExpiresAt != null) return;
+    _trackedInviteCode = code;
+    _inviteExpiresAt = DateTime.now().add(_inviteValidity);
+    _inviteRemaining = _inviteValidity;
+    _countdownTimer?.cancel();
+    _countdownTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (!mounted || _inviteExpiresAt == null) {
+        timer.cancel();
+        return;
+      }
+      final left = _inviteExpiresAt!.difference(DateTime.now());
+      if (left <= Duration.zero) {
+        timer.cancel();
+        setState(() => _inviteRemaining = Duration.zero);
+      } else {
+        setState(() => _inviteRemaining = left);
+      }
+    });
+    if (mounted) setState(() {});
+  }
+
+  String _formatCountdown(Duration d) {
+    final totalSec = d.inSeconds.clamp(0, _inviteValidity.inSeconds);
+    final mins = (totalSec ~/ 60).toString().padLeft(2, '0');
+    final secs = (totalSec % 60).toString().padLeft(2, '0');
+    return '$mins:$secs';
+  }
+
+  Future<void> _pasteInviteCodeFromClipboard() async {
+    try {
+      final data = await Clipboard.getData(Clipboard.kTextPlain);
+      final extracted = extractPairingInviteCode(data?.text);
+      if (extracted == null) {
+        _showSnack('剪贴板中未识别到 6 位配对邀请码或邀请链接');
+        return;
+      }
+      _codeCtrl.text = extracted;
+      _codeCtrl.selection = TextSelection.collapsed(offset: extracted.length);
+      setState(() => _errorMsg = null);
+      _showSnack('已粘贴邀请码 $extracted');
+    } catch (_) {
+      _showSnack('暂时无法读取剪贴板，请手动输入 6 位邀请码');
+    }
   }
 
   Future<void> _pickAvatarPhoto(ImageSource source) async {
@@ -76,9 +179,10 @@ class _OnboardingPairingScreenState
   }
 
   Future<void> _showPhotoSourceSheet() async {
+    final adaptive = context.lvColors;
     await showModalBottomSheet<void>(
       context: context,
-      backgroundColor: LvColors.cardWhite,
+      backgroundColor: adaptive.card,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(26)),
       ),
@@ -93,19 +197,23 @@ class _OnboardingPairingScreenState
                 width: 38,
                 height: 4,
                 decoration: BoxDecoration(
-                  color: LvColors.divider,
+                  color: adaptive.divider,
                   borderRadius: BorderRadius.circular(99),
                 ),
               ),
               const SizedBox(height: 14),
-              const Text(
+              Text(
                 '选择你的真实头像',
-                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+                style: TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w800,
+                  color: adaptive.textPrimary,
+                ),
               ),
               const SizedBox(height: 4),
-              const Text(
+              Text(
                 '真实照片仅加密同步给你的另一半，服务器无法查看原图',
-                style: TextStyle(fontSize: 12, color: LvColors.textSecondary),
+                style: TextStyle(fontSize: 12, color: adaptive.textSecondary),
               ),
               const SizedBox(height: 16),
               Row(
@@ -127,8 +235,6 @@ class _OnboardingPairingScreenState
                     child: LvTactileButton(
                       label: '现拍一张',
                       icon: Icons.photo_camera_rounded,
-                      backgroundColor: LvColors.charcoal,
-                      foregroundColor: Colors.white,
                       onPressed: () {
                         Navigator.pop(ctx);
                         _pickAvatarPhoto(ImageSource.camera);
@@ -172,100 +278,158 @@ class _OnboardingPairingScreenState
   }
 
   Future<void> _enterSoloMode() async {
-    if (_busy) return;
+    if (_enteringSolo) return;
     setState(() {
-      _busy = true;
+      _enteringSolo = true;
       _errorMsg = null;
     });
     try {
       await _saveIdentity();
       await ref.read(lvAppProvider.notifier).enterSoloMode();
-    } catch (e) {
-      if (mounted) setState(() => _errorMsg = '进入单人模式失败：$e');
+    } catch (_) {
+      if (mounted) {
+        setState(() => _errorMsg = '暂时无法进入单人模式，请重试');
+      }
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) setState(() => _enteringSolo = false);
     }
   }
 
   Future<void> _enterDemoMode() async {
-    if (_busy) return;
+    if (_enteringDemo) return;
     setState(() {
-      _busy = true;
+      _enteringDemo = true;
       _errorMsg = null;
     });
     try {
       await _saveIdentity();
       await ref.read(lvAppProvider.notifier).enterLocalDemoMode();
+    } catch (_) {
+      if (mounted) {
+        setState(() => _errorMsg = '暂时无法切换演示模式，请重试');
+      }
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) setState(() => _enteringDemo = false);
     }
   }
 
   Future<void> _createInvite() async {
+    if (_creatingInvite) return;
     setState(() {
-      _busy = true;
+      _creatingInvite = true;
       _errorMsg = null;
     });
     try {
       await _saveIdentity();
-      await ref.read(lvAppProvider.notifier).generatePairingInviteCode();
+      final code =
+          await ref.read(lvAppProvider.notifier).generatePairingInviteCode();
+      if (!mounted) return;
+      _trackedInviteCode = null;
+      _startInviteCountdown(code);
     } catch (e) {
-      setState(() => _errorMsg = '生成邀请码失败：$e');
+      if (mounted) {
+        setState(() => _errorMsg = friendlyPairingError(e, isRedeem: false));
+      }
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) setState(() => _creatingInvite = false);
     }
   }
 
   Future<void> _redeemInvite() async {
-    final code = _codeCtrl.text.trim().toUpperCase();
-    if (code.length < 4) {
-      setState(() => _errorMsg = '请输入完整的 6 位配对邀请码');
+    if (_redeemingInvite) return;
+    final raw = _codeCtrl.text.trim();
+    final extracted = extractPairingInviteCode(raw);
+    if (extracted == null || extracted.length != 6) {
+      final cleanLen = raw.replaceAll(RegExp(r'\s+'), '').length;
+      setState(
+        () => _errorMsg = cleanLen == 0
+            ? '请输入对方发来的 6 位配对邀请码'
+            : '请输入完整的 6 位字母数字邀请码（当前仅输入了 $cleanLen 位）',
+      );
       return;
     }
+
     setState(() {
-      _busy = true;
+      _redeemingInvite = true;
       _errorMsg = null;
     });
     try {
       await _saveIdentity();
-      await ref.read(lvAppProvider.notifier).redeemPairingInviteCode(code);
+      await ref.read(lvAppProvider.notifier).redeemPairingInviteCode(extracted);
     } catch (e) {
-      setState(() => _errorMsg = '配对失败（请确认邀请码未过期且非本人创建）：$e');
+      if (mounted) {
+        setState(() => _errorMsg = friendlyPairingError(e, isRedeem: true));
+      }
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) setState(() => _redeemingInvite = false);
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final app = ref.watch(lvAppProvider);
-    if (app.isInitialized && !_hydratedProfile && !_userEditedProfile) {
-      _nicknameCtrl.text = app.myState.nickname;
+    final adaptive = context.lvColors;
+
+    ref.listen<String?>(
+      lvAppProvider.select((s) => s.pendingDeepLinkInviteCode),
+      (prev, next) {
+        if (next != null && next.isNotEmpty && prev != next) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) _consumePendingDeepLinkCode();
+          });
+        }
+      },
+    );
+
+    final initAndProfile = ref.watch(
+      lvAppProvider.select(
+        (s) => (
+          isInitialized: s.isInitialized,
+          nickname: s.myState.nickname,
+          avatarKey: s.myState.avatarKey,
+          avatarImageB64: s.myState.avatarImageB64,
+          hasAvatarPhoto: s.myState.hasAvatarPhoto,
+        ),
+      ),
+    );
+    final inviteCode = ref.watch(
+      lvAppProvider.select((s) => s.session.inviteCode),
+    );
+
+    if (initAndProfile.isInitialized &&
+        !_hydratedProfile &&
+        !_userEditedProfile) {
+      _nicknameCtrl.text = initAndProfile.nickname;
       _selectedAvatarKey = LvBrandCatalog.normalizeAvatarKey(
-        app.myState.avatarKey,
+        initAndProfile.avatarKey,
       );
       _hydratedProfile = true;
     } else if (!_hydratedProfile &&
         !_userEditedProfile &&
         _nicknameCtrl.text.isEmpty) {
-      _nicknameCtrl.text = app.myState.nickname;
+      _nicknameCtrl.text = initAndProfile.nickname;
       _selectedAvatarKey = LvBrandCatalog.normalizeAvatarKey(
-        app.myState.avatarKey,
+        initAndProfile.avatarKey,
       );
     }
 
-    final inviteCode = app.session.inviteCode;
-    final hasPhoto = app.myState.hasAvatarPhoto;
+    final hasPhoto = initAndProfile.hasAvatarPhoto;
+    final isExpired = inviteCode != null &&
+        _inviteExpiresAt != null &&
+        _inviteRemaining <= Duration.zero;
+    final bannerTitleColor =
+        adaptive.isDark ? adaptive.textPrimary : LvColors.charcoal;
+    final bannerSubColor =
+        adaptive.isDark ? adaptive.textSecondary : LvColors.charcoalSoft;
 
     return Scaffold(
-      backgroundColor: LvColors.surfaceBg,
+      backgroundColor: adaptive.surfaceBg,
       body: SafeArea(
         child: ListView(
           padding: const EdgeInsets.fromLTRB(18, 16, 18, 32),
           children: [
             // Hero brand header with custom vector couple hearts doodle
             LvSurfaceCard(
-              gradient: LvColors.limeBannerGradient,
+              gradient: adaptive.limeBannerGradient,
               radius: 28,
               padding: const EdgeInsets.all(20),
               child: Column(
@@ -273,32 +437,36 @@ class _OnboardingPairingScreenState
                 children: [
                   Row(
                     children: [
-                      const LvPillBadge(
+                      LvPillBadge(
                         label: '端到端加密 · 双向守护',
                         icon: Icons.verified_user_rounded,
-                        backgroundColor: LvColors.charcoal,
-                        foregroundColor: LvColors.limePrimary,
+                        backgroundColor: adaptive.isDark
+                            ? LvColors.limePrimary
+                            : LvColors.charcoal,
+                        foregroundColor: adaptive.isDark
+                            ? LvColors.charcoal
+                            : LvColors.limePrimary,
                       ),
                       const Spacer(),
                       const LvCoupleHeartsDoodle(size: 56),
                     ],
                   ),
                   const SizedBox(height: 10),
-                  const Text(
+                  Text(
                     '欢迎来到绿了么',
                     style: TextStyle(
                       fontSize: 25,
                       fontWeight: FontWeight.w800,
-                      color: LvColors.charcoal,
+                      color: bannerTitleColor,
                     ),
                   ),
                   const SizedBox(height: 6),
-                  const Text(
+                  Text(
                     '只属于你们两个人的小天地。位置、足迹、照片和悄悄话都在两台手机本地加解密，云端永远看不到明文。',
                     style: TextStyle(
                       fontSize: 13,
                       height: 1.48,
-                      color: LvColors.charcoalSoft,
+                      color: bannerSubColor,
                       fontWeight: FontWeight.w500,
                     ),
                   ),
@@ -325,7 +493,7 @@ class _OnboardingPairingScreenState
                       GestureDetector(
                         onTap: _showPhotoSourceSheet,
                         child: LvAvatarView(
-                          imageBase64: app.myState.avatarImageB64,
+                          imageBase64: initAndProfile.avatarImageB64,
                           avatarKey: _selectedAvatarKey,
                           size: 68,
                           borderColor: LvColors.limePrimary,
@@ -359,27 +527,27 @@ class _OnboardingPairingScreenState
                               label: hasPhoto ? '更换真实照片' : '上传真实照片',
                               icon: Icons.add_a_photo_rounded,
                               loading: _uploadingPhoto,
-                              backgroundColor: LvColors.surfaceBg,
-                              foregroundColor: LvColors.charcoal,
-                              borderColor: LvColors.cardBorder,
+                              backgroundColor: adaptive.cardElevated,
+                              foregroundColor: adaptive.textPrimary,
+                              borderColor: adaptive.hairline,
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 14,
-                                vertical: 9,
+                                vertical: 10,
                               ),
                               onPressed: _showPhotoSourceSheet,
                             ),
                             if (hasPhoto)
                               Padding(
-                                padding: const EdgeInsets.only(top: 4),
+                                padding: const EdgeInsets.only(top: 6),
                                 child: GestureDetector(
                                   onTap: () => ref
                                       .read(lvAppProvider.notifier)
                                       .clearMyAvatarPhoto(),
-                                  child: const Text(
+                                  child: Text(
                                     '改用下方插画萌宠头像',
                                     style: TextStyle(
                                       fontSize: 11.5,
-                                      color: LvColors.textSecondary,
+                                      color: adaptive.textSecondary,
                                       fontWeight: FontWeight.w600,
                                       decoration: TextDecoration.underline,
                                     ),
@@ -387,13 +555,13 @@ class _OnboardingPairingScreenState
                                 ),
                               )
                             else
-                              const Padding(
-                                padding: EdgeInsets.only(top: 5),
+                              Padding(
+                                padding: const EdgeInsets.only(top: 5),
                                 child: Text(
                                   '照片仅端到端加密传给另一半',
                                   style: TextStyle(
                                     fontSize: 11,
-                                    color: LvColors.textMuted,
+                                    color: adaptive.textMuted,
                                     fontWeight: FontWeight.w600,
                                   ),
                                 ),
@@ -404,66 +572,78 @@ class _OnboardingPairingScreenState
                     ],
                   ),
                   const SizedBox(height: 14),
-                  GridView.builder(
-                    shrinkWrap: true,
-                    physics: const NeverScrollableScrollPhysics(),
-                    itemCount: LvBrandCatalog.avatars.length,
-                    gridDelegate:
-                        const SliverGridDelegateWithFixedCrossAxisCount(
-                      crossAxisCount: 3,
-                      mainAxisSpacing: 8,
-                      crossAxisSpacing: 8,
-                      childAspectRatio: 1.15,
-                    ),
-                    itemBuilder: (ctx, idx) {
-                      final preset = LvBrandCatalog.avatars[idx];
-                      final selected =
-                          !hasPhoto && _selectedAvatarKey == preset.key;
-                      return GestureDetector(
-                        onTap: () => _selectMascot(preset.key, hasPhoto),
-                        child: AnimatedContainer(
-                          duration: const Duration(milliseconds: 160),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 6,
-                            vertical: 6,
-                          ),
-                          decoration: BoxDecoration(
-                            color: selected
-                                ? LvColors.limeTint
-                                : LvColors.surfaceBg,
-                            borderRadius: BorderRadius.circular(16),
-                            border: Border.all(
-                              color: selected
-                                  ? LvColors.charcoal
-                                  : LvColors.cardBorder,
-                              width: selected ? 1.8 : 1.0,
+                  // Adaptive Wrap layout so large system fonts never clip vertically
+                  LayoutBuilder(
+                    builder: (context, constraints) {
+                      final tileWidth =
+                          ((constraints.maxWidth - 16) / 3).clamp(84.0, 140.0);
+                      return Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          for (final preset in LvBrandCatalog.avatars)
+                            Builder(
+                              builder: (context) {
+                                final selected = !hasPhoto &&
+                                    _selectedAvatarKey == preset.key;
+                                return GestureDetector(
+                                  onTap: () =>
+                                      _selectMascot(preset.key, hasPhoto),
+                                  child: AnimatedContainer(
+                                    duration: const Duration(milliseconds: 160),
+                                    width: tileWidth,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 6,
+                                      vertical: 10,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: selected
+                                          ? adaptive.limeTint
+                                          : adaptive.cardElevated,
+                                      borderRadius: BorderRadius.circular(16),
+                                      border: Border.all(
+                                        color: selected
+                                            ? (adaptive.isDark
+                                                ? LvColors.limePrimary
+                                                : LvColors.charcoal)
+                                            : adaptive.hairline,
+                                        width: selected ? 1.8 : 1.0,
+                                      ),
+                                    ),
+                                    child: Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      mainAxisAlignment:
+                                          MainAxisAlignment.center,
+                                      children: [
+                                        LvAvatarView(
+                                          avatarKey: preset.key,
+                                          size: 42,
+                                          borderColor: Colors.white,
+                                          borderWidth: 1.5,
+                                        ),
+                                        const SizedBox(height: 5),
+                                        Text(
+                                          preset.label,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          textAlign: TextAlign.center,
+                                          style: TextStyle(
+                                            fontSize: 11.5,
+                                            fontWeight: selected
+                                                ? FontWeight.w800
+                                                : FontWeight.w600,
+                                            color: selected
+                                                ? adaptive.limeText
+                                                : adaptive.textPrimary,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                );
+                              },
                             ),
-                          ),
-                          child: Column(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              LvAvatarView(
-                                avatarKey: preset.key,
-                                size: 42,
-                                borderColor: Colors.white,
-                                borderWidth: 1.5,
-                              ),
-                              const SizedBox(height: 4),
-                              Text(
-                                preset.label,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  fontWeight: selected
-                                      ? FontWeight.w800
-                                      : FontWeight.w600,
-                                  color: LvColors.textPrimary,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
+                        ],
                       );
                     },
                   ),
@@ -492,7 +672,7 @@ class _OnboardingPairingScreenState
                 children: [
                   const LvSectionHeader(
                     title: '2A. 生成邀请码给另一半',
-                    subtitle: '发给 Ta 输入后，你们的手机会自动完成密钥握手',
+                    subtitle: '发给 Ta 输入或扫码后，两台手机会自动建立专属加密通道',
                     padding: EdgeInsets.only(bottom: 12),
                   ),
                   if (inviteCode != null) ...[
@@ -502,7 +682,7 @@ class _OnboardingPairingScreenState
                         decoration: BoxDecoration(
                           color: Colors.white,
                           borderRadius: BorderRadius.circular(20),
-                          border: Border.all(color: LvColors.cardBorder),
+                          border: Border.all(color: adaptive.hairline),
                         ),
                         child: QrImageView(
                           data: 'lvleme://pair?code=$inviteCode',
@@ -516,15 +696,17 @@ class _OnboardingPairingScreenState
                       child: GestureDetector(
                         onTap: () {
                           Clipboard.setData(ClipboardData(text: inviteCode));
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(content: Text('邀请码已复制，发给另一半即可')),
-                          );
+                          _showSnack('邀请码已复制，发给另一半即可');
                         },
                         child: LvPillBadge(
                           label: '$inviteCode  · 点此复制',
                           icon: Icons.copy_rounded,
-                          backgroundColor: LvColors.charcoal,
-                          foregroundColor: LvColors.limePrimary,
+                          backgroundColor: adaptive.isDark
+                              ? LvColors.limePrimary
+                              : LvColors.charcoal,
+                          foregroundColor: adaptive.isDark
+                              ? LvColors.charcoal
+                              : LvColors.limePrimary,
                           fontSize: 15,
                           padding: const EdgeInsets.symmetric(
                             horizontal: 18,
@@ -534,41 +716,67 @@ class _OnboardingPairingScreenState
                       ),
                     ),
                     const SizedBox(height: 10),
-                    const Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        SizedBox(
-                          width: 14,
-                          height: 14,
-                          child: CircularProgressIndicator(
-                            strokeWidth: 2,
-                            color: LvColors.limeDeep,
-                          ),
+                    Center(
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 7,
                         ),
-                        SizedBox(width: 8),
-                        Flexible(
-                          child: Text(
-                            '正在等待另一半输入邀请码，配对成功后自动进入...',
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: LvColors.limeDeep,
-                              fontWeight: FontWeight.w700,
+                        decoration: BoxDecoration(
+                          color: isExpired
+                              ? adaptive.dangerSoft
+                              : adaptive.limeTint,
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (!isExpired) ...[
+                              SizedBox(
+                                width: 12,
+                                height: 12,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: adaptive.limeText,
+                                ),
+                              ),
+                              const SizedBox(width: 7),
+                            ] else ...[
+                              Icon(
+                                Icons.timer_off_rounded,
+                                size: 14,
+                                color: adaptive.dangerText,
+                              ),
+                              const SizedBox(width: 5),
+                            ],
+                            Flexible(
+                              child: Text(
+                                isExpired
+                                    ? '邀请码已过 15 分钟有效期，请重新生成'
+                                    : '剩余 ${_formatCountdown(_inviteRemaining)} 有效 · 等待另一半输入后自动进入...',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  fontSize: 11.8,
+                                  color: isExpired
+                                      ? adaptive.dangerText
+                                      : adaptive.limeText,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
                             ),
-                          ),
+                          ],
                         ),
-                      ],
+                      ),
                     ),
                     const SizedBox(height: 14),
                   ],
                   LvTactileButton(
                     expanded: true,
                     height: 48,
-                    loading: _busy,
+                    loading: _creatingInvite,
                     icon: Icons.qr_code_2_rounded,
                     label: inviteCode == null ? '生成 6 位配对码' : '重新生成配对码',
-                    backgroundColor: LvColors.charcoal,
-                    foregroundColor: Colors.white,
-                    onPressed: _busy ? null : _createInvite,
+                    onPressed: _creatingInvite ? null : _createInvite,
                   ),
                 ],
               ),
@@ -576,7 +784,7 @@ class _OnboardingPairingScreenState
 
             const SizedBox(height: 14),
 
-            // Step 2B: Redeem partner's invite code
+            // Step 2B: Redeem partner's invite code with one-tap paste
             LvSurfaceCard(
               radius: 24,
               padding: const EdgeInsets.all(16),
@@ -585,28 +793,62 @@ class _OnboardingPairingScreenState
                 children: [
                   const LvSectionHeader(
                     title: '2B. 收到另一半的邀请码？',
-                    subtitle: '输入对方的 6 位配对码，立刻牵手上线',
+                    subtitle: '输入对方的 6 位配对码，或一键粘贴邀请链接立刻牵手上线',
                     padding: EdgeInsets.only(bottom: 10),
                   ),
-                  TextField(
-                    controller: _codeCtrl,
-                    textCapitalization: TextCapitalization.characters,
-                    maxLength: 6,
-                    decoration: const InputDecoration(
-                      hintText: '输入 6 位邀请码（例如 AB7K9P）',
-                      counterText: '',
-                    ),
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _codeCtrl,
+                          enabled: !_redeemingInvite,
+                          textCapitalization: TextCapitalization.characters,
+                          maxLength: 6,
+                          inputFormatters: [
+                            FilteringTextInputFormatter.allow(
+                              RegExp(r'[A-Za-z0-9]'),
+                            ),
+                          ],
+                          onChanged: (_) {
+                            if (_errorMsg != null) {
+                              setState(() => _errorMsg = null);
+                            }
+                          },
+                          decoration: const InputDecoration(
+                            hintText: '输入 6 位邀请码（例如 AB7K9P）',
+                            counterText: '',
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      LvTactileButton(
+                        height: 48,
+                        label: '粘贴',
+                        icon: Icons.content_paste_rounded,
+                        backgroundColor: adaptive.cardElevated,
+                        foregroundColor: adaptive.textPrimary,
+                        borderColor: adaptive.hairline,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 12,
+                        ),
+                        onPressed: _redeemingInvite
+                            ? null
+                            : _pasteInviteCodeFromClipboard,
+                      ),
+                    ],
                   ),
                   const SizedBox(height: 12),
                   LvTactileButton(
                     expanded: true,
                     height: 48,
-                    loading: _busy,
+                    loading: _redeemingInvite,
                     icon: Icons.favorite_rounded,
                     label: '确认双向绑定并建立加密通道',
                     backgroundColor: LvColors.limePrimary,
                     foregroundColor: LvColors.charcoal,
-                    onPressed: _busy ? null : _redeemInvite,
+                    onPressed: _redeemingInvite ? null : _redeemInvite,
                   ),
                 ],
               ),
@@ -615,20 +857,32 @@ class _OnboardingPairingScreenState
             if (_errorMsg != null) ...[
               const SizedBox(height: 12),
               LvSurfaceCard(
-                color: LvColors.dangerSoft,
-                borderColor: LvColors.dangerRed.withValues(alpha: 0.25),
+                color: adaptive.dangerSoft,
+                borderColor: adaptive.dangerText.withValues(alpha: 0.25),
                 elevated: false,
                 padding: const EdgeInsets.symmetric(
                   horizontal: 14,
                   vertical: 11,
                 ),
-                child: Text(
-                  _errorMsg!,
-                  style: const TextStyle(
-                    color: LvColors.dangerRed,
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w700,
-                  ),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.info_outline_rounded,
+                      size: 16,
+                      color: adaptive.dangerText,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        _errorMsg!,
+                        style: TextStyle(
+                          color: adaptive.dangerText,
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ],
@@ -638,8 +892,8 @@ class _OnboardingPairingScreenState
             // Step 3: Direct Single-User Entry (Real Local Mode, Not Showcase)
             LvSurfaceCard(
               radius: 24,
-              color: LvColors.surfaceElevated,
-              borderColor: LvColors.limeDeep.withValues(alpha: 0.24),
+              color: adaptive.cardElevated,
+              borderColor: adaptive.limeText.withValues(alpha: 0.24),
               padding: const EdgeInsets.all(16),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -653,12 +907,16 @@ class _OnboardingPairingScreenState
                     key: const ValueKey('onboarding-enter-solo-btn'),
                     expanded: true,
                     height: 48,
-                    loading: _busy,
+                    loading: _enteringSolo,
                     icon: Icons.person_pin_circle_rounded,
                     label: '先以单人模式进入应用',
-                    backgroundColor: LvColors.charcoal,
-                    foregroundColor: LvColors.limePrimary,
-                    onPressed: _busy ? null : _enterSoloMode,
+                    backgroundColor: adaptive.isDark
+                        ? LvColors.limePrimary
+                        : LvColors.charcoal,
+                    foregroundColor: adaptive.isDark
+                        ? LvColors.charcoal
+                        : LvColors.limePrimary,
+                    onPressed: _enteringSolo ? null : _enterSoloMode,
                   ),
                 ],
               ),
@@ -667,11 +925,11 @@ class _OnboardingPairingScreenState
             const SizedBox(height: 10),
             Center(
               child: TextButton(
-                onPressed: _busy ? null : _enterDemoMode,
-                child: const Text(
-                  '或者先看看双人互动演示模式',
+                onPressed: _enteringDemo ? null : _enterDemoMode,
+                child: Text(
+                  _enteringDemo ? '正在载入演示体验...' : '或者先看看双人互动演示模式',
                   style: TextStyle(
-                    color: LvColors.textSecondary,
+                    color: adaptive.textSecondary,
                     fontWeight: FontWeight.w600,
                   ),
                 ),

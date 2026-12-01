@@ -4,9 +4,15 @@ import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Matrix
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.media.ExifInterface
 import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.os.Build
@@ -16,6 +22,8 @@ import android.os.SystemClock
 import android.util.Base64
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.ExecutorService
@@ -37,6 +45,9 @@ class VoiceMediaManager(private val activity: Activity) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val executor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "lvleme-voice-media").apply { isDaemon = true }
+    }
+    private val ioExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "lvleme-image-io").apply { isDaemon = true }
     }
 
     private val lock = Any()
@@ -216,6 +227,44 @@ class VoiceMediaManager(private val activity: Activity) {
     }
 
     /**
+     * Compresses an arbitrary encoded image (JPEG/PNG/WebP/HEIC) into a standard
+     * EXIF-oriented JPEG <= [maxBytes] on a background I/O thread, recycling all
+     * intermediate Bitmaps promptly and delivering the result on the main thread.
+     */
+    fun compressImageAsync(
+        rawBytes: ByteArray,
+        maxDimension: Int = DEFAULT_IMAGE_MAX_DIMENSION,
+        quality: Int = DEFAULT_IMAGE_QUALITY,
+        maxBytes: Int = DEFAULT_IMAGE_MAX_BYTES,
+        onResult: (ByteArray?) -> Unit
+    ) {
+        if (released || rawBytes.isEmpty()) {
+            postResult(onResult, null)
+            return
+        }
+        val submitted = submitIoSafe {
+            val compressed = compressImageInternal(
+                rawBytes = rawBytes,
+                maxDimension = maxDimension,
+                quality = quality,
+                maxBytes = maxBytes
+            )
+            postResult(onResult, compressed)
+        }
+        if (!submitted) {
+            postResult(onResult, null)
+        }
+    }
+
+    /**
+     * Resets the requested flag once RECORD_AUDIO is granted so Android 11+
+     * one-time ("Only this time") grants can re-prompt cleanly after expiry.
+     */
+    fun onRecordAudioPermissionGranted() {
+        resetRecordAudioRequestedFlag()
+    }
+
+    /**
      * Safely cancels an in-progress recording when Activity enters onStop(),
      * preventing microphone leaks when the user backgrounds the app mid-hold.
      */
@@ -256,6 +305,7 @@ class VoiceMediaManager(private val activity: Activity) {
             }
         } finally {
             executor.shutdown()
+            ioExecutor.shutdown()
         }
     }
 
@@ -286,22 +336,28 @@ class VoiceMediaManager(private val activity: Activity) {
                 // Reserve ~8KB headroom for MP4 moov trailer so finalized bytes stay <= MAX_AUDIO_BYTES.
                 recorder.setMaxFileSize(MAX_RECORDER_FILE_BYTES.toLong())
                 recorder.setOutputFile(outputFile.absolutePath)
-                recorder.setOnInfoListener { _, what, _ ->
+                recorder.setOnInfoListener { mr, what, _ ->
                     if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED ||
                         what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_FILESIZE_REACHED
                     ) {
-                        synchronized(lock) {
+                        val shouldEmit = synchronized(lock) {
+                            if (released || mediaRecorder !== mr || !isRecording) {
+                                return@synchronized false
+                            }
                             recorderAutoStopped = true
                             if (recordingEndedElapsedMs == 0L) {
                                 recordingEndedElapsedMs = SystemClock.elapsedRealtime()
                             }
+                            true
                         }
-                        val msg = if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED) {
-                            "Max recording duration reached"
-                        } else {
-                            "Max recording file size reached"
+                        if (shouldEmit) {
+                            val msg = if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED) {
+                                "Max recording duration reached"
+                            } else {
+                                "Max recording file size reached"
+                            }
+                            emitMediaEvent("recording_max_reached", msg)
                         }
-                        emitMediaEvent("recording_max_reached", msg)
                     }
                 }
                 recorder.prepare()
@@ -358,6 +414,10 @@ class VoiceMediaManager(private val activity: Activity) {
             var stopFailed = false
             try {
                 if (recorder != null) {
+                    try {
+                        recorder.setOnInfoListener(null)
+                    } catch (_: Exception) {
+                    }
                     if (!autoStopped) {
                         try {
                             recorder.stop()
@@ -571,10 +631,225 @@ class VoiceMediaManager(private val activity: Activity) {
     }
 
     private fun hasRecordAudioPermission(): Boolean {
-        return ContextCompat.checkSelfPermission(
+        val granted = ContextCompat.checkSelfPermission(
             appContext,
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            resetRecordAudioRequestedFlag()
+        }
+        return granted
+    }
+
+    private fun resetRecordAudioRequestedFlag() {
+        try {
+            val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            if (prefs.getBoolean(KEY_RECORD_AUDIO_REQUESTED, false)) {
+                prefs.edit().putBoolean(KEY_RECORD_AUDIO_REQUESTED, false).apply()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun compressImageInternal(
+        rawBytes: ByteArray,
+        maxDimension: Int,
+        quality: Int,
+        maxBytes: Int
+    ): ByteArray? {
+        val targetMaxDim = maxDimension.coerceIn(128, 4096)
+        val initialQuality = quality.coerceIn(35, 95)
+        val targetMaxBytes = maxBytes.coerceAtLeast(8 * 1024)
+
+        var working: Bitmap? = null
+        try {
+            val boundsOptions = BitmapFactory.Options().apply {
+                inJustDecodeBounds = true
+            }
+            BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, boundsOptions)
+            val srcWidth = boundsOptions.outWidth
+            val srcHeight = boundsOptions.outHeight
+            if (srcWidth <= 0 || srcHeight <= 0) {
+                return null
+            }
+
+            var sampleSize = 1
+            val maxSrc = maxOf(srcWidth, srcHeight)
+            while ((maxSrc / (sampleSize * 2)) >= targetMaxDim) {
+                sampleSize *= 2
+            }
+
+            var decoded: Bitmap? = null
+            var decodeAttempt = 0
+            while (decoded == null && decodeAttempt < 3) {
+                val decodeOpts = BitmapFactory.Options().apply {
+                    inSampleSize = sampleSize
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+                try {
+                    decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
+                } catch (_: OutOfMemoryError) {
+                    sampleSize *= 2
+                    decodeAttempt++
+                    continue
+                }
+                break
+            }
+            var activeBitmap: Bitmap = decoded ?: return null
+            working = activeBitmap
+
+            val exifOrientation = readExifOrientation(rawBytes)
+            val transformed = applyExifAndDownscale(activeBitmap, exifOrientation, targetMaxDim)
+            if (transformed !== activeBitmap) {
+                recycleQuietly(activeBitmap)
+                activeBitmap = transformed
+                working = activeBitmap
+            }
+
+            if (activeBitmap.hasAlpha()) {
+                val opaque = compositeOnWhite(activeBitmap)
+                if (opaque !== activeBitmap) {
+                    recycleQuietly(activeBitmap)
+                    activeBitmap = opaque
+                    working = activeBitmap
+                }
+            }
+
+            val qualitySteps = buildList {
+                add(initialQuality)
+                for (q in intArrayOf(68, 56, 44, 35)) {
+                    if (q < initialQuality) add(q)
+                }
+            }
+
+            val dimensionSteps = buildList {
+                add(targetMaxDim)
+                for (dim in intArrayOf(960, 720, 540)) {
+                    if (dim < targetMaxDim) add(dim)
+                }
+                val lastDim = lastOrNull() ?: targetMaxDim
+                for (dim in intArrayOf(384, 256)) {
+                    if (dim < lastDim) add(dim)
+                }
+            }
+
+            val baos = ByteArrayOutputStream(minOf(targetMaxBytes, 64 * 1024))
+            for ((index, dim) in dimensionSteps.withIndex()) {
+                val currentMaxSide = maxOf(activeBitmap.width, activeBitmap.height)
+                if (index > 0 && currentMaxSide <= dim) {
+                    continue
+                }
+                if (currentMaxSide > dim) {
+                    val scale = dim.toFloat() / currentMaxSide.toFloat()
+                    val newW = (activeBitmap.width * scale).roundToInt().coerceAtLeast(1)
+                    val newH = (activeBitmap.height * scale).roundToInt().coerceAtLeast(1)
+                    val scaled = Bitmap.createScaledBitmap(activeBitmap, newW, newH, true)
+                    if (scaled !== activeBitmap) {
+                        recycleQuietly(activeBitmap)
+                        activeBitmap = scaled
+                        working = activeBitmap
+                    }
+                }
+
+                for (q in qualitySteps) {
+                    baos.reset()
+                    val ok = activeBitmap.compress(Bitmap.CompressFormat.JPEG, q, baos)
+                    if (ok && baos.size() > 0 && baos.size() <= targetMaxBytes) {
+                        return baos.toByteArray()
+                    }
+                }
+            }
+            return null
+        } catch (_: OutOfMemoryError) {
+            return null
+        } catch (_: Exception) {
+            return null
+        } finally {
+            recycleQuietly(working)
+        }
+    }
+
+    private fun readExifOrientation(rawBytes: ByteArray): Int {
+        return try {
+            ByteArrayInputStream(rawBytes).use { input ->
+                ExifInterface(input).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL
+                )
+            }
+        } catch (_: Exception) {
+            ExifInterface.ORIENTATION_NORMAL
+        }
+    }
+
+    private fun applyExifAndDownscale(
+        source: Bitmap,
+        orientation: Int,
+        maxDimension: Int
+    ): Bitmap {
+        val matrix = Matrix()
+        var needsTransform = false
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> {
+                matrix.postRotate(90f)
+                needsTransform = true
+            }
+            ExifInterface.ORIENTATION_ROTATE_180 -> {
+                matrix.postRotate(180f)
+                needsTransform = true
+            }
+            ExifInterface.ORIENTATION_ROTATE_270 -> {
+                matrix.postRotate(270f)
+                needsTransform = true
+            }
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> {
+                matrix.postScale(-1f, 1f)
+                needsTransform = true
+            }
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> {
+                matrix.postScale(1f, -1f)
+                needsTransform = true
+            }
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.postRotate(90f)
+                matrix.postScale(-1f, 1f)
+                needsTransform = true
+            }
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.postRotate(270f)
+                matrix.postScale(-1f, 1f)
+                needsTransform = true
+            }
+        }
+
+        val maxSide = maxOf(source.width, source.height)
+        if (maxSide > maxDimension) {
+            val scale = maxDimension.toFloat() / maxSide.toFloat()
+            matrix.postScale(scale, scale)
+            needsTransform = true
+        }
+
+        if (!needsTransform) {
+            return source
+        }
+        return Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
+    }
+
+    private fun compositeOnWhite(source: Bitmap): Bitmap {
+        val target = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(target)
+        canvas.drawColor(Color.WHITE)
+        canvas.drawBitmap(source, 0f, 0f, null)
+        return target
+    }
+
+    private fun recycleQuietly(bitmap: Bitmap?) {
+        try {
+            if (bitmap != null && !bitmap.isRecycled) {
+                bitmap.recycle()
+            }
+        } catch (_: Exception) {
+        }
     }
 
     private fun createMediaRecorder(): MediaRecorder {
@@ -595,6 +870,10 @@ class VoiceMediaManager(private val activity: Activity) {
         recorderAutoStopped = false
 
         if (recorder != null) {
+            try {
+                recorder.setOnInfoListener(null)
+            } catch (_: Exception) {
+            }
             try {
                 recorder.stop()
             } catch (_: Exception) {
@@ -655,6 +934,16 @@ class VoiceMediaManager(private val activity: Activity) {
         }
     }
 
+    private fun submitIoSafe(block: () -> Unit): Boolean {
+        if (released || ioExecutor.isShutdown) return false
+        return try {
+            ioExecutor.execute(block)
+            true
+        } catch (_: RejectedExecutionException) {
+            false
+        }
+    }
+
     private fun <T> postResult(callback: (T) -> Unit, value: T) {
         mainHandler.post {
             callback(value)
@@ -686,6 +975,10 @@ class VoiceMediaManager(private val activity: Activity) {
         private const val MAX_RECORDER_FILE_BYTES = 142 * 1024
         private const val MAX_AUDIO_BYTES = 150 * 1024
         private const val MAX_PLAYBACK_BYTES = 256 * 1024
+
+        const val DEFAULT_IMAGE_MAX_DIMENSION = 1280
+        const val DEFAULT_IMAGE_QUALITY = 78
+        const val DEFAULT_IMAGE_MAX_BYTES = 158720
 
         const val STATUS_STARTED = "started"
         const val STATUS_PERMISSION_PENDING = "permission_pending"

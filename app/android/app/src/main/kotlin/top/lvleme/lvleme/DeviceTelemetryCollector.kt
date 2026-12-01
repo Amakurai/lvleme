@@ -3,6 +3,7 @@ package top.lvleme.lvleme
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.AppOpsManager
+import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
 import android.content.Context
 import android.content.Intent
@@ -127,6 +128,7 @@ class DeviceTelemetryCollector(private val context: Context) {
             "backgroundLocation" to hasBackgroundLocationPermission(),
             "notifications" to hasNotificationPermission(),
             "phoneState" to hasPhoneStatePermission(),
+            "activityRecognition" to hasActivityRecognitionPermission(),
             "usageStats" to hasUsageStatsPermission(),
             "batteryOptimizationIgnored" to isBatteryOptimizationIgnored()
         )
@@ -309,26 +311,213 @@ class DeviceTelemetryCollector(private val context: Context) {
         }
         val start = cal.timeInMillis
         val end = System.currentTimeMillis()
+        if (end <= start) {
+            return Pair(0, emptyList())
+        }
+
+        // Prefer precise UsageEvents pairing strictly clamped to [localMidnight, now]
+        // so UTC-aligned INTERVAL_DAILY buckets never leak yesterday's screen time
+        // between 00:00 and 08:00 in UTC+8 (or any non-UTC timezone).
+        readTodayAppUsageFromEvents(usm, start, end)?.let { return it }
+
+        // Safe fallback if queryEvents is unavailable or throws on a vendor ROM;
+        // still strictly clamps per-app and total duration to [start, end].
+        return readTodayAppUsageFallback(usm, start, end)
+    }
+
+    private fun readTodayAppUsageFromEvents(
+        usm: UsageStatsManager,
+        start: Long,
+        end: Long
+    ): Pair<Int, List<Map<String, Any>>>? {
+        val maxWindowMs = (end - start).coerceAtLeast(0L)
+        if (maxWindowMs <= 0L) {
+            return Pair(0, emptyList())
+        }
+
+        val lookbackStart = (start - PRE_MIDNIGHT_LOOKBACK_MS).coerceAtLeast(0L)
+        val usageEvents = try {
+            usm.queryEvents(lookbackStart, end)
+        } catch (_: Exception) {
+            null
+        } ?: return null
+
+        val event = UsageEvents.Event()
+        val activeComponents = HashMap<String, MutableMap<String, Long>>()
+        val pkgSessionStart = HashMap<String, Long>()
+        val seenPackages = HashSet<String>()
+        val mergedForegroundMs = LinkedHashMap<String, Long>()
+        val openCounts = HashMap<String, Int>()
+        val mergedIntervals = ArrayList<Pair<Long, Long>>()
+        var anyScreenOffSinceStart = false
+        var firstResumeAfterStartMs: Long? = null
+
+        fun recordInterval(pkg: String, rawStart: Long, rawEnd: Long) {
+            val segStart = maxOf(rawStart, start)
+            val segEnd = minOf(rawEnd, end)
+            val duration = segEnd - segStart
+            if (duration <= 0L) return
+            val nextPkgTotal = ((mergedForegroundMs[pkg] ?: 0L) + duration).coerceAtMost(maxWindowMs)
+            mergedForegroundMs[pkg] = nextPkgTotal
+            mergedIntervals.add(Pair(segStart, segEnd))
+        }
+
+        fun closeAllActive(atTs: Long) {
+            if (pkgSessionStart.isEmpty()) return
+            for ((pkg, sessionStart) in pkgSessionStart) {
+                recordInterval(pkg, sessionStart, atTs)
+            }
+            pkgSessionStart.clear()
+            activeComponents.clear()
+        }
+
+        try {
+            while (usageEvents.hasNextEvent()) {
+                if (!usageEvents.getNextEvent(event)) break
+                val ts = event.timeStamp
+                if (ts > end) continue
+                val type = event.eventType
+
+                if (isScreenOffOrShutdownEvent(type)) {
+                    closeAllActive(ts)
+                    if (ts >= start) {
+                        anyScreenOffSinceStart = true
+                    }
+                    continue
+                }
+
+                val pkg = event.packageName
+                if (pkg.isNullOrBlank()) continue
+                val compKey = event.className ?: ""
+
+                when {
+                    isForegroundResumeEvent(type) -> {
+                        seenPackages.add(pkg)
+                        if (ts >= start && firstResumeAfterStartMs == null) {
+                            firstResumeAfterStartMs = ts
+                        }
+                        val comps = activeComponents.getOrPut(pkg) { LinkedHashMap() }
+                        if (comps.isEmpty()) {
+                            pkgSessionStart[pkg] = ts
+                            if (ts >= start) {
+                                openCounts[pkg] = (openCounts[pkg] ?: 0) + 1
+                            }
+                        }
+                        comps[compKey] = ts
+                    }
+                    isForegroundPauseEvent(type) -> {
+                        val comps = activeComponents[pkg]
+                        if (comps != null && comps.isNotEmpty()) {
+                            val removed = comps.remove(compKey)
+                            if (removed == null && (compKey.isEmpty() || comps.size == 1)) {
+                                comps.clear()
+                            }
+                            if (comps.isEmpty()) {
+                                activeComponents.remove(pkg)
+                                val sessionStart = pkgSessionStart.remove(pkg)
+                                if (sessionStart != null) {
+                                    recordInterval(pkg, sessionStart, ts)
+                                }
+                            }
+                        } else if (
+                            ts > start &&
+                            pkg !in seenPackages &&
+                            !anyScreenOffSinceStart &&
+                            (firstResumeAfterStartMs == null ||
+                                ts - firstResumeAfterStartMs <= CROSS_MIDNIGHT_HANDOFF_GRACE_MS)
+                        ) {
+                            // App was already continuously in foreground before the lookback window.
+                            recordInterval(pkg, start, ts)
+                            openCounts[pkg] = (openCounts[pkg] ?: 0) + 1
+                        }
+                        seenPackages.add(pkg)
+                    }
+                    isActivityStoppedEvent(type) -> {
+                        val comps = activeComponents[pkg]
+                        if (comps != null && comps.containsKey(compKey)) {
+                            comps.remove(compKey)
+                            if (comps.isEmpty()) {
+                                activeComponents.remove(pkg)
+                                val sessionStart = pkgSessionStart.remove(pkg)
+                                if (sessionStart != null) {
+                                    recordInterval(pkg, sessionStart, ts)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            return null
+        }
+
+        // Close apps still in foreground at `end` (now); avoid extrapolating an unclosed
+        // pre-midnight session if the screen is currently off.
+        val interactiveNow = isDeviceInteractive()
+        for ((pkg, sessionStart) in pkgSessionStart) {
+            if (!interactiveNow && sessionStart < start) {
+                continue
+            }
+            recordInterval(pkg, sessionStart, end)
+        }
+        pkgSessionStart.clear()
+        activeComponents.clear()
+
+        val totalMs = computeUnionDurationMs(mergedIntervals, maxWindowMs)
+        return buildUsageResult(mergedForegroundMs, openCounts, totalMs, maxWindowMs)
+    }
+
+    private fun readTodayAppUsageFallback(
+        usm: UsageStatsManager,
+        start: Long,
+        end: Long
+    ): Pair<Int, List<Map<String, Any>>> {
+        val maxWindowMs = (end - start).coerceAtLeast(0L)
+        if (maxWindowMs <= 0L) {
+            return Pair(0, emptyList())
+        }
         val stats = try {
             usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, start, end)
         } catch (_: Exception) {
             null
         } ?: return Pair(0, emptyList())
 
-        // Deduplicate & merge duplicate package buckets returned by INTERVAL_DAILY,
-        // and sum foreground time across ALL apps (not only top 8) for true daily screen time.
         val mergedForegroundMs = LinkedHashMap<String, Long>()
         for (stat in stats) {
             val pkg = stat.packageName
             val fgMs = stat.totalTimeInForeground
             if (pkg.isNullOrBlank() || fgMs <= 0L) continue
-            mergedForegroundMs[pkg] = (mergedForegroundMs[pkg] ?: 0L) + fgMs
+            if (stat.lastTimeUsed in 1L until start) continue
+            val nextTotal = ((mergedForegroundMs[pkg] ?: 0L) + fgMs).coerceAtMost(maxWindowMs)
+            mergedForegroundMs[pkg] = nextTotal
         }
 
-        var totalMs = 0L
+        var rawTotalMs = 0L
         for (fgMs in mergedForegroundMs.values) {
-            totalMs += fgMs
+            rawTotalMs += fgMs
+            if (rawTotalMs >= maxWindowMs) {
+                rawTotalMs = maxWindowMs
+                break
+            }
         }
+        return buildUsageResult(
+            mergedForegroundMs = mergedForegroundMs,
+            openCounts = emptyMap(),
+            totalMs = rawTotalMs.coerceIn(0L, maxWindowMs),
+            maxWindowMs = maxWindowMs
+        )
+    }
+
+    private fun buildUsageResult(
+        mergedForegroundMs: Map<String, Long>,
+        openCounts: Map<String, Int>,
+        totalMs: Long,
+        maxWindowMs: Long
+    ): Pair<Int, List<Map<String, Any>>> {
+        val maxWindowMinutes = (maxWindowMs / 60_000L).toInt().coerceAtLeast(0)
+        val clampedTotalMinutes = (totalMs.coerceIn(0L, maxWindowMs) / 60_000L)
+            .toInt()
+            .coerceIn(0, maxWindowMinutes)
 
         val pm = context.packageManager
         val entries = mergedForegroundMs.entries
@@ -337,20 +526,89 @@ class DeviceTelemetryCollector(private val context: Context) {
             .sortedByDescending { it.value }
             .take(8)
             .map { (pkg, fgMs) ->
-                val mins = (fgMs / 60_000L).toInt()
+                val mins = (fgMs.coerceIn(0L, maxWindowMs) / 60_000L)
+                    .toInt()
+                    .coerceIn(0, maxWindowMinutes)
                 val label = resolveAppLabel(pm, pkg)
                 val isVideo = pkg in VIDEO_SOCIAL_PACKAGES
+                val opens = (openCounts[pkg] ?: 1).coerceAtLeast(1)
                 mapOf(
                     "package_name" to pkg,
                     "app_name" to label,
                     "duration_minutes" to mins,
-                    "open_count" to 1,
+                    "open_count" to opens,
                     "is_video_or_social" to isVideo
                 )
             }
             .toList()
 
-        return Pair((totalMs / 60_000L).toInt(), entries)
+        return Pair(clampedTotalMinutes, entries)
+    }
+
+    private fun computeUnionDurationMs(
+        intervals: List<Pair<Long, Long>>,
+        maxWindowMs: Long
+    ): Long {
+        if (intervals.isEmpty() || maxWindowMs <= 0L) return 0L
+        val sorted = intervals.sortedBy { it.first }
+        var total = 0L
+        var curStart = sorted[0].first
+        var curEnd = sorted[0].second
+        for (i in 1 until sorted.size) {
+            val (s, e) = sorted[i]
+            if (s <= curEnd) {
+                if (e > curEnd) curEnd = e
+            } else {
+                total += (curEnd - curStart)
+                curStart = s
+                curEnd = e
+            }
+        }
+        total += (curEnd - curStart)
+        return total.coerceIn(0L, maxWindowMs)
+    }
+
+    private fun isDeviceInteractive(): Boolean {
+        return try {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            pm?.isInteractive ?: true
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun isForegroundResumeEvent(eventType: Int): Boolean {
+        return eventType == UsageEvents.Event.MOVE_TO_FOREGROUND ||
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                eventType == UsageEvents.Event.ACTIVITY_RESUMED)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun isForegroundPauseEvent(eventType: Int): Boolean {
+        return eventType == UsageEvents.Event.MOVE_TO_BACKGROUND ||
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                eventType == UsageEvents.Event.ACTIVITY_PAUSED)
+    }
+
+    private fun isActivityStoppedEvent(eventType: Int): Boolean {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            eventType == UsageEvents.Event.ACTIVITY_STOPPED
+    }
+
+    private fun isScreenOffOrShutdownEvent(eventType: Int): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+            (eventType == UsageEvents.Event.SCREEN_NON_INTERACTIVE ||
+                eventType == UsageEvents.Event.KEYGUARD_SHOWN)
+        ) {
+            return true
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            eventType == UsageEvents.Event.DEVICE_SHUTDOWN
+        ) {
+            return true
+        }
+        return false
     }
 
     private fun resolveAppLabel(pm: PackageManager, pkg: String): String {
@@ -364,6 +622,9 @@ class DeviceTelemetryCollector(private val context: Context) {
     }
 
     companion object {
+        private const val PRE_MIDNIGHT_LOOKBACK_MS = 6L * 60L * 60L * 1000L
+        private const val CROSS_MIDNIGHT_HANDOFF_GRACE_MS = 2_000L
+
         private val VIDEO_SOCIAL_PACKAGES = setOf(
             "tv.danmaku.bili",
             "com.ss.android.ugc.aweme",

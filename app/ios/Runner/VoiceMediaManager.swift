@@ -1,6 +1,7 @@
 import AVFoundation
 import Flutter
 import Foundation
+import UIKit
 
 /// Dependency-free iOS voice recorder and playback manager (AVFoundation)
 /// wired to `MethodChannel("top.lvleme/media")` and
@@ -363,6 +364,125 @@ final class VoiceMediaManager: NSObject,
     return true
   }
 
+  // MARK: - In-Memory JPEG Image Compression
+
+  /// Compresses an arbitrary encoded image (`Data`) into an orientation-baked
+  /// standard JPEG `<= maxBytes` on `ioQueue` without blocking the main thread,
+  /// invoking `completion` on the main queue.
+  func compressImage(
+    bytes: Data,
+    maxDimension: Int = VoiceMediaManager.defaultImageMaxDimension,
+    quality: Int = VoiceMediaManager.defaultImageQuality,
+    maxBytes: Int = VoiceMediaManager.defaultImageMaxBytes,
+    completion: @escaping (Data?) -> Void
+  ) {
+    guard !bytes.isEmpty else {
+      runOnMain { completion(nil) }
+      return
+    }
+
+    let targetMaxDim = min(max(maxDimension, 128), 4096)
+    let initialQualityInt = min(max(quality, 35), 95)
+    let targetMaxBytes = max(maxBytes, 8 * 1024)
+
+    ioQueue.async {
+      guard let sourceImage = UIImage(data: bytes) else {
+        DispatchQueue.main.async {
+          completion(nil)
+        }
+        return
+      }
+
+      let srcWidth = sourceImage.size.width * sourceImage.scale
+      let srcHeight = sourceImage.size.height * sourceImage.scale
+      guard srcWidth > 0, srcHeight > 0 else {
+        DispatchQueue.main.async {
+          completion(nil)
+        }
+        return
+      }
+
+      var qualitySteps: [CGFloat] = [CGFloat(initialQualityInt) / 100.0]
+      for q in [68, 56, 44, 35] where q < initialQualityInt {
+        qualitySteps.append(CGFloat(q) / 100.0)
+      }
+
+      var dimensionSteps: [Int] = [targetMaxDim]
+      for dim in [960, 720, 540] where dim < targetMaxDim {
+        dimensionSteps.append(dim)
+      }
+      if let lastDim = dimensionSteps.last {
+        for dim in [384, 256] where dim < lastDim {
+          dimensionSteps.append(dim)
+        }
+      }
+
+      var workingImage: UIImage = sourceImage
+      var hasNormalized = false
+      var compressedResult: Data? = nil
+
+      outer: for dim in dimensionSteps {
+        let currentMaxSide = max(
+          workingImage.size.width * workingImage.scale,
+          workingImage.size.height * workingImage.scale
+        )
+        if hasNormalized && currentMaxSide <= CGFloat(dim) {
+          continue
+        }
+        let rendered: UIImage? = autoreleasepool {
+          Self.renderNormalizedImage(workingImage, maxDimension: CGFloat(dim))
+        }
+        guard let candidateImage = rendered else {
+          break
+        }
+        workingImage = candidateImage
+        hasNormalized = true
+
+        for q in qualitySteps {
+          let jpegData: Data? = autoreleasepool {
+            candidateImage.jpegData(compressionQuality: q)
+          }
+          if let data = jpegData, !data.isEmpty, data.count <= targetMaxBytes {
+            compressedResult = data
+            break outer
+          }
+        }
+      }
+
+      DispatchQueue.main.async {
+        completion(compressedResult)
+      }
+    }
+  }
+
+  /// Renders `image` at `scale = 1.0` with an opaque white backdrop, baking
+  /// EXIF `imageOrientation` and clamping the longer edge to `<= maxDimension`.
+  private static func renderNormalizedImage(
+    _ image: UIImage,
+    maxDimension: CGFloat
+  ) -> UIImage? {
+    let srcWidth = image.size.width * image.scale
+    let srcHeight = image.size.height * image.scale
+    guard srcWidth > 0, srcHeight > 0 else { return nil }
+
+    let maxSide = max(srcWidth, srcHeight)
+    let scaleFactor = maxSide > maxDimension ? (maxDimension / maxSide) : 1.0
+    let targetWidth = max(1.0, (srcWidth * scaleFactor).rounded())
+    let targetHeight = max(1.0, (srcHeight * scaleFactor).rounded())
+    let targetSize = CGSize(width: targetWidth, height: targetHeight)
+
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1.0
+    format.opaque = true
+
+    let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
+    return renderer.image { ctx in
+      UIColor.white.setFill()
+      ctx.fill(CGRect(origin: .zero, size: targetSize))
+      image.draw(in: CGRect(origin: .zero, size: targetSize))
+    }
+  }
+
   // MARK: - AVAudioRecorderDelegate
 
   func audioRecorderDidFinishRecording(_ recorder: AVAudioRecorder, successfully flag: Bool) {
@@ -618,6 +738,10 @@ final class VoiceMediaManager: NSObject,
       DispatchQueue.main.async(execute: block)
     }
   }
+
+  static let defaultImageMaxDimension: Int = 1280
+  static let defaultImageQuality: Int = 78
+  static let defaultImageMaxBytes: Int = 158_720
 
   private static let recordFilePrefix = "lv_voice_rec_"
   private static let playFilePrefix = "lv_voice_play_"

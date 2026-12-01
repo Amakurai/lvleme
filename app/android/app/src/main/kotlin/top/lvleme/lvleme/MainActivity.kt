@@ -80,6 +80,7 @@ class MainActivity : FlutterActivity() {
             when (call.method) {
                 "startGuard" -> {
                     if (!collector.hasAnyLocationPermission()) {
+                        LvLeMeForegroundService.setGuardEnabled(this, false)
                         result.success(false)
                         return@setMethodCallHandler
                     }
@@ -87,7 +88,6 @@ class MainActivity : FlutterActivity() {
                     if (!profile.isNullOrBlank()) {
                         LvLeMeForegroundService.savePowerProfile(this, profile)
                     }
-                    LvLeMeForegroundService.setGuardEnabled(this, true)
                     val svc = Intent(this, LvLeMeForegroundService::class.java).apply {
                         if (!profile.isNullOrBlank()) {
                             putExtra(LvLeMeForegroundService.EXTRA_POWER_PROFILE, profile)
@@ -95,14 +95,17 @@ class MainActivity : FlutterActivity() {
                     }
                     val started = try {
                         ContextCompat.startForegroundService(this, svc)
+                        LvLeMeForegroundService.setGuardEnabled(this, true)
                         true
                     } catch (_: SecurityException) {
                         LvLeMeForegroundService.setGuardEnabled(this, false)
                         false
                     } catch (_: IllegalStateException) {
                         // Covers Android 12+/14+ ForegroundServiceStartNotAllowedException cleanly.
+                        LvLeMeForegroundService.setGuardEnabled(this, false)
                         false
                     } catch (_: Exception) {
+                        LvLeMeForegroundService.setGuardEnabled(this, false)
                         false
                     }
                     result.success(started)
@@ -312,6 +315,29 @@ class MainActivity : FlutterActivity() {
                         safeMethodSuccess(result, ok)
                     }
                 }
+                "compressImage" -> {
+                    val args = call.arguments as? Map<*, *>
+                    val rawBytes = (args?.get("bytes") as? ByteArray)
+                        ?: call.argument<ByteArray>("bytes")
+                    val maxDimension = ((args?.get("max_dimension") as? Number)?.toInt())
+                        ?: VoiceMediaManager.DEFAULT_IMAGE_MAX_DIMENSION
+                    val quality = ((args?.get("quality") as? Number)?.toInt())
+                        ?: VoiceMediaManager.DEFAULT_IMAGE_QUALITY
+                    val maxBytes = ((args?.get("max_bytes") as? Number)?.toInt())
+                        ?: VoiceMediaManager.DEFAULT_IMAGE_MAX_BYTES
+                    if (rawBytes == null || rawBytes.isEmpty()) {
+                        safeMethodSuccess(result, null)
+                    } else {
+                        mediaManager.compressImageAsync(
+                            rawBytes = rawBytes,
+                            maxDimension = maxDimension,
+                            quality = quality,
+                            maxBytes = maxBytes
+                        ) { compressed ->
+                            safeMethodSuccess(result, compressed)
+                        }
+                    }
+                }
                 else -> result.notImplemented()
             }
         }
@@ -352,6 +378,12 @@ class MainActivity : FlutterActivity() {
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         LvLeMeForegroundService.notifyPermissionsUpdated()
+        if (requestCode == VoiceMediaManager.REQUEST_CODE_RECORD_AUDIO &&
+            grantResults.isNotEmpty() &&
+            grantResults[0] == PackageManager.PERMISSION_GRANTED
+        ) {
+            voiceMediaManager?.onRecordAudioPermissionGranted()
+        }
 
         val pending = activePermissionRequest
         if (pending != null && pending.requestCode == requestCode) {

@@ -49,6 +49,8 @@ object TelemetryEventBus {
     @Volatile
     private var activeListener: ((Map<String, Any?>) -> Unit)? = null
 
+    private var isDraining: Boolean = false
+
     @Volatile
     var unlockCountDayKey: String? = null
 
@@ -68,21 +70,17 @@ object TelemetryEventBus {
     var lastLocation: Location? = null
 
     fun attachListener(listener: (Map<String, Any?>) -> Unit) {
-        val backlog: List<Map<String, Any?>> = synchronized(busLock) {
+        val shouldStartDrain = synchronized(busLock) {
             activeListener = listener
-            if (pendingBuffer.isEmpty()) {
-                emptyList()
+            if (pendingBuffer.isEmpty() || isDraining) {
+                false
             } else {
-                val snapshot = ArrayList<Map<String, Any?>>(pendingBuffer.size)
-                while (pendingBuffer.isNotEmpty()) {
-                    snapshot.add(pendingBuffer.removeFirst())
-                }
-                snapshot
+                isDraining = true
+                true
             }
         }
-        for (item in backlog) {
-            listener.invoke(item)
-        }
+        if (!shouldStartDrain) return
+        drainPendingLoop()
     }
 
     /**
@@ -101,12 +99,51 @@ object TelemetryEventBus {
     fun emit(payload: Map<String, Any?>) {
         val target: ((Map<String, Any?>) -> Unit)? = synchronized(busLock) {
             val current = activeListener
-            if (current == null) {
+            if (current == null || isDraining) {
                 enqueueLocked(payload)
+                null
+            } else {
+                current
             }
-            current
         }
         target?.invoke(payload)
+    }
+
+    /**
+     * Replays buffered events in strict FIFO order while holding [isDraining] = true
+     * so concurrent [emit] calls append behind the backlog until every queued event
+     * has been handed off to the listener's mainHandler before direct pass-through resumes.
+     */
+    private fun drainPendingLoop() {
+        try {
+            while (true) {
+                var nextTarget: ((Map<String, Any?>) -> Unit)? = null
+                var nextItem: Map<String, Any?>? = null
+                synchronized(busLock) {
+                    val current = activeListener
+                    if (current == null || pendingBuffer.isEmpty()) {
+                        isDraining = false
+                        return
+                    }
+                    nextTarget = current
+                    nextItem = pendingBuffer.removeFirst()
+                }
+                val listener = nextTarget
+                val item = nextItem
+                if (listener != null && item != null) {
+                    try {
+                        listener.invoke(item)
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        } finally {
+            synchronized(busLock) {
+                if (isDraining) {
+                    isDraining = false
+                }
+            }
+        }
     }
 
     fun syncUnlockStats(dayKey: String, count: Int, lastIso: String?) {

@@ -137,8 +137,8 @@ private final class SceneDeepLinkBridge: NSObject, FlutterSceneLifeCycleDelegate
            let profile = args["power_profile"] as? String {
           self.telemetryManager.setPowerProfile(profile)
         }
-        self.telemetryManager.startGuard()
-        result(true)
+        let started = self.telemetryManager.startGuard()
+        result(started)
       case "stopGuard":
         self.telemetryManager.stopGuard()
         result(true)
@@ -265,6 +265,41 @@ private final class SceneDeepLinkBridge: NSObject, FlutterSceneLifeCycleDelegate
         }
       case "stopAudio":
         result(self.voiceMediaManager.stopAudio())
+      case "compressImage":
+        let args = call.arguments as? [String: Any]
+        let rawData: Data?
+        if let typed = args?["bytes"] as? FlutterStandardTypedData {
+          rawData = typed.data
+        } else if let directData = args?["bytes"] as? Data {
+          rawData = directData
+        } else {
+          rawData = nil
+        }
+        guard let inputBytes = rawData, !inputBytes.isEmpty else {
+          result(nil)
+          return
+        }
+        let maxDimension =
+          (args?["max_dimension"] as? NSNumber)?.intValue
+          ?? VoiceMediaManager.defaultImageMaxDimension
+        let quality =
+          (args?["quality"] as? NSNumber)?.intValue
+          ?? VoiceMediaManager.defaultImageQuality
+        let maxBytes =
+          (args?["max_bytes"] as? NSNumber)?.intValue
+          ?? VoiceMediaManager.defaultImageMaxBytes
+        self.voiceMediaManager.compressImage(
+          bytes: inputBytes,
+          maxDimension: maxDimension,
+          quality: quality,
+          maxBytes: maxBytes
+        ) { compressedData in
+          if let data = compressedData {
+            result(FlutterStandardTypedData(bytes: data))
+          } else {
+            result(nil)
+          }
+        }
       default:
         result(FlutterMethodNotImplemented)
       }

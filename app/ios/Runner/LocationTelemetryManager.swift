@@ -471,19 +471,29 @@ final class LocationTelemetryManager: NSObject, CLLocationManagerDelegate, Flutt
     }
   }
 
-  func startGuard() {
+  @discardableResult
+  func startGuard() -> Bool {
+    let status = currentLocationAuthorizationStatus()
+    let hasLoc = status == .authorizedAlways || status == .authorizedWhenInUse
+    guard hasLoc else {
+      runOnMain { [weak self] in
+        guard let self = self else { return }
+        self.isGuardRunning = false
+        self.locationManager.allowsBackgroundLocationUpdates = false
+        self.locationManager.stopUpdatingLocation()
+        self.locationManager.stopMonitoringSignificantLocationChanges()
+      }
+      return false
+    }
+
     runOnMain { [weak self] in
       guard let self = self else { return }
       self.isGuardRunning = true
-      let status = self.currentLocationAuthorizationStatus()
-      let hasLoc = status == .authorizedAlways || status == .authorizedWhenInUse
-      self.locationManager.allowsBackgroundLocationUpdates = hasLoc
+      self.locationManager.allowsBackgroundLocationUpdates = true
       self.locationManager.pausesLocationUpdatesAutomatically = false
       self.applyAdaptiveLocationConfig()
-      if hasLoc {
-        self.locationManager.startUpdatingLocation()
-        self.locationManager.startMonitoringSignificantLocationChanges()
-      }
+      self.locationManager.startUpdatingLocation()
+      self.locationManager.startMonitoringSignificantLocationChanges()
 
       if self.pathMonitor == nil {
         self.startNetworkMonitor()
@@ -491,6 +501,7 @@ final class LocationTelemetryManager: NSObject, CLLocationManagerDelegate, Flutt
 
       self.startMotionUpdatesIfAuthorized()
     }
+    return true
   }
 
   private func startMotionUpdatesIfAuthorized() {

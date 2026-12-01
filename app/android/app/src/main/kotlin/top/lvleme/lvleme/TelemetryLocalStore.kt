@@ -13,8 +13,10 @@ import java.util.Locale
  * - Last screen unlock ISO timestamp
  * - All-day network switch intervals ({label, start, end, is_wifi})
  *
- * Keyed by local YYYY-MM-DD in SharedPreferences so app restarts or kills
- * never wipe today's stats, while rolling over cleanly at midnight.
+ * Uses a synchronized in-memory cache with write throttling for same-network
+ * interval timestamp refreshes so frequent GPS callbacks never re-parse or
+ * re-serialize full JSON on the main thread, while still flushing real network
+ * transitions, unlock increments, and midnight rollovers immediately.
  */
 class TelemetryLocalStore(context: Context) {
 
@@ -24,25 +26,37 @@ class TelemetryLocalStore(context: Context) {
     )
 
     fun getUnlockCountToday(nowMs: Long = System.currentTimeMillis()): Int = synchronized(lock) {
-        ensureCurrentDayLocked(nowMs)
-        prefs.getInt(KEY_UNLOCK_COUNT, 0)
+        ensureLoadedAndCurrentDayLocked(nowMs)
+        cachedUnlockCount
     }
 
     fun getLastUnlockAtIso(nowMs: Long = System.currentTimeMillis()): String? = synchronized(lock) {
-        ensureCurrentDayLocked(nowMs)
-        prefs.getString(KEY_LAST_UNLOCK_AT, null)
+        ensureLoadedAndCurrentDayLocked(nowMs)
+        cachedLastUnlockAt
     }
+
+    /**
+     * Atomically returns (dayKey, unlockCountToday, lastUnlockAtIso) after ensuring
+     * midnight rollover has been applied.
+     */
+    fun getUnlockStatsToday(nowMs: Long = System.currentTimeMillis()): Triple<String, Int, String?> =
+        synchronized(lock) {
+            ensureLoadedAndCurrentDayLocked(nowMs)
+            Triple(cachedDayKey ?: formatDayKey(nowMs), cachedUnlockCount, cachedLastUnlockAt)
+        }
 
     fun incrementUnlockCount(nowMs: Long = System.currentTimeMillis()): Pair<Int, String> =
         synchronized(lock) {
-            ensureCurrentDayLocked(nowMs)
-            val nextCount = prefs.getInt(KEY_UNLOCK_COUNT, 0) + 1
+            ensureLoadedAndCurrentDayLocked(nowMs)
+            cachedUnlockCount += 1
             val nowIso = formatIsoLocal(nowMs)
+            cachedLastUnlockAt = nowIso
             prefs.edit()
-                .putInt(KEY_UNLOCK_COUNT, nextCount)
+                .putString(KEY_DAY_KEY, cachedDayKey)
+                .putInt(KEY_UNLOCK_COUNT, cachedUnlockCount)
                 .putString(KEY_LAST_UNLOCK_AT, nowIso)
                 .apply()
-            Pair(nextCount, nowIso)
+            Pair(cachedUnlockCount, nowIso)
         }
 
     /**
@@ -54,7 +68,7 @@ class TelemetryLocalStore(context: Context) {
         isWifi: Boolean,
         nowMs: Long = System.currentTimeMillis()
     ): Boolean = synchronized(lock) {
-        ensureCurrentDayLocked(nowMs)
+        ensureLoadedAndCurrentDayLocked(nowMs)
         recordNetworkTransitionLocked(label, isWifi, nowMs)
     }
 
@@ -63,41 +77,61 @@ class TelemetryLocalStore(context: Context) {
      * List<Map<String, Any>> of {label, start, end, is_wifi}.
      *
      * When [currentLabel] is provided, refreshes the active interval's end timestamp
-     * (or initializes the first interval if empty) before returning.
+     * in memory (throttled persistence) or appends a new interval if the network changed.
      */
     fun getTodayNetworkIntervals(
         currentLabel: String? = null,
         currentIsWifi: Boolean = false,
         nowMs: Long = System.currentTimeMillis()
     ): List<Map<String, Any>> = synchronized(lock) {
-        ensureCurrentDayLocked(nowMs)
+        ensureLoadedAndCurrentDayLocked(nowMs)
         if (!currentLabel.isNullOrBlank()) {
             recordNetworkTransitionLocked(currentLabel, currentIsWifi, nowMs)
         }
-        val array = parseIntervalsLocked()
-        val result = ArrayList<Map<String, Any>>(array.length())
-        for (i in 0 until array.length()) {
-            val obj = array.optJSONObject(i) ?: continue
-            val label = obj.optString("label", "")
-            val start = obj.optString("start", "")
-            val end = obj.optString("end", "")
-            if (label.isEmpty() || start.isEmpty() || end.isEmpty()) continue
+        val result = ArrayList<Map<String, Any>>(cachedIntervals.size)
+        for (item in cachedIntervals) {
+            if (item.label.isEmpty() || item.startIso.isEmpty() || item.endIso.isEmpty()) continue
             result.add(
                 mapOf(
-                    "label" to label,
-                    "start" to start,
-                    "end" to end,
-                    "is_wifi" to obj.optBoolean("is_wifi", false)
+                    "label" to item.label,
+                    "start" to item.startIso,
+                    "end" to item.endIso,
+                    "is_wifi" to item.isWifi
                 )
             )
         }
         result
     }
 
-    private fun ensureCurrentDayLocked(nowMs: Long) {
+    /**
+     * Flushes any dirty in-memory interval end timestamp updates immediately
+     * (e.g. when the foreground service is stopping cleanly).
+     */
+    fun flushPendingIntervals(nowMs: Long = System.currentTimeMillis()) = synchronized(lock) {
+        if (!cacheLoaded || !intervalsDirty) return@synchronized
+        flushIntervalsLocked(nowMs)
+    }
+
+    private fun ensureLoadedAndCurrentDayLocked(nowMs: Long) {
+        if (!cacheLoaded) {
+            cachedDayKey = prefs.getString(KEY_DAY_KEY, null)
+            cachedUnlockCount = prefs.getInt(KEY_UNLOCK_COUNT, 0)
+            cachedLastUnlockAt = prefs.getString(KEY_LAST_UNLOCK_AT, null)
+            cachedIntervals.clear()
+            parseIntervalsIntoCacheLocked()
+            intervalsDirty = false
+            lastIntervalsFlushMs = nowMs
+            cacheLoaded = true
+        }
+
         val today = formatDayKey(nowMs)
-        val storedDay = prefs.getString(KEY_DAY_KEY, null)
-        if (storedDay != today) {
+        if (cachedDayKey != today) {
+            cachedDayKey = today
+            cachedUnlockCount = 0
+            cachedLastUnlockAt = null
+            cachedIntervals.clear()
+            intervalsDirty = false
+            lastIntervalsFlushMs = nowMs
             prefs.edit()
                 .putString(KEY_DAY_KEY, today)
                 .putInt(KEY_UNLOCK_COUNT, 0)
@@ -114,68 +148,80 @@ class TelemetryLocalStore(context: Context) {
     ): Boolean {
         val cleanLabel = label.trim().ifEmpty { if (isWifi) "Wi-Fi" else "离线" }
         val nowIso = formatIsoLocal(nowMs)
-        val array = parseIntervalsLocked()
 
-        if (array.length() == 0) {
-            array.put(buildIntervalObject(cleanLabel, nowIso, nowIso, isWifi))
-            saveIntervalsLocked(array)
+        if (cachedIntervals.isEmpty()) {
+            cachedIntervals.add(NetworkIntervalRecord(cleanLabel, nowIso, nowIso, isWifi))
+            flushIntervalsLocked(nowMs)
             return true
         }
 
-        val last = array.optJSONObject(array.length() - 1)
-        if (last != null &&
-            last.optString("label") == cleanLabel &&
-            last.optBoolean("is_wifi") == isWifi
-        ) {
-            last.put("end", nowIso)
-            saveIntervalsLocked(array)
+        val last = cachedIntervals[cachedIntervals.size - 1]
+        if (last.label == cleanLabel && last.isWifi == isWifi) {
+            last.endIso = nowIso
+            intervalsDirty = true
+            if (nowMs - lastIntervalsFlushMs >= INTERVAL_FLUSH_THROTTLE_MS) {
+                flushIntervalsLocked(nowMs)
+            }
             return false
         }
 
-        last?.put("end", nowIso)
-        array.put(buildIntervalObject(cleanLabel, nowIso, nowIso, isWifi))
-
-        val trimmed = if (array.length() > MAX_INTERVALS_PER_DAY) {
-            val next = JSONArray()
-            val startIdx = array.length() - MAX_INTERVALS_PER_DAY
-            for (i in startIdx until array.length()) {
-                next.put(array.getJSONObject(i))
-            }
-            next
-        } else {
-            array
+        last.endIso = nowIso
+        cachedIntervals.add(NetworkIntervalRecord(cleanLabel, nowIso, nowIso, isWifi))
+        while (cachedIntervals.size > MAX_INTERVALS_PER_DAY) {
+            cachedIntervals.removeAt(0)
         }
-
-        saveIntervalsLocked(trimmed)
+        flushIntervalsLocked(nowMs)
         return true
     }
 
-    private fun buildIntervalObject(
-        label: String,
-        startIso: String,
-        endIso: String,
-        isWifi: Boolean
-    ): JSONObject = JSONObject().apply {
-        put("label", label)
-        put("start", startIso)
-        put("end", endIso)
-        put("is_wifi", isWifi)
-    }
-
-    private fun parseIntervalsLocked(): JSONArray {
+    private fun parseIntervalsIntoCacheLocked() {
         val raw = prefs.getString(KEY_NETWORK_INTERVALS, "[]") ?: "[]"
-        return try {
+        val array = try {
             JSONArray(raw)
         } catch (_: Exception) {
             JSONArray()
         }
+        for (i in 0 until array.length()) {
+            val obj = array.optJSONObject(i) ?: continue
+            val label = obj.optString("label", "")
+            val start = obj.optString("start", "")
+            val end = obj.optString("end", "")
+            if (label.isEmpty() || start.isEmpty() || end.isEmpty()) continue
+            cachedIntervals.add(
+                NetworkIntervalRecord(
+                    label = label,
+                    startIso = start,
+                    endIso = end,
+                    isWifi = obj.optBoolean("is_wifi", false)
+                )
+            )
+        }
     }
 
-    private fun saveIntervalsLocked(array: JSONArray) {
+    private fun flushIntervalsLocked(nowMs: Long) {
+        val array = JSONArray()
+        for (item in cachedIntervals) {
+            val obj = JSONObject().apply {
+                put("label", item.label)
+                put("start", item.startIso)
+                put("end", item.endIso)
+                put("is_wifi", item.isWifi)
+            }
+            array.put(obj)
+        }
         prefs.edit()
             .putString(KEY_NETWORK_INTERVALS, array.toString())
             .apply()
+        intervalsDirty = false
+        lastIntervalsFlushMs = nowMs
     }
+
+    private data class NetworkIntervalRecord(
+        val label: String,
+        val startIso: String,
+        var endIso: String,
+        val isWifi: Boolean
+    )
 
     companion object {
         private const val PREFS_NAME = "lvleme_telemetry_daily_store"
@@ -184,12 +230,29 @@ class TelemetryLocalStore(context: Context) {
         private const val KEY_LAST_UNLOCK_AT = "last_unlock_at"
         private const val KEY_NETWORK_INTERVALS = "network_intervals"
         private const val MAX_INTERVALS_PER_DAY = 200
+        private const val INTERVAL_FLUSH_THROTTLE_MS = 60_000L
 
         private val lock = Any()
+        private var cacheLoaded: Boolean = false
+        private var cachedDayKey: String? = null
+        private var cachedUnlockCount: Int = 0
+        private var cachedLastUnlockAt: String? = null
+        private val cachedIntervals = ArrayList<NetworkIntervalRecord>()
+        private var intervalsDirty: Boolean = false
+        private var lastIntervalsFlushMs: Long = 0L
+
+        private val dayKeyFormat = object : ThreadLocal<SimpleDateFormat>() {
+            override fun initialValue(): SimpleDateFormat =
+                SimpleDateFormat("yyyy-MM-dd", Locale.US)
+        }
+
+        private val isoLocalFormat = object : ThreadLocal<SimpleDateFormat>() {
+            override fun initialValue(): SimpleDateFormat =
+                SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS", Locale.US)
+        }
 
         fun formatDayKey(nowMs: Long = System.currentTimeMillis()): String {
-            val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
-            return fmt.format(Date(nowMs))
+            return dayKeyFormat.get()!!.format(Date(nowMs))
         }
 
         /**
@@ -197,8 +260,7 @@ class TelemetryLocalStore(context: Context) {
          * preserving local wall-clock hours for daily timeline displays.
          */
         fun formatIsoLocal(nowMs: Long = System.currentTimeMillis()): String {
-            val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS", Locale.US)
-            return fmt.format(Date(nowMs))
+            return isoLocalFormat.get()!!.format(Date(nowMs))
         }
     }
 }

@@ -62,12 +62,14 @@
             android:textStyle="bold" />
     </LinearLayout>
 
-    <!-- Subtle Hairline Divider -->
-    <View
+    <!-- Subtle Hairline Divider (@RemoteView-compatible ImageView) -->
+    <ImageView
         android:layout_width="match_parent"
         android:layout_height="1dp"
         android:layout_marginBottom="8dp"
-        android:background="#22171A18" />
+        android:background="#22171A18"
+        android:contentDescription="@null"
+        android:importantForAccessibility="no" />
 
     <!-- Bottom Row: Partner Address + Battery & Updated Time -->
     <LinearLayout

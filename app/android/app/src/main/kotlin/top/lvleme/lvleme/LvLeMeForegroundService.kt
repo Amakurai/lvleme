@@ -1,6 +1,5 @@
 package top.lvleme.lvleme
 
-import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -10,31 +9,48 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.location.Location
-import android.location.LocationListener
 import android.location.LocationManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.os.BatteryManager
 import android.os.Build
+import android.os.Bundle
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.telephony.TelephonyManager
 import androidx.core.app.NotificationCompat
-import androidx.core.content.ContextCompat
+import androidx.core.location.LocationListenerCompat
 
 /**
- * In-process broadcast bus relaying native Android telemetry events to Flutter's EventChannel.
+ * Thread-safe in-process broadcast bus relaying native Android telemetry,
+ * emergency ack, and invite deep-link events to Flutter's EventChannel.
+ *
+ * Maintains a bounded ring buffer (max 40 events) whenever no EventChannel
+ * listener is attached (e.g. while backgrounded or during Activity recreation)
+ * and replays buffered events in FIFO order upon attach, prioritizing critical
+ * events (`emergency_acked`, `invite_code`) so they are never evicted by
+ * high-frequency GPS updates.
  */
 object TelemetryEventBus {
+    private const val MAX_BUFFER_SIZE = 40
+
+    private val busLock = Any()
+    private val pendingBuffer = ArrayDeque<Map<String, Any?>>()
+
     @Volatile
-    var listener: ((Map<String, Any?>) -> Unit)? = null
+    private var activeListener: ((Map<String, Any?>) -> Unit)? = null
+
+    @Volatile
+    var unlockCountDayKey: String? = null
 
     @Volatile
     var unlockCountToday: Int = 0
@@ -51,8 +67,93 @@ object TelemetryEventBus {
     @Volatile
     var lastLocation: Location? = null
 
+    fun attachListener(listener: (Map<String, Any?>) -> Unit) {
+        val backlog: List<Map<String, Any?>> = synchronized(busLock) {
+            activeListener = listener
+            if (pendingBuffer.isEmpty()) {
+                emptyList()
+            } else {
+                val snapshot = ArrayList<Map<String, Any?>>(pendingBuffer.size)
+                while (pendingBuffer.isNotEmpty()) {
+                    snapshot.add(pendingBuffer.removeFirst())
+                }
+                snapshot
+            }
+        }
+        for (item in backlog) {
+            listener.invoke(item)
+        }
+    }
+
+    /**
+     * Detaches [listener] only if it matches the currently registered reference,
+     * preventing an older Activity instance's onCancel from clearing a newly
+     * recreated Activity's active EventChannel subscription.
+     */
+    fun detachListener(listener: (Map<String, Any?>) -> Unit) {
+        synchronized(busLock) {
+            if (activeListener === listener) {
+                activeListener = null
+            }
+        }
+    }
+
     fun emit(payload: Map<String, Any?>) {
-        listener?.invoke(payload)
+        val target: ((Map<String, Any?>) -> Unit)? = synchronized(busLock) {
+            val current = activeListener
+            if (current == null) {
+                enqueueLocked(payload)
+            }
+            current
+        }
+        target?.invoke(payload)
+    }
+
+    fun syncUnlockStats(dayKey: String, count: Int, lastIso: String?) {
+        synchronized(busLock) {
+            unlockCountDayKey = dayKey
+            unlockCountToday = count.coerceAtLeast(0)
+            lastUnlockAtIso = lastIso
+        }
+    }
+
+    fun resetUnlockIfStaleDay(todayKey: String) {
+        synchronized(busLock) {
+            if (unlockCountDayKey != null && unlockCountDayKey != todayKey) {
+                unlockCountDayKey = todayKey
+                unlockCountToday = 0
+                lastUnlockAtIso = null
+            }
+        }
+    }
+
+    fun getUnlockCountForDay(todayKey: String): Int {
+        synchronized(busLock) {
+            if (unlockCountDayKey != todayKey) {
+                unlockCountDayKey = todayKey
+                unlockCountToday = 0
+                lastUnlockAtIso = null
+            }
+            return unlockCountToday
+        }
+    }
+
+    private fun enqueueLocked(payload: Map<String, Any?>) {
+        if (pendingBuffer.size >= MAX_BUFFER_SIZE) {
+            // Prefer evicting the oldest non-critical telemetry event so
+            // emergency_acked and invite_code events are never dropped.
+            val nonCriticalIdx = pendingBuffer.indexOfFirst { !isCriticalEvent(it) }
+            if (nonCriticalIdx >= 0) {
+                pendingBuffer.removeAt(nonCriticalIdx)
+            } else {
+                pendingBuffer.removeFirst()
+            }
+        }
+        pendingBuffer.addLast(payload)
+    }
+
+    private fun isCriticalEvent(payload: Map<String, Any?>): Boolean {
+        return payload.containsKey("emergency_acked") || payload.containsKey("invite_code")
     }
 }
 
@@ -62,7 +163,9 @@ object TelemetryEventBus {
  * step-detector walking-with-phone sensing, call duration tracking,
  * and mock-location detection.
  */
-class LvLeMeForegroundService : Service(), LocationListener, SensorEventListener {
+class LvLeMeForegroundService : Service(), LocationListenerCompat, SensorEventListener {
+
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private lateinit var collector: DeviceTelemetryCollector
     private lateinit var localStore: TelemetryLocalStore
@@ -70,7 +173,15 @@ class LvLeMeForegroundService : Service(), LocationListener, SensorEventListener
     private var connectivityManager: ConnectivityManager? = null
     private var sensorManager: SensorManager? = null
     private var stepDetectorSensor: Sensor? = null
+
+    private var foregroundStarted: Boolean = false
+    private var resourcesInitialized: Boolean = false
+    private var receiverRegistered: Boolean = false
     private var networkCallbackRegistered: Boolean = false
+    private var stepSensorRegistered: Boolean = false
+
+    @Volatile
+    private var isDestroyed: Boolean = false
 
     private var lastLocation: Location? = null
     private var lastAccurateLocation: Location? = null
@@ -80,6 +191,8 @@ class LvLeMeForegroundService : Service(), LocationListener, SensorEventListener
     private var currentSamplingTierKey: String? = null
     private var lastNotificationSubtitle: String = DEFAULT_NOTIF_SUBTITLE
     private var callStartedAtMs: Long? = null
+    private var lastKnownLowBattery: Boolean? = null
+    private var lastKnownCharging: Boolean? = null
 
     private data class SamplingConfig(
         val tierKey: String,
@@ -97,31 +210,79 @@ class LvLeMeForegroundService : Service(), LocationListener, SensorEventListener
     private val stepTimestampsMs = ArrayDeque<Long>()
     private var lastWalkingEmitMs: Long = 0L
 
+    private val deepStillReevalRunnable = Runnable {
+        if (!isDestroyed) {
+            reconcileLocationSampling()
+        }
+    }
+
+    private val walkingDecayRunnable = Runnable {
+        if (isDestroyed) return@Runnable
+        val stillWalking = isCurrentlyWalkingWithPhone()
+        if (!stillWalking && TelemetryEventBus.isWalkingWithPhone) {
+            TelemetryEventBus.isWalkingWithPhone = false
+            reconcileLocationSampling()
+        }
+    }
+
     private val systemReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context, intent: Intent) {
+            if (isDestroyed) return
             when (intent.action) {
                 Intent.ACTION_USER_PRESENT -> {
                     val (count, lastIso) = localStore.incrementUnlockCount()
-                    TelemetryEventBus.unlockCountToday = count
-                    TelemetryEventBus.lastUnlockAtIso = lastIso
+                    val todayKey = TelemetryLocalStore.formatDayKey()
+                    TelemetryEventBus.syncUnlockStats(todayKey, count, lastIso)
                     isScreenOn = true
+                    cancelDeepStillReeval()
+                    registerStepDetectorSensor()
+                    reconcileLocationSampling()
                     emitCurrentState(justUnlocked = true)
                 }
                 Intent.ACTION_SCREEN_ON -> {
                     isScreenOn = true
+                    cancelDeepStillReeval()
+                    registerStepDetectorSensor()
+                    reconcileLocationSampling()
                 }
                 Intent.ACTION_SCREEN_OFF -> {
                     isScreenOn = false
                     synchronized(stepLock) {
                         stepTimestampsMs.clear()
                     }
+                    mainHandler.removeCallbacks(walkingDecayRunnable)
                     TelemetryEventBus.isWalkingWithPhone = false
+                    unregisterStepDetectorSensor()
                     reconcileLocationSampling()
+                    scheduleDeepStillReevalIfNeeded()
                 }
                 Intent.ACTION_POWER_CONNECTED,
                 Intent.ACTION_POWER_DISCONNECTED -> {
+                    val battery = collector.readBatteryStatus()
+                    lastKnownCharging = battery.second
+                    lastKnownLowBattery = battery.first in 1..15 && !battery.second
                     reconcileLocationSampling()
                     emitCurrentState()
+                }
+                Intent.ACTION_BATTERY_CHANGED -> {
+                    val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                    val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
+                    if (level >= 0 && scale > 0) {
+                        val pct = ((level * 100) / scale).coerceIn(0, 100)
+                        val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+                        val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                            status == BatteryManager.BATTERY_STATUS_FULL
+                        val lowBattery = pct in 1..15 && !charging
+                        val changed = lowBattery != lastKnownLowBattery || charging != lastKnownCharging
+                        lastKnownLowBattery = lowBattery
+                        lastKnownCharging = charging
+                        if (changed) {
+                            reconcileLocationSampling()
+                        }
+                    }
+                }
+                LocationManager.PROVIDERS_CHANGED_ACTION -> {
+                    reconcileLocationSampling(force = true)
                 }
                 TelephonyManager.ACTION_PHONE_STATE_CHANGED -> {
                     val state = intent.getStringExtra(TelephonyManager.EXTRA_STATE)
@@ -141,47 +302,122 @@ class LvLeMeForegroundService : Service(), LocationListener, SensorEventListener
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            handleNetworkStateChange(lostNetwork = null)
+            mainHandler.post {
+                if (!isDestroyed) {
+                    handleNetworkStateChange(lostNetwork = null)
+                }
+            }
         }
 
         override fun onCapabilitiesChanged(
             network: Network,
             networkCapabilities: NetworkCapabilities
         ) {
-            handleNetworkStateChange(lostNetwork = null)
+            mainHandler.post {
+                if (!isDestroyed) {
+                    handleNetworkStateChange(lostNetwork = null)
+                }
+            }
         }
 
         override fun onLost(network: Network) {
-            handleNetworkStateChange(lostNetwork = network)
+            mainHandler.post {
+                if (!isDestroyed) {
+                    handleNetworkStateChange(lostNetwork = network)
+                }
+            }
         }
     }
 
     override fun onCreate() {
         super.onCreate()
-        activeInstance = this
+        isDestroyed = false
         collector = DeviceTelemetryCollector(this)
         localStore = TelemetryLocalStore(this)
         currentPowerProfile = loadPowerProfile(this)
         lastSignificantMoveMs = System.currentTimeMillis()
 
+        // Strictly verify location permission before startForeground(FOREGROUND_SERVICE_TYPE_LOCATION)
+        // to avoid SecurityException / ForegroundServiceStartNotAllowedException crashes on Android 14+.
+        if (!ensureForegroundStarted()) {
+            stopSelf()
+            return
+        }
+
+        activeInstance = this
+        initializeServiceResources()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!collector.hasAnyLocationPermission()) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        if (!foregroundStarted && !ensureForegroundStarted()) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        activeInstance = this
+        if (!resourcesInitialized) {
+            initializeServiceResources()
+        }
+
+        val extraProfile = intent?.getStringExtra(EXTRA_POWER_PROFILE)
+        if (!extraProfile.isNullOrBlank()) {
+            applyPowerProfile(extraProfile)
+        } else {
+            if (isScreenOn) {
+                registerStepDetectorSensor()
+            }
+            reconcileLocationSampling()
+        }
+        return START_STICKY
+    }
+
+    private fun ensureForegroundStarted(): Boolean {
+        if (!collector.hasAnyLocationPermission()) {
+            return false
+        }
+        return try {
+            createNotificationChannel()
+            val notification = buildGuardNotification(lastNotificationSubtitle)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            foregroundStarted = true
+            true
+        } catch (_: SecurityException) {
+            false
+        } catch (_: IllegalStateException) {
+            // Covers ForegroundServiceStartNotAllowedException on API 31+
+            false
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun initializeServiceResources() {
+        if (resourcesInitialized) return
+        resourcesInitialized = true
+
         // Hydrate persisted daily unlock stats so app restarts never wipe today's count.
-        TelemetryEventBus.unlockCountToday = localStore.getUnlockCountToday()
-        TelemetryEventBus.lastUnlockAtIso = localStore.getLastUnlockAtIso()
+        val (todayKey, countToday, lastUnlockIso) = localStore.getUnlockStatsToday()
+        TelemetryEventBus.syncUnlockStats(todayKey, countToday, lastUnlockIso)
 
         val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
         isScreenOn = pm?.isInteractive ?: true
 
-        createNotificationChannel()
-        val notification = buildGuardNotification(DEFAULT_NOTIF_SUBTITLE)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
-        }
+        val initialBattery = collector.readBatteryStatus()
+        lastKnownCharging = initialBattery.second
+        lastKnownLowBattery = initialBattery.first in 1..15 && !initialBattery.second
 
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_USER_PRESENT)
@@ -189,33 +425,41 @@ class LvLeMeForegroundService : Service(), LocationListener, SensorEventListener
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_POWER_CONNECTED)
             addAction(Intent.ACTION_POWER_DISCONNECTED)
+            addAction(Intent.ACTION_BATTERY_CHANGED)
+            addAction(LocationManager.PROVIDERS_CHANGED_ACTION)
             addAction(TelephonyManager.ACTION_PHONE_STATE_CHANGED)
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(systemReceiver, filter, RECEIVER_NOT_EXPORTED)
-        } else {
-            registerReceiver(systemReceiver, filter)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(systemReceiver, filter, RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(systemReceiver, filter)
+            }
+            receiverRegistered = true
+        } catch (_: Exception) {
+            receiverRegistered = false
         }
 
         registerNetworkSwitchLogger()
-        registerStepDetectorSensor()
+        if (isScreenOn) {
+            registerStepDetectorSensor()
+        } else {
+            scheduleDeepStillReevalIfNeeded()
+        }
         startLocationUpdates()
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val extraProfile = intent?.getStringExtra(EXTRA_POWER_PROFILE)
-        if (!extraProfile.isNullOrBlank()) {
-            applyPowerProfile(extraProfile)
-        }
-        return START_STICKY
-    }
-
     override fun onDestroy() {
+        isDestroyed = true
+        mainHandler.removeCallbacksAndMessages(null)
         if (activeInstance === this) {
             activeInstance = null
         }
         try {
-            unregisterReceiver(systemReceiver)
+            if (receiverRegistered) {
+                unregisterReceiver(systemReceiver)
+                receiverRegistered = false
+            }
         } catch (_: Exception) {
         }
         try {
@@ -225,15 +469,20 @@ class LvLeMeForegroundService : Service(), LocationListener, SensorEventListener
             }
         } catch (_: Exception) {
         }
-        try {
-            sensorManager?.unregisterListener(this)
-        } catch (_: Exception) {
-        }
+        unregisterStepDetectorSensor()
         try {
             locationManager?.removeUpdates(this)
         } catch (_: Exception) {
         }
+        if (::localStore.isInitialized) {
+            try {
+                localStore.flushPendingIntervals()
+            } catch (_: Exception) {
+            }
+        }
         currentSamplingTierKey = null
+        foregroundStarted = false
+        resourcesInitialized = false
         TelemetryEventBus.isWalkingWithPhone = false
         super.onDestroy()
     }
@@ -276,18 +525,31 @@ class LvLeMeForegroundService : Service(), LocationListener, SensorEventListener
     }
 
     private fun registerStepDetectorSensor() {
+        if (!isScreenOn || stepSensorRegistered) return
+        if (!collector.hasActivityRecognitionPermission()) return
         try {
-            val sm = getSystemService(Context.SENSOR_SERVICE) as? SensorManager ?: return
+            val sm = sensorManager ?: (getSystemService(Context.SENSOR_SERVICE) as? SensorManager) ?: return
             sensorManager = sm
-            val detector = sm.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR) ?: return
+            val detector = stepDetectorSensor ?: sm.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR) ?: return
             stepDetectorSensor = detector
-            sm.registerListener(this, detector, SensorManager.SENSOR_DELAY_NORMAL)
+            stepSensorRegistered = sm.registerListener(this, detector, SensorManager.SENSOR_DELAY_NORMAL)
         } catch (_: Exception) {
-            // Graceful no-op when hardware sensor or ACTIVITY_RECOGNITION is unavailable.
+            stepSensorRegistered = false
+        }
+    }
+
+    private fun unregisterStepDetectorSensor() {
+        if (!stepSensorRegistered) return
+        try {
+            sensorManager?.unregisterListener(this)
+        } catch (_: Exception) {
+        } finally {
+            stepSensorRegistered = false
         }
     }
 
     override fun onSensorChanged(event: SensorEvent?) {
+        if (isDestroyed) return
         if (event?.sensor?.type != Sensor.TYPE_STEP_DETECTOR) return
         if (!isScreenOn) return
 
@@ -306,6 +568,9 @@ class LvLeMeForegroundService : Service(), LocationListener, SensorEventListener
                 }
             }
         }
+        mainHandler.removeCallbacks(walkingDecayRunnable)
+        mainHandler.postDelayed(walkingDecayRunnable, STEP_WINDOW_MS + 500L)
+
         if (shouldEmitWalking) {
             emitCurrentState(forceWalkingWithPhone = true)
         }
@@ -329,6 +594,25 @@ class LvLeMeForegroundService : Service(), LocationListener, SensorEventListener
     private fun applyPowerProfile(profile: String) {
         currentPowerProfile = normalizePowerProfile(profile)
         reconcileLocationSampling(force = true)
+    }
+
+    private fun scheduleDeepStillReevalIfNeeded() {
+        if (isDestroyed || isScreenOn) {
+            cancelDeepStillReeval()
+            return
+        }
+        val now = System.currentTimeMillis()
+        val elapsed = now - lastSignificantMoveMs
+        if (elapsed >= STILL_DEEP_SLEEP_MS) {
+            return
+        }
+        val delayMs = (STILL_DEEP_SLEEP_MS - elapsed).coerceAtLeast(1_000L)
+        mainHandler.removeCallbacks(deepStillReevalRunnable)
+        mainHandler.postDelayed(deepStillReevalRunnable, delayMs)
+    }
+
+    private fun cancelDeepStillReeval() {
+        mainHandler.removeCallbacks(deepStillReevalRunnable)
     }
 
     private fun resolveSamplingConfig(
@@ -419,11 +703,10 @@ class LvLeMeForegroundService : Service(), LocationListener, SensorEventListener
     }
 
     private fun reconcileLocationSampling(force: Boolean = false) {
-        val fineGranted = ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.ACCESS_FINE_LOCATION
-        ) == PackageManager.PERMISSION_GRANTED
-        if (!fineGranted) return
+        if (isDestroyed) return
+        val fineGranted = collector.hasLocationPermission()
+        val coarseGranted = collector.hasCoarseLocationPermission()
+        if (!fineGranted && !coarseGranted) return
 
         val lm = locationManager ?: (getSystemService(Context.LOCATION_SERVICE) as? LocationManager)
             ?: return
@@ -437,52 +720,117 @@ class LvLeMeForegroundService : Service(), LocationListener, SensorEventListener
             isCharging = battery.second
         )
         if (!force && config.tierKey == currentSamplingTierKey) {
+            if (!isScreenOn && config.tierKey == "adaptive_still") {
+                scheduleDeepStillReevalIfNeeded()
+            }
             return
         }
 
         try {
             lm.removeUpdates(this)
-            if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+        } catch (_: Exception) {
+        }
+
+        var registeredAny = false
+        if (fineGranted && isProviderEnabledSafe(lm, LocationManager.GPS_PROVIDER)) {
+            try {
                 lm.requestLocationUpdates(
                     LocationManager.GPS_PROVIDER,
                     config.gpsMinTimeMs,
                     config.gpsMinDistanceM,
-                    this
+                    this,
+                    Looper.getMainLooper()
                 )
+                registeredAny = true
+            } catch (_: SecurityException) {
+            } catch (_: IllegalArgumentException) {
+            } catch (_: Exception) {
             }
-            if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+        }
+
+        if (isProviderEnabledSafe(lm, LocationManager.NETWORK_PROVIDER)) {
+            try {
                 lm.requestLocationUpdates(
                     LocationManager.NETWORK_PROVIDER,
                     config.netMinTimeMs,
                     config.netMinDistanceM,
-                    this
+                    this,
+                    Looper.getMainLooper()
                 )
+                registeredAny = true
+            } catch (_: SecurityException) {
+            } catch (_: IllegalArgumentException) {
+            } catch (_: Exception) {
             }
-            currentSamplingTierKey = config.tierKey
-            updateGuardNotificationSubtitle(config.notifSubtitle)
-        } catch (_: SecurityException) {
+        }
+
+        // Fallback to PASSIVE_PROVIDER when only coarse location is granted or active
+        // providers are temporarily off, so location updates recover seamlessly.
+        if ((!registeredAny || !fineGranted) && isProviderEnabledSafe(lm, LocationManager.PASSIVE_PROVIDER)) {
+            try {
+                lm.requestLocationUpdates(
+                    LocationManager.PASSIVE_PROVIDER,
+                    config.netMinTimeMs,
+                    config.netMinDistanceM,
+                    this,
+                    Looper.getMainLooper()
+                )
+                registeredAny = true
+            } catch (_: SecurityException) {
+            } catch (_: IllegalArgumentException) {
+            } catch (_: Exception) {
+            }
+        }
+
+        currentSamplingTierKey = if (registeredAny) config.tierKey else null
+        updateGuardNotificationSubtitle(config.notifSubtitle)
+        if (!isScreenOn && config.tierKey == "adaptive_still") {
+            scheduleDeepStillReevalIfNeeded()
+        } else {
+            cancelDeepStillReeval()
+        }
+    }
+
+    private fun isProviderEnabledSafe(lm: LocationManager, provider: String): Boolean {
+        return try {
+            lm.isProviderEnabled(provider)
+        } catch (_: Exception) {
+            false
         }
     }
 
     private fun startLocationUpdates() {
-        val fineGranted = ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.ACCESS_FINE_LOCATION
-        ) == PackageManager.PERMISSION_GRANTED
-        if (!fineGranted) return
+        val fineGranted = collector.hasLocationPermission()
+        val coarseGranted = collector.hasCoarseLocationPermission()
+        if (!fineGranted && !coarseGranted) return
 
         val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return
         locationManager = lm
         reconcileLocationSampling(force = true)
-        try {
-            lastLocation = lm.getLastKnownLocation(LocationManager.GPS_PROVIDER)
-                ?: lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
-            lastLocation?.let { onLocationChanged(it) }
-        } catch (_: SecurityException) {
+
+        val candidates = buildList {
+            if (fineGranted) add(LocationManager.GPS_PROVIDER)
+            add(LocationManager.NETWORK_PROVIDER)
+            add(LocationManager.PASSIVE_PROVIDER)
         }
+        var best: Location? = null
+        for (provider in candidates) {
+            val loc = try {
+                lm.getLastKnownLocation(provider)
+            } catch (_: SecurityException) {
+                null
+            } catch (_: Exception) {
+                null
+            }
+            if (loc != null && (best == null || loc.time > best.time)) {
+                best = loc
+            }
+        }
+        best?.let { onLocationChanged(it) }
     }
 
     override fun onLocationChanged(location: Location) {
+        if (isDestroyed) return
         val now = System.currentTimeMillis()
         // Drop noisy indoor/cell-tower GPS spikes (>120m accuracy) when we already
         // hold a recent accurate fix (<=60m within the last 3 minutes).
@@ -522,12 +870,34 @@ class LvLeMeForegroundService : Service(), LocationListener, SensorEventListener
         emitCurrentState()
     }
 
+    @Suppress("OVERRIDE_DEPRECATION")
+    override fun onStatusChanged(provider: String, status: Int, extras: Bundle?) {
+        // Explicit concrete override prevents API 24-28 AbstractMethodError on ART.
+    }
+
+    override fun onProviderEnabled(provider: String) {
+        mainHandler.post {
+            if (!isDestroyed) {
+                reconcileLocationSampling(force = true)
+            }
+        }
+    }
+
+    override fun onProviderDisabled(provider: String) {
+        mainHandler.post {
+            if (!isDestroyed) {
+                reconcileLocationSampling(force = true)
+            }
+        }
+    }
+
     private fun emitCurrentState(
         justUnlocked: Boolean = false,
         endedCallDurationSec: Int? = null,
         forceWalkingWithPhone: Boolean = false,
         networkOverride: Pair<String, String?>? = null
     ) {
+        if (isDestroyed) return
         val battery = collector.readBatteryStatus()
         val network = networkOverride ?: collector.readNetworkStatus()
         val netLabel = collector.formatNetworkLabel(network.first, network.second)
@@ -535,10 +905,8 @@ class LvLeMeForegroundService : Service(), LocationListener, SensorEventListener
             currentLabel = netLabel,
             currentIsWifi = network.first == "wifi"
         )
-        val unlockCount = localStore.getUnlockCountToday()
-        val lastUnlockAt = localStore.getLastUnlockAtIso()
-        TelemetryEventBus.unlockCountToday = unlockCount
-        TelemetryEventBus.lastUnlockAtIso = lastUnlockAt
+        val (todayKey, unlockCount, lastUnlockAt) = localStore.getUnlockStatsToday()
+        TelemetryEventBus.syncUnlockStats(todayKey, unlockCount, lastUnlockAt)
 
         val walkingWithPhone = forceWalkingWithPhone || isCurrentlyWalkingWithPhone()
         if (walkingWithPhone) {
@@ -630,6 +998,7 @@ class LvLeMeForegroundService : Service(), LocationListener, SensorEventListener
         private const val SIGNIFICANT_MOVE_METERS = 25f
         private const val PREFS_NAME = "lvleme_guard_service_prefs"
         private const val KEY_POWER_PROFILE = "power_profile"
+        private const val KEY_GUARD_ENABLED = "guard_enabled"
         private const val PROFILE_ADAPTIVE = "adaptive"
         private const val PROFILE_POWER_SAVER = "powerSaver"
         private const val PROFILE_HIGH_ACCURACY = "highAccuracy"
@@ -661,8 +1030,43 @@ class LvLeMeForegroundService : Service(), LocationListener, SensorEventListener
             return normalizePowerProfile(raw)
         }
 
+        fun setGuardEnabled(context: Context, enabled: Boolean) {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_GUARD_ENABLED, enabled)
+                .apply()
+        }
+
+        fun isGuardEnabled(context: Context): Boolean {
+            return context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_GUARD_ENABLED, false)
+        }
+
         fun applyPowerProfileIfRunning(profile: String) {
-            activeInstance?.applyPowerProfile(profile)
+            val instance = activeInstance ?: return
+            instance.mainHandler.post {
+                if (!instance.isDestroyed) {
+                    instance.applyPowerProfile(profile)
+                }
+            }
+        }
+
+        /**
+         * Called after runtime permissions change (location / activity recognition)
+         * so a running guard service immediately activates newly granted providers/sensors.
+         */
+        fun notifyPermissionsUpdated() {
+            val instance = activeInstance ?: return
+            instance.mainHandler.post {
+                if (!instance.isDestroyed) {
+                    if (instance.isScreenOn) {
+                        instance.registerStepDetectorSensor()
+                    }
+                    instance.reconcileLocationSampling(force = true)
+                }
+            }
         }
     }
 }

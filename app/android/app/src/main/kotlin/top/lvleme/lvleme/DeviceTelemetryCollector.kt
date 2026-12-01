@@ -23,7 +23,7 @@ import java.util.Calendar
 
 /**
  * Collects transparent on-device status metrics (device model, battery,
- * charging, Wi-Fi SSID / 5G / 4G / Offline, daily screen time, persistent
+ * charging, Wi-Fi SSID / 5G / 4G / Mobile / Offline, daily screen time, persistent
  * unlock count & network switch intervals, and per-app foreground duration via
  * Android UsageStatsManager) strictly after explicit user consent.
  */
@@ -38,6 +38,17 @@ class DeviceTelemetryCollector(private val context: Context) {
         ) == PackageManager.PERMISSION_GRANTED
     }
 
+    fun hasCoarseLocationPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun hasAnyLocationPermission(): Boolean {
+        return hasLocationPermission() || hasCoarseLocationPermission()
+    }
+
     fun hasBackgroundLocationPermission(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ContextCompat.checkSelfPermission(
@@ -45,7 +56,7 @@ class DeviceTelemetryCollector(private val context: Context) {
                 Manifest.permission.ACCESS_BACKGROUND_LOCATION
             ) == PackageManager.PERMISSION_GRANTED
         } else {
-            hasLocationPermission()
+            hasAnyLocationPermission()
         }
     }
 
@@ -65,6 +76,17 @@ class DeviceTelemetryCollector(private val context: Context) {
             context,
             Manifest.permission.READ_PHONE_STATE
         ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun hasActivityRecognitionPermission(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.ACTIVITY_RECOGNITION
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
     }
 
     fun hasUsageStatsPermission(): Boolean {
@@ -111,7 +133,7 @@ class DeviceTelemetryCollector(private val context: Context) {
     }
 
     fun collectSnapshot(
-        unlockCountToday: Int = localStore.getUnlockCountToday(),
+        unlockCountToday: Int? = null,
         lastMockDetected: Boolean = TelemetryEventBus.lastMockLocationDetected,
         isWalkingWithPhone: Boolean = TelemetryEventBus.isWalkingWithPhone
     ): Map<String, Any?> {
@@ -119,8 +141,17 @@ class DeviceTelemetryCollector(private val context: Context) {
         val network = readNetworkStatus()
         val usage = readTodayAppUsage()
 
-        val persistedUnlockCount = maxOf(unlockCountToday, localStore.getUnlockCountToday())
-        val lastUnlockAt = localStore.getLastUnlockAtIso()
+        val (todayKey, storedUnlockCount, lastUnlockAt) = localStore.getUnlockStatsToday()
+        TelemetryEventBus.resetUnlockIfStaleDay(todayKey)
+        val busTodayCount = TelemetryEventBus.getUnlockCountForDay(todayKey)
+        val candidateCount = if (unlockCountToday != null && TelemetryEventBus.unlockCountDayKey == todayKey) {
+            unlockCountToday
+        } else {
+            busTodayCount
+        }
+        val persistedUnlockCount = maxOf(candidateCount, storedUnlockCount)
+        TelemetryEventBus.syncUnlockStats(todayKey, persistedUnlockCount, lastUnlockAt)
+
         val netLabel = formatNetworkLabel(network.first, network.second)
         val intervals = localStore.getTodayNetworkIntervals(
             currentLabel = netLabel,
@@ -140,6 +171,7 @@ class DeviceTelemetryCollector(private val context: Context) {
             "is_mock" to lastMockDetected,
             "has_usage_permission" to hasUsageStatsPermission(),
             "has_location_permission" to hasLocationPermission(),
+            "has_background_location_permission" to hasBackgroundLocationPermission(),
             "app_usages" to usage.second,
             "network_intervals" to intervals,
             "is_walking_with_phone" to isWalkingWithPhone
@@ -156,15 +188,17 @@ class DeviceTelemetryCollector(private val context: Context) {
 
     @SuppressLint("MissingPermission")
     private fun readLastKnownLocation(): Location? {
-        if (!hasLocationPermission()) return null
+        if (!hasAnyLocationPermission()) return null
         val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
             ?: return null
         var best: Location? = null
-        val providers = listOf(
-            LocationManager.GPS_PROVIDER,
-            LocationManager.NETWORK_PROVIDER,
-            LocationManager.PASSIVE_PROVIDER
-        )
+        val providers = buildList {
+            if (hasLocationPermission()) {
+                add(LocationManager.GPS_PROVIDER)
+            }
+            add(LocationManager.NETWORK_PROVIDER)
+            add(LocationManager.PASSIVE_PROVIDER)
+        }
         for (provider in providers) {
             val candidate = try {
                 lm.getLastKnownLocation(provider)
@@ -182,10 +216,14 @@ class DeviceTelemetryCollector(private val context: Context) {
     }
 
     fun readBatteryStatus(): Pair<Int, Boolean> {
-        val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val intent = try {
+            context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        } catch (_: Exception) {
+            null
+        }
         val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, 80) ?: 80
         val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
-        val pct = if (scale > 0) (level * 100) / scale else 80
+        val pct = if (scale > 0) ((level * 100) / scale).coerceIn(0, 100) else 80
         val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
         val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
             status == BatteryManager.BATTERY_STATUS_FULL
@@ -195,8 +233,16 @@ class DeviceTelemetryCollector(private val context: Context) {
     fun readNetworkStatus(): Pair<String, String?> {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             ?: return Pair("offline", null)
-        val net = cm.activeNetwork ?: return Pair("offline", null)
-        val caps = cm.getNetworkCapabilities(net) ?: return Pair("offline", null)
+        val net = try {
+            cm.activeNetwork
+        } catch (_: Exception) {
+            null
+        } ?: return Pair("offline", null)
+        val caps = try {
+            cm.getNetworkCapabilities(net)
+        } catch (_: Exception) {
+            null
+        } ?: return Pair("offline", null)
 
         if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
             val ssid = readWifiSsid()
@@ -213,30 +259,26 @@ class DeviceTelemetryCollector(private val context: Context) {
             "wifi" -> wifiSsid?.takeIf { it.isNotBlank() } ?: "Wi-Fi"
             "mobile5g" -> "5G 流量"
             "mobile4g" -> "4G 流量"
+            "mobile" -> "移动流量"
             else -> "离线"
         }
     }
 
     @SuppressLint("MissingPermission")
     private fun detectCellularGeneration(): String {
-        if (!hasPhoneStatePermission()) return "mobile5g"
+        if (!hasPhoneStatePermission()) return "mobile"
         return try {
             val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
-                ?: return "mobile5g"
+                ?: return "mobile"
             val dataType = tm.dataNetworkType
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-                dataType == TelephonyManager.NETWORK_TYPE_NR
-            ) {
-                "mobile5g"
-            } else if (dataType == TelephonyManager.NETWORK_TYPE_LTE) {
-                "mobile4g"
-            } else if (dataType == TelephonyManager.NETWORK_TYPE_UNKNOWN) {
-                "mobile5g"
-            } else {
-                "mobile4g"
+            when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                    dataType == TelephonyManager.NETWORK_TYPE_NR -> "mobile5g"
+                dataType == TelephonyManager.NETWORK_TYPE_LTE -> "mobile4g"
+                else -> "mobile"
             }
         } catch (_: Exception) {
-            "mobile5g"
+            "mobile"
         }
     }
 
@@ -244,7 +286,8 @@ class DeviceTelemetryCollector(private val context: Context) {
     private fun readWifiSsid(): String? {
         if (!hasLocationPermission()) return null
         return try {
-            val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                ?: return null
             val raw = wm.connectionInfo?.ssid?.replace("\"", "")
             if (raw.isNullOrBlank() || raw == "<unknown ssid>") null else raw
         } catch (_: Exception) {
@@ -266,32 +309,46 @@ class DeviceTelemetryCollector(private val context: Context) {
         }
         val start = cal.timeInMillis
         val end = System.currentTimeMillis()
-        val stats = usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, start, end)
-            ?: return Pair(0, emptyList())
+        val stats = try {
+            usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, start, end)
+        } catch (_: Exception) {
+            null
+        } ?: return Pair(0, emptyList())
+
+        // Deduplicate & merge duplicate package buckets returned by INTERVAL_DAILY,
+        // and sum foreground time across ALL apps (not only top 8) for true daily screen time.
+        val mergedForegroundMs = LinkedHashMap<String, Long>()
+        for (stat in stats) {
+            val pkg = stat.packageName
+            val fgMs = stat.totalTimeInForeground
+            if (pkg.isNullOrBlank() || fgMs <= 0L) continue
+            mergedForegroundMs[pkg] = (mergedForegroundMs[pkg] ?: 0L) + fgMs
+        }
 
         var totalMs = 0L
-        val entries = mutableListOf<Map<String, Any>>()
-        val pm = context.packageManager
+        for (fgMs in mergedForegroundMs.values) {
+            totalMs += fgMs
+        }
 
-        stats
-            .filter { it.totalTimeInForeground >= 60_000L }
-            .sortedByDescending { it.totalTimeInForeground }
+        val pm = context.packageManager
+        val entries = mergedForegroundMs.entries
+            .asSequence()
+            .filter { it.value >= 60_000L }
+            .sortedByDescending { it.value }
             .take(8)
-            .forEach { stat ->
-                totalMs += stat.totalTimeInForeground
-                val mins = (stat.totalTimeInForeground / 60_000L).toInt()
-                val label = resolveAppLabel(pm, stat.packageName)
-                val isVideo = stat.packageName in VIDEO_SOCIAL_PACKAGES
-                entries.add(
-                    mapOf(
-                        "package_name" to stat.packageName,
-                        "app_name" to label,
-                        "duration_minutes" to mins,
-                        "open_count" to 1,
-                        "is_video_or_social" to isVideo
-                    )
+            .map { (pkg, fgMs) ->
+                val mins = (fgMs / 60_000L).toInt()
+                val label = resolveAppLabel(pm, pkg)
+                val isVideo = pkg in VIDEO_SOCIAL_PACKAGES
+                mapOf(
+                    "package_name" to pkg,
+                    "app_name" to label,
+                    "duration_minutes" to mins,
+                    "open_count" to 1,
+                    "is_video_or_social" to isVideo
                 )
             }
+            .toList()
 
         return Pair((totalMs / 60_000L).toInt(), entries)
     }

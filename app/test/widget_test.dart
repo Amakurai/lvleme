@@ -222,7 +222,7 @@ void main() {
     expect(find.textContaining('抖音'), findsWidgets);
 
     // Navigate back to Map tab
-    await tester.pageBack();
+    await tester.tap(find.byTooltip('返回'));
     await tester.pumpAndSettle();
 
     // 6. Verify Emergency Alert full-screen takeover & acknowledge flow

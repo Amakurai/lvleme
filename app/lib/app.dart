@@ -14,17 +14,36 @@ import 'features/phone_report/phone_report_screen.dart';
 import 'features/settings/settings_screen.dart';
 
 /// Root MaterialApp widget for 「绿了么 (LvLeMe)」.
-class LvLeMeApp extends StatelessWidget {
+class LvLeMeApp extends ConsumerWidget {
   const LvLeMeApp({super.key, this.enableNetworkTiles = true});
 
   final bool enableNetworkTiles;
 
+  static ThemeMode _resolveThemeMode(String preference) {
+    return switch (preference) {
+      'light' => ThemeMode.light,
+      'dark' => ThemeMode.dark,
+      _ => ThemeMode.system,
+    };
+  }
+
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
+    final themePref = ref.watch(
+      lvAppProvider.select((s) => s.themeModePreference),
+    );
     return MaterialApp(
       title: '绿了么 LvLeMe',
       debugShowCheckedModeBanner: false,
       theme: LvTheme.lightTheme,
+      darkTheme: LvTheme.lightTheme, // WAVE2A_MERGE: LvTheme.darkTheme
+      themeMode: _resolveThemeMode(themePref),
+      localizationsDelegates: GlobalMaterialLocalizations.delegates,
+      supportedLocales: const [
+        Locale('zh', 'CN'),
+        Locale('en', 'US'),
+      ],
+      locale: const Locale('zh', 'CN'),
       home: LvHomeShell(enableNetworkTiles: enableNetworkTiles),
     );
   }
@@ -57,8 +76,11 @@ class _LvHomeShellState extends ConsumerState<LvHomeShell>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
-      ref.read(lvAppProvider.notifier).onAppResumed();
+    final ctrl = ref.read(lvAppProvider.notifier);
+    final inForeground = state == AppLifecycleState.resumed;
+    ctrl.setAppForegroundState(inForeground);
+    if (inForeground) {
+      ctrl.onAppResumed();
     }
   }
 
@@ -79,35 +101,69 @@ class _LvHomeShellState extends ConsumerState<LvHomeShell>
 
   @override
   Widget build(BuildContext context) {
-    // Deep-link cross-tab navigation (e.g. tapping an auto-report card in Chat)
-    ref.listen<LvAppState>(lvAppProvider, (previous, next) {
-      final targetTab = next.pendingTabIndex;
-      if (targetTab != null && targetTab >= 0 && targetTab < 4) {
-        if (_tabIndex != targetTab) {
-          setState(() => _tabIndex = targetTab);
+    // Deep-link cross-tab navigation (e.g. tapping an auto-report card in Chat).
+    // Strictly guard previous != next so unrelated state updates never enqueue
+    // duplicate post-frame callbacks.
+    ref.listen<int?>(
+      lvAppProvider.select((s) => s.pendingTabIndex),
+      (previous, next) {
+        if (previous == next || next == null || next < 0 || next >= 4) {
+          return;
+        }
+        if (_tabIndex != next) {
+          setState(() => _tabIndex = next);
         }
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted) {
             final notifier = ref.read(lvAppProvider.notifier);
-            notifier.setActiveTabIndex(targetTab);
+            notifier.setActiveTabIndex(next);
             notifier.clearPendingNavigation();
           }
         });
-      }
-    });
+      },
+    );
 
-    final app = ref.watch(lvAppProvider);
+    final showOnboarding = ref.watch(
+      lvAppProvider.select(
+        (s) =>
+            !s.session.isDemoMode &&
+            !s.session.isSoloMode &&
+            s.session.status == PairingStatus.unpaired,
+      ),
+    );
 
     // When connected to a live Supabase backend before pairing completes
     // (and the user has not chosen to enter Solo mode), show the dedicated
     // mutual-pairing onboarding flow.
-    if (!app.session.isDemoMode &&
-        !app.session.isSoloMode &&
-        app.session.status == PairingStatus.unpaired) {
+    if (showOnboarding) {
       return const OnboardingPairingScreen();
     }
 
-    final unreadReportCount = app.unreadTimelineCount;
+    final unreadReportCount = ref.watch(
+      lvAppProvider.select((s) => s.unreadTimelineCount),
+    );
+    final showPermissionWizard = ref.watch(
+      lvAppProvider.select(
+        (s) =>
+            !s.session.isDemoMode &&
+            s.session.status == PairingStatus.active &&
+            s.needsPermissionWizard,
+      ),
+    );
+    final activeEmergency = ref.watch(
+      lvAppProvider.select((s) => s.activeEmergency),
+    );
+    final emergencyPartnerVisual = ref.watch(
+      lvAppProvider.select(
+        (s) => s.activeEmergency == null
+            ? null
+            : (
+                avatarEmoji: s.partnerState.avatarEmoji,
+                avatarKey: s.partnerState.avatarKey,
+                avatarImageB64: s.partnerState.avatarImageB64,
+              ),
+      ),
+    );
 
     final pages = [
       TickerMode(
@@ -118,9 +174,18 @@ class _LvHomeShellState extends ConsumerState<LvHomeShell>
           onOpenSettings: _openSettings,
         ),
       ),
-      const AutoReportChatScreen(),
-      FootprintsScreen(enableNetworkTiles: widget.enableNetworkTiles),
-      const PhoneReportScreen(),
+      TickerMode(
+        enabled: _tabIndex == 1,
+        child: const AutoReportChatScreen(),
+      ),
+      TickerMode(
+        enabled: _tabIndex == 2,
+        child: FootprintsScreen(enableNetworkTiles: widget.enableNetworkTiles),
+      ),
+      TickerMode(
+        enabled: _tabIndex == 3,
+        child: const PhoneReportScreen(),
+      ),
     ];
 
     return Stack(
@@ -139,21 +204,19 @@ class _LvHomeShellState extends ConsumerState<LvHomeShell>
         ),
 
         // Post-pairing one-tap permission health wizard (real cloud mode)
-        if (!app.session.isDemoMode &&
-            app.session.status == PairingStatus.active &&
-            app.needsPermissionWizard)
+        if (showPermissionWizard)
           const Positioned.fill(
             child: PermissionWizardScreen(isModal: true),
           ),
 
         // Full-screen emergency takeover whenever an incoming alert arrives
-        if (app.activeEmergency != null)
+        if (activeEmergency != null && emergencyPartnerVisual != null)
           Positioned.fill(
             child: EmergencyOverlayScreen(
-              alert: app.activeEmergency!,
-              partnerAvatarEmoji: app.partnerState.avatarEmoji,
-              partnerAvatarKey: app.partnerState.avatarKey,
-              partnerAvatarImageB64: app.partnerState.avatarImageB64,
+              alert: activeEmergency,
+              partnerAvatarEmoji: emergencyPartnerVisual.avatarEmoji,
+              partnerAvatarKey: emergencyPartnerVisual.avatarKey,
+              partnerAvatarImageB64: emergencyPartnerVisual.avatarImageB64,
               onAcknowledge: () =>
                   ref.read(lvAppProvider.notifier).acknowledgeEmergency(),
             ),

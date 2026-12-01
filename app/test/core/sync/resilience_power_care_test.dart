@@ -697,7 +697,7 @@ void main() {
       );
 
       // 2. Return to main tabs -> switch to Auto-Report & test filter pills
-      await tester.pageBack();
+      await tester.tap(find.byTooltip('返回'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('报备'));
       await tester.pumpAndSettle();

@@ -306,7 +306,7 @@ void main() {
       expect(container.read(lvAppProvider).myState.avatarKey, equals('avatar_fox'));
 
       // Return to Map -> verify avatar_fox is rendered and zero fake default avatar_cat remains
-      await tester.pageBack();
+      await tester.tap(find.byTooltip('返回'));
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('lv_avatar_asset_avatar_fox')), findsWidgets);
       expect(find.byKey(const ValueKey('lv_avatar_asset_avatar_cat')), findsNothing);

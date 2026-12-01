@@ -241,41 +241,209 @@ class LvBrandCatalog {
   }
 }
 
+class _LvDecodedCacheEntry {
+  const _LvDecodedCacheEntry({
+    required this.bytes,
+    required this.sliceSignature,
+  });
+
+  final Uint8List bytes;
+  final String sliceSignature;
+}
+
 /// Bounded in-memory LRU cache for Base64-decoded image bytes so `Image.memory`
 /// always receives identical `Uint8List` references across widget rebuilds,
 /// hitting Flutter's `ImageCache` cleanly with zero decode jank or stale frames.
+///
+/// Uses an O(1) lightweight content fingerprint (payload length + head/quarter/
+/// middle/tail multi-slice + strided samples) paired with a fast-path reference
+/// check, eliminating full-string `trim()` allocations and 200KB map-key hashes
+/// on every widget build. Evicts least-recently-used entries under both a byte
+/// budget ([maxBytes]) and an entry cap ([maxEntries]).
 class LvDecodedImageCache {
   LvDecodedImageCache._();
 
-  static const int _maxEntries = 24;
-  static final Map<String, Uint8List> _cache = <String, Uint8List>{};
+  static const int maxBytes = 8 * 1024 * 1024;
+  static const int maxEntries = 48;
 
-  static String _normalizeRaw(String raw) {
-    var cleaned = raw.trim();
-    final comma = cleaned.indexOf(',');
-    if (cleaned.startsWith('data:') && comma != -1) {
-      cleaned = cleaned.substring(comma + 1).trim();
+  static final Map<String, _LvDecodedCacheEntry> _cache =
+      <String, _LvDecodedCacheEntry>{};
+  static int _currentBytes = 0;
+
+  // Fast-path reference check for immediate consecutive decode/cacheKey calls
+  // with the exact same String instance (e.g. during animations/rebuilds).
+  static String? _lastRawRef;
+  static String? _lastKey;
+  static Uint8List? _lastBytes;
+
+  /// Number of currently cached decoded image entries.
+  static int get entryCount => _cache.length;
+
+  /// Total decoded byte count currently held in the cache.
+  static int get currentBytes => _currentBytes;
+
+  static ({int start, int end}) _findPayloadBounds(String raw) {
+    final total = raw.length;
+    var start = 0;
+    while (start < total && raw.codeUnitAt(start) <= 0x20) {
+      start++;
     }
-    return cleaned;
+    var end = total;
+    while (end > start && raw.codeUnitAt(end - 1) <= 0x20) {
+      end--;
+    }
+    if (end <= start) {
+      return (start: 0, end: 0);
+    }
+
+    // Strip optional `data:<mime>;base64,` URI prefix without allocating.
+    if (end - start >= 5) {
+      final c0 = raw.codeUnitAt(start) | 0x20;
+      final c1 = raw.codeUnitAt(start + 1) | 0x20;
+      final c2 = raw.codeUnitAt(start + 2) | 0x20;
+      final c3 = raw.codeUnitAt(start + 3) | 0x20;
+      final c4 = raw.codeUnitAt(start + 4);
+      if (c0 == 0x64 && c1 == 0x61 && c2 == 0x74 && c3 == 0x61 && c4 == 0x3a) {
+        final searchLimit = math.min(end, start + 128);
+        for (var i = start + 5; i < searchLimit; i++) {
+          if (raw.codeUnitAt(i) == 0x2c) {
+            start = i + 1;
+            while (start < end && raw.codeUnitAt(start) <= 0x20) {
+              start++;
+            }
+            break;
+          }
+        }
+      }
+    }
+
+    if (end <= start) {
+      return (start: 0, end: 0);
+    }
+    return (start: start, end: end);
+  }
+
+  static ({String key, String sliceSignature}) _computeFingerprint(
+    String raw,
+    int start,
+    int end,
+  ) {
+    final len = end - start;
+    if (len <= 0) {
+      return (key: '', sliceSignature: '');
+    }
+
+    final String sliceSignature;
+    if (len <= 160) {
+      sliceSignature = raw.substring(start, end);
+    } else {
+      final q1 = start + (len >> 2);
+      final mid = start + ((len - 24) >> 1);
+      final q3 = start + ((len * 3) >> 2) - 24;
+      final buf = StringBuffer()
+        ..write(raw.substring(start, start + 24))
+        ..write(raw.substring(q1, q1 + 24))
+        ..write(raw.substring(mid, mid + 24))
+        ..write(raw.substring(q3, q3 + 24))
+        ..write(raw.substring(end - 24, end));
+      // Add 16 evenly strided samples across the entire payload so interior
+      // mutations change the fingerprint while remaining strictly O(1).
+      for (var i = 0; i < 16; i++) {
+        final idx = start + ((i * (len - 1)) ~/ 15);
+        buf.writeCharCode(raw.codeUnitAt(idx));
+      }
+      sliceSignature = buf.toString();
+    }
+
+    // Dual 32-bit hashes (FNV-1a + DJB2/Jenkins mix) over payload length and
+    // sampled signature for compact, collision-resistant O(1) cache keys.
+    var h1 = (0x811c9dc5 ^ len) & 0xffffffff;
+    var h2 = (5381 + len * 31) & 0xffffffff;
+    for (var i = 0; i < sliceSignature.length; i++) {
+      final cu = sliceSignature.codeUnitAt(i);
+      h1 ^= cu;
+      h1 = (h1 * 0x01000193) & 0xffffffff;
+      h2 = (((h2 << 5) + h2) ^ cu) & 0xffffffff;
+    }
+    // Final avalanche mix
+    h2 ^= h2 >> 16;
+    h2 = (h2 * 0x85ebca6b) & 0xffffffff;
+    h2 ^= h2 >> 13;
+
+    final key = '${len}_${h1.toRadixString(36)}_${h2.toRadixString(36)}';
+    return (key: key, sliceSignature: sliceSignature);
+  }
+
+  static void _resetLastRef() {
+    _lastRawRef = null;
+    _lastKey = null;
+    _lastBytes = null;
   }
 
   static Uint8List? decode(String? raw) {
-    if (raw == null) return null;
-    final cleaned = _normalizeRaw(raw);
-    if (cleaned.isEmpty) return null;
+    if (raw == null || raw.isEmpty) return null;
 
-    final existing = _cache.remove(cleaned);
+    // O(1) reference fast path for identical String instances across rebuilds.
+    if (identical(raw, _lastRawRef) && _lastKey != null) {
+      final cached = _cache.remove(_lastKey);
+      if (cached != null && identical(cached.bytes, _lastBytes)) {
+        _cache[_lastKey!] = cached;
+        return cached.bytes;
+      }
+      _resetLastRef();
+    }
+
+    final bounds = _findPayloadBounds(raw);
+    if (bounds.end <= bounds.start) return null;
+
+    final fp = _computeFingerprint(raw, bounds.start, bounds.end);
+    final existing = _cache.remove(fp.key);
     if (existing != null) {
-      _cache[cleaned] = existing;
-      return existing;
+      if (existing.sliceSignature == fp.sliceSignature) {
+        _cache[fp.key] = existing;
+        _lastRawRef = raw;
+        _lastKey = fp.key;
+        _lastBytes = existing.bytes;
+        return existing.bytes;
+      }
+      // Hash collision fallback: remove stale entry bytes before decoding new.
+      _currentBytes -= existing.bytes.lengthInBytes;
+      if (fp.key == _lastKey) {
+        _resetLastRef();
+      }
     }
 
     try {
-      final bytes = base64Decode(cleaned);
+      final payload = (bounds.start == 0 && bounds.end == raw.length)
+          ? raw
+          : raw.substring(bounds.start, bounds.end);
+      final bytes = base64Decode(payload);
       if (bytes.isEmpty) return null;
-      _cache[cleaned] = bytes;
-      if (_cache.length > _maxEntries) {
-        _cache.remove(_cache.keys.first);
+
+      final byteSize = bytes.lengthInBytes;
+      if (byteSize <= maxBytes) {
+        _cache[fp.key] = _LvDecodedCacheEntry(
+          bytes: bytes,
+          sliceSignature: fp.sliceSignature,
+        );
+        _currentBytes += byteSize;
+
+        while (_cache.length > maxEntries || _currentBytes > maxBytes) {
+          final oldestKey = _cache.keys.first;
+          final removed = _cache.remove(oldestKey);
+          if (removed != null) {
+            _currentBytes -= removed.bytes.lengthInBytes;
+          }
+          if (oldestKey == _lastKey) {
+            _resetLastRef();
+          }
+        }
+
+        if (_cache.containsKey(fp.key)) {
+          _lastRawRef = raw;
+          _lastKey = fp.key;
+          _lastBytes = bytes;
+        }
       }
       return bytes;
     } catch (_) {
@@ -283,17 +451,32 @@ class LvDecodedImageCache {
     }
   }
 
-  static String cacheSignature(String raw) {
-    final cleaned = _normalizeRaw(raw);
-    return '${cleaned.length}_${cleaned.hashCode}';
+  /// Returns a compact, stable O(1) fingerprint key suitable for `Image.memory`
+  /// widget keys without scanning or copying large Base64 strings.
+  static String cacheKey(String? raw) {
+    if (raw == null || raw.isEmpty) return '';
+    if (identical(raw, _lastRawRef) && _lastKey != null) {
+      return _lastKey!;
+    }
+    final bounds = _findPayloadBounds(raw);
+    if (bounds.end <= bounds.start) return '';
+    return _computeFingerprint(raw, bounds.start, bounds.end).key;
   }
 
-  static void clear() => _cache.clear();
+  /// Backward-compatible alias for [cacheKey].
+  static String cacheSignature(String raw) => cacheKey(raw);
+
+  static void clear() {
+    _cache.clear();
+    _currentBytes = 0;
+    _resetLastRef();
+  }
 }
 
 /// Renders either the user's real cropped photo (`MemoryImage` from Base64) or
 /// a bundled illustrated mascot PNG from `assets/avatars/`, with a crisp custom
-/// vector fallback (zero OS emojis!).
+/// vector fallback (zero OS emojis!). Automatically adapts backdrop tone,
+/// border ring, and shadow elevation to light/dark themes.
 class LvAvatarView extends StatelessWidget {
   const LvAvatarView({
     super.key,
@@ -316,14 +499,21 @@ class LvAvatarView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final isDark = context.isDark;
     final preset = LvBrandCatalog.avatarPresetFor(avatarKey);
     final photoBytes = LvDecodedImageCache.decode(imageBase64);
     final innerSize = math.max(8.0, size - borderWidth * 2);
 
+    final resolvedBackdrop = isDark
+        ? Color.lerp(preset.backdropColor, LvColors.darkCardElevated, 0.70)!
+        : preset.backdropColor;
+    final resolvedBorderColor =
+        borderColor ?? (isDark ? LvColors.darkCardElevated : Colors.white);
+
     Widget fallbackVector() {
       return CustomPaint(
         size: Size.square(innerSize),
-        painter: _LvFallbackAvatarPainter(backdrop: preset.backdropColor),
+        painter: _LvFallbackAvatarPainter(backdrop: resolvedBackdrop),
       );
     }
 
@@ -365,23 +555,31 @@ class LvAvatarView extends StatelessWidget {
       height: size,
       decoration: BoxDecoration(
         shape: BoxShape.circle,
-        color: preset.backdropColor,
+        color: resolvedBackdrop,
         border: borderWidth > 0
             ? Border.all(
-                color: borderColor ?? Colors.white,
+                color: resolvedBorderColor,
                 width: borderWidth,
               )
             : null,
         boxShadow: showShadow
             ? [
                 BoxShadow(
-                  color: LvColors.charcoal.withValues(alpha: 0.08),
-                  blurRadius: 6,
+                  color: isDark
+                      ? Colors.black.withValues(alpha: 0.36)
+                      : LvColors.charcoal.withValues(alpha: 0.08),
+                  blurRadius: isDark ? 8 : 6,
                   offset: const Offset(0, 2),
                 ),
               ]
             : null,
       ),
+      foregroundDecoration: (isDark && borderWidth == 0)
+          ? BoxDecoration(
+              shape: BoxShape.circle,
+              border: Border.all(color: LvColors.darkHairline, width: 0.8),
+            )
+          : null,
       child: ClipOval(child: visual),
     );
 
@@ -428,6 +626,7 @@ class LvCoupleAvatarStack extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final overlap = avatarSize * 0.62;
+    final ringColor = context.isDark ? LvColors.darkCard : Colors.white;
     return SizedBox(
       width: avatarSize + overlap,
       height: avatarSize,
@@ -441,7 +640,7 @@ class LvCoupleAvatarStack extends StatelessWidget {
               imageBase64: myAvatarImageB64,
               avatarKey: myAvatarKey,
               size: avatarSize,
-              borderColor: Colors.white,
+              borderColor: ringColor,
               borderWidth: 1.5,
             ),
           ),
@@ -461,7 +660,7 @@ class LvCoupleAvatarStack extends StatelessWidget {
                       decoration: BoxDecoration(
                         color: statusDotColor,
                         shape: BoxShape.circle,
-                        border: Border.all(color: Colors.white, width: 1.5),
+                        border: Border.all(color: ringColor, width: 1.5),
                       ),
                     )
                   : null,
@@ -976,7 +1175,9 @@ class LvPlaceCategoryIcon extends StatelessWidget {
         color: bg,
         borderRadius: BorderRadius.circular(size * 0.30),
         border: Border.all(
-          color: LvColors.charcoal.withValues(alpha: 0.09),
+          color: context.isDark
+              ? LvColors.darkHairline
+              : LvColors.charcoal.withValues(alpha: 0.09),
           width: 1,
         ),
       ),
@@ -1213,7 +1414,9 @@ class LvStickerBadge extends StatelessWidget {
         color: preset.tintColor,
         borderRadius: BorderRadius.circular(size * 0.30),
         border: Border.all(
-          color: LvColors.charcoal.withValues(alpha: 0.08),
+          color: context.isDark
+              ? LvColors.darkHairline
+              : LvColors.charcoal.withValues(alpha: 0.08),
           width: 1.0,
         ),
       ),
@@ -1410,6 +1613,10 @@ class LvMoodBadge extends StatelessWidget {
   Widget build(BuildContext context) {
     final preset = LvBrandCatalog.moodPresetFor(moodId);
 
+    final borderColor = context.isDark
+        ? LvColors.darkHairline
+        : LvColors.charcoal.withValues(alpha: 0.09);
+
     if (!showLabel) {
       return Container(
         width: size,
@@ -1418,7 +1625,7 @@ class LvMoodBadge extends StatelessWidget {
           color: preset.tintColor,
           shape: BoxShape.circle,
           border: Border.all(
-            color: LvColors.charcoal.withValues(alpha: 0.09),
+            color: borderColor,
             width: 1.0,
           ),
         ),
@@ -1439,7 +1646,7 @@ class LvMoodBadge extends StatelessWidget {
         color: preset.tintColor,
         borderRadius: BorderRadius.circular(999),
         border: Border.all(
-          color: LvColors.charcoal.withValues(alpha: 0.09),
+          color: borderColor,
           width: 1.0,
         ),
       ),
@@ -1844,8 +2051,10 @@ class LvWatermarkIcon extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final defaultColor =
+        context.isDark ? LvColors.darkTextPrimary : LvColors.charcoal;
     final resolvedColor =
-        (color ?? LvColors.charcoal).withValues(alpha: opacity.clamp(0.0, 1.0));
+        (color ?? defaultColor).withValues(alpha: opacity.clamp(0.0, 1.0));
     return IgnorePointer(
       child: SizedBox(
         width: size,

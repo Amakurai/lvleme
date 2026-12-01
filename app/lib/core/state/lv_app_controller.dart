@@ -1,8 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
-import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, Uint8List, defaultTargetPlatform;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:uuid/uuid.dart';
@@ -23,6 +24,27 @@ import 'care_reminder_scheduler.dart';
 import 'demo_fixtures.dart';
 import 'derived_providers.dart';
 import 'geocoding_service.dart';
+
+/// Structured result returned by [LvAppController.saveCloudConfig] so callers
+/// can present exact URL normalization hints, secret-key rejection copy, and
+/// actionable Supabase bootstrap diagnostics without guessing.
+class CloudConfigResult {
+  const CloudConfigResult({
+    required this.ok,
+    required this.normalizedUrl,
+    required this.urlWasNormalized,
+    this.errorMessage,
+    this.diagnosticHint,
+    required this.connectedToCloud,
+  });
+
+  final bool ok;
+  final String normalizedUrl;
+  final bool urlWasNormalized;
+  final String? errorMessage;
+  final String? diagnosticHint;
+  final bool connectedToCloud;
+}
 
 /// Immutable root application state shared across all core tabs & overlays.
 class LvAppState {
@@ -54,7 +76,7 @@ class LvAppState {
     this.unreadTimelineCount = 0,
     this.pendingOutboxCount = 0,
     this.pendingTimelineItemIds = const {},
-    this.isRealtimeConnected = true,
+    this.isRealtimeConnected = false,
     this.extendedSafetyFingerprint = '',
     this.partnerKeyMismatchWarning,
     this.themeModePreference = 'system',
@@ -392,11 +414,12 @@ class LvAppController extends Notifier<LvAppState> {
   final CareReminderScheduler _careScheduler = const CareReminderScheduler();
   final Map<String, String?> _pluginCursors = {};
   final Set<String> _seenEmergencyIds = {};
+  final Set<String> _pendingLocalHeartTargetIds = {};
 
   SyncTransport? _transport;
-  SupabaseClient? _customSupabaseClient;
-  String? _activeSupabaseUrl;
-  String? _activeSupabaseKey;
+  static String? _activeSupabaseUrl;
+  static String? _activeSupabaseKey;
+  CloudBootstrapDiagnostic? _lastCloudBootstrapDiagnostic;
 
   StreamSubscription<DecryptedIncomingEvent>? _eventSub;
   StreamSubscription<bool>? _typingSub;
@@ -436,6 +459,7 @@ class LvAppController extends Notifier<LvAppState> {
   DateTime? _midnightGuardUntil;
   int _preMidnightUnlockCount = 0;
   final List<TrackPoint> _todayMyTrack = [];
+  List<TrackPoint> _cachedTodayTrackSnapshot = const [];
   final List<NetworkInterval> _todayMyNetworkIntervals = [];
   final List<String> _todayMySensitiveEvents = [];
   List<AppUsageEntry> _todayMyAppUsages = const [];
@@ -540,9 +564,17 @@ class LvAppController extends Notifier<LvAppState> {
 
   /// Polls any authorized [ActivityPlugin]s safely and appends incremental
   /// activity events into the E2EE timeline under category `'plugin_ext'`.
+  ///
+  /// Strictly respects sharing pause and `shareAutoReport == false` privacy guards.
   Future<int> pollActivityPluginsNow({bool force = false}) async {
     await _bootstrapFuture;
     if (!ref.mounted) return 0;
+    if (state.session.status == PairingStatus.paused) {
+      return 0;
+    }
+    if (!state.session.isSoloMode && !state.session.shareAutoReport) {
+      return 0;
+    }
     final registry = ref.read(pluginRegistryProvider);
     if (registry.registeredPlugins.isEmpty) return 0;
 
@@ -552,6 +584,10 @@ class LvAppController extends Notifier<LvAppState> {
       force: force,
     );
     if (!ref.mounted || items.isEmpty) return 0;
+    if (state.session.status == PairingStatus.paused ||
+        (!state.session.isSoloMode && !state.session.shareAutoReport)) {
+      return 0;
+    }
 
     var published = 0;
     for (final evt in items) {
@@ -586,7 +622,6 @@ class LvAppController extends Notifier<LvAppState> {
       _nativeSub?.cancel();
       _inviteCodeSub?.cancel();
       _transport?.dispose();
-      _customSupabaseClient?.dispose();
     });
 
     final now = _now();
@@ -599,8 +634,27 @@ class LvAppController extends Notifier<LvAppState> {
         : _buildInitialShowcaseState(now, todayKey);
 
     // Kick off async E2EE + persistence + transport bootstrap right after first frame.
-    _bootstrapFuture = Future<void>.microtask(_bootstrap);
+    unawaited(_trackBootstrapFuture(Future<void>.microtask(_bootstrap)));
     return initialState;
+  }
+
+  Future<void> _trackBootstrapFuture(Future<void> future) {
+    _bootstrapFuture = future;
+    unawaited(
+      future.then<void>(
+        (_) {
+          if (identical(_bootstrapFuture, future)) {
+            _bootstrapFuture = null;
+          }
+        },
+        onError: (Object _, StackTrace _) {
+          if (identical(_bootstrapFuture, future)) {
+            _bootstrapFuture = null;
+          }
+        },
+      ),
+    );
+    return future;
   }
 
   /// Resolves once E2EE keys, local persistence, and the active sync transport are ready.
@@ -627,6 +681,8 @@ class LvAppController extends Notifier<LvAppState> {
   }
 
   Future<void> _bootstrap() async {
+    _lastCloudBootstrapDiagnostic = null;
+
     final keyStore = ref.read(keyStoreProvider);
     final localStore = ref.read(localStoreProvider);
     final e2ee = ref.read(e2eeServiceProvider);
@@ -648,7 +704,7 @@ class LvAppController extends Notifier<LvAppState> {
     if (!ref.mounted) return;
     final savedMoodId = await localStore.loadMyMoodId();
     if (!ref.mounted) return;
-    final savedAnniversaryDate = await localStore.loadAnniversaryDate();
+    var savedAnniversaryDate = await localStore.loadAnniversaryDate();
     if (!ref.mounted) return;
     final savedCareReminders = await localStore.loadCareReminders();
     if (!ref.mounted) return;
@@ -656,7 +712,7 @@ class LvAppController extends Notifier<LvAppState> {
     if (!ref.mounted) return;
     final savedOutboxItems = await localStore.loadEncryptedOutbox();
     if (!ref.mounted) return;
-    final savedPrivacy = await localStore.loadPrivacyPreferences();
+    var savedPrivacy = await localStore.loadPrivacyPreferences();
     if (!ref.mounted) return;
     final savedThemeMode = await localStore.loadDarkModePreference();
     if (!ref.mounted) return;
@@ -685,9 +741,16 @@ class LvAppController extends Notifier<LvAppState> {
     String? bootstrapBanner;
     final injectedTransport = ref.read(syncTransportOverrideProvider);
     if (injectedTransport != null) {
-      await injectedTransport.initialize();
-      if (!ref.mounted) return;
-      transport = injectedTransport;
+      try {
+        await injectedTransport.initialize();
+        if (!ref.mounted) return;
+        transport = injectedTransport;
+      } catch (e) {
+        if (!ref.mounted) return;
+        final diagnostic = diagnoseCloudBootstrapError(e);
+        _lastCloudBootstrapDiagnostic = diagnostic;
+        bootstrapBanner = diagnostic.message;
+      }
     } else if (config.hasSupabaseConfig) {
       try {
         final client = await _resolveSupabaseClient(config);
@@ -701,9 +764,11 @@ class LvAppController extends Notifier<LvAppState> {
         await cloudTransport.initialize();
         if (!ref.mounted) return;
         transport = cloudTransport;
-      } catch (_) {
+      } catch (e) {
         if (!ref.mounted) return;
-        bootstrapBanner = '暂时无法连接云端节点，已切换为本地模式（可在设置中重新连接）';
+        final diagnostic = diagnoseCloudBootstrapError(e);
+        _lastCloudBootstrapDiagnostic = diagnostic;
+        bootstrapBanner = diagnostic.message;
       }
     }
 
@@ -741,6 +806,37 @@ class LvAppController extends Notifier<LvAppState> {
         await demo.initialize();
         if (!ref.mounted) return;
         transport = demo;
+      }
+    }
+
+    // If this device was previously paired but cloud now reports no active
+    // couple (e.g. partner dissolved the relationship while this device was
+    // offline), automatically wipe residual couple privacy preferences,
+    // anniversary date, cached partner profile, encrypted outbox, and keys.
+    if (isCloudConnected && !isPairedCloud && !useSoloMode) {
+      String? storedCoupleKey;
+      try {
+        storedCoupleKey = await keyStore.loadCoupleKeyB64();
+      } catch (_) {}
+      if (!ref.mounted) return;
+      final hasResidualCoupleArtifacts = savedPrivacy != null ||
+          savedAnniversaryDate != null ||
+          savedOutboxItems.isNotEmpty ||
+          storedCoupleKey != null;
+      if (hasResidualCoupleArtifacts) {
+        await localStore.clearPrivacyPreferences();
+        await localStore.saveAnniversaryDate(null);
+        await localStore.clearCachedPartnerProfile();
+        await localStore.clearEncryptedOutbox();
+        _outbox.clearAll();
+        _pendingLocalHeartTargetIds.clear();
+        try {
+          await keyStore.wipeCoupleSecret();
+        } catch (_) {}
+        if (!ref.mounted) return;
+        savedPrivacy = null;
+        savedAnniversaryDate = null;
+        bootstrapBanner ??= '云端配对已解除，已自动清理本机残留的隐私配置与纪念日';
       }
     }
 
@@ -965,7 +1061,7 @@ class LvAppController extends Notifier<LvAppState> {
       statusBannerMessage: initialKeyWarning ?? bootstrapBanner,
       pendingOutboxCount: pendingItems.length,
       pendingTimelineItemIds: pendingIds,
-      isRealtimeConnected: transport?.isRealtimeConnected ?? true,
+      isRealtimeConnected: transport?.isRealtimeConnected ?? false,
       extendedSafetyFingerprint: transport?.extendedSafetyFingerprint ?? '',
       partnerKeyMismatchWarning: initialKeyWarning,
       themeModePreference: savedThemeMode,
@@ -1039,37 +1135,41 @@ class LvAppController extends Notifier<LvAppState> {
     }
   }
 
-  Future<SupabaseClient> _resolveSupabaseClient(AppConfig config) async {
-    final url = config.supabaseUrl.trim();
-    final anon = config.supabaseAnonKey.trim();
+  static bool _isSupabaseSingletonInitialized() {
+    try {
+      return Supabase.instance.isInitialized;
+    } catch (_) {
+      return false;
+    }
+  }
 
-    if (_customSupabaseClient != null &&
+  Future<SupabaseClient> _resolveSupabaseClient(AppConfig config) async {
+    final url = AppConfig.normalizeSupabaseUrl(config.supabaseUrl);
+    final anon = AppConfig.normalizeKey(config.supabaseAnonKey);
+
+    final initialized = _isSupabaseSingletonInitialized();
+    if (initialized &&
         _activeSupabaseUrl == url &&
         _activeSupabaseKey == anon) {
-      return _customSupabaseClient!;
+      return Supabase.instance.client;
     }
 
-    // First initialization can safely use Supabase.instance singleton.
-    if (_activeSupabaseUrl == null && _activeSupabaseKey == null) {
+    // Whenever URL or Key changes, cleanly dispose the existing singleton and
+    // re-run `Supabase.initialize` so GoTrue session persistence on disk stays
+    // intact across cold restarts (never instantiate a bare non-persistent
+    // `SupabaseClient(url, anon)`).
+    if (initialized) {
       try {
-        final existing = Supabase.instance.client;
-        _activeSupabaseUrl = url;
-        _activeSupabaseKey = anon;
-        return existing;
-      } catch (_) {
-        await Supabase.initialize(url: url, publishableKey: anon);
-        _activeSupabaseUrl = url;
-        _activeSupabaseKey = anon;
-        return Supabase.instance.client;
-      }
+        await Supabase.instance.dispose();
+      } catch (_) {}
+      _activeSupabaseUrl = null;
+      _activeSupabaseKey = null;
     }
 
-    // URL or Key changed at runtime in Settings -> spin up a clean client.
-    await _customSupabaseClient?.dispose();
-    _customSupabaseClient = SupabaseClient(url, anon);
+    await Supabase.initialize(url: url, publishableKey: anon);
     _activeSupabaseUrl = url;
     _activeSupabaseKey = anon;
-    return _customSupabaseClient!;
+    return Supabase.instance.client;
   }
 
   /// Lazily spins up the configured cloud transport when transitioning out of
@@ -1779,12 +1879,19 @@ class LvAppController extends Notifier<LvAppState> {
     }
 
     if (!ref.mounted) return flushed;
+    if (_outbox.pendingForCouple(coupleId).isEmpty) {
+      _pendingLocalHeartTargetIds.clear();
+    }
     await _syncOutboxState();
     if (!ref.mounted) return flushed;
     if (_outbox.pendingForCouple(coupleId).isNotEmpty) {
       _scheduleOutboxRetry();
     }
     return flushed;
+  }
+
+  void _refreshCachedTodayTrackSnapshot() {
+    _cachedTodayTrackSnapshot = List<TrackPoint>.unmodifiable(_todayMyTrack);
   }
 
   void _hydrateTodayLocalBuffers(String todayKey, DailyPhoneReport? savedToday) {
@@ -1806,14 +1913,16 @@ class LvAppController extends Notifier<LvAppState> {
       _todayMyScreenTimeMinutes = 0;
       _todayMyLastUnlockAt = DateTime.fromMillisecondsSinceEpoch(0);
     }
+    _refreshCachedTodayTrackSnapshot();
   }
 
-  /// Handles local midnight rollover cleanly:
-  /// 1. Persists & uploads yesterday's final encrypted snapshot before reset.
-  /// 2. Resets today's local telemetry buffers and sets a guard window to block
-  ///    stale yesterday Android native unlock counters from leaking into today.
-  /// 3. Advances `selectedDayKey` if the user was viewing yesterday.
-  /// 4. Resets [_reportEngine] daily milestone counters.
+  /// Handles local midnight rollover atomically:
+  /// 1. Synchronously snapshots yesterday's final report BEFORE any await.
+  /// 2. Synchronously flips `_localTodayKey`, resets today's local telemetry
+  ///    buffers & [_reportEngine] daily milestones, sets the 5-minute guard
+  ///    window against stale native counters, and advances `selectedDayKey` if
+  ///    it was pointing at yesterday.
+  /// 3. Asynchronously persists & uploads yesterday's finalized snapshot.
   Future<void> _ensureTodayBufferDate(DateTime now) async {
     final todayKey = _dayKey(now);
     if (_localTodayKey == todayKey) return;
@@ -1821,35 +1930,48 @@ class LvAppController extends Notifier<LvAppState> {
     final prevDayKey = _localTodayKey;
     final prevUnlockCount = _todayMyUnlockCount;
 
+    DailyPhoneReport? finalYesterdayReport;
     if (prevDayKey.isNotEmpty) {
-      final finalYesterdayReport = _buildCurrentMyDailyReport(prevDayKey);
-      if (!finalYesterdayReport.isEmpty) {
-        await ref.read(localStoreProvider).saveDailyReport(finalYesterdayReport);
-        if (!ref.mounted) return;
-
-        final updatedMyReports = Map<String, DailyPhoneReport>.from(
-          state.myDailyReports,
-        )..[prevDayKey] = finalYesterdayReport;
-        state = state.copyWith(myDailyReports: updatedMyReports);
-
-        if (state.session.status == PairingStatus.active &&
-            state.session.sharePhoneReport) {
-          await _publishDailySnapshotResilient(
-            dayKey: prevDayKey,
-            reportJson: finalYesterdayReport.toJson(),
-          );
-          if (!ref.mounted) return;
-        }
+      final candidate = _buildCurrentMyDailyReport(prevDayKey);
+      if (!candidate.isEmpty) {
+        finalYesterdayReport = candidate;
       }
     }
 
+    // Atomic synchronous state flip BEFORE any await so concurrent ticks never
+    // run double rollovers or contaminate today's fresh buffer.
     _preMidnightUnlockCount = prevUnlockCount;
     _midnightGuardUntil = now.add(const Duration(minutes: 5));
     _hydrateTodayLocalBuffers(todayKey, null);
     _reportEngine?.resetDailyState();
 
-    if (ref.mounted && state.selectedDayKey == prevDayKey) {
-      state = state.copyWith(selectedDayKey: todayKey);
+    if (ref.mounted) {
+      Map<String, DailyPhoneReport>? updatedMyReports;
+      if (finalYesterdayReport != null) {
+        updatedMyReports = Map<String, DailyPhoneReport>.from(
+          state.myDailyReports,
+        )..[prevDayKey] = finalYesterdayReport;
+      }
+      final shouldAdvanceSelected = state.selectedDayKey == prevDayKey;
+      if (updatedMyReports != null || shouldAdvanceSelected) {
+        state = state.copyWith(
+          myDailyReports: updatedMyReports,
+          selectedDayKey: shouldAdvanceSelected ? todayKey : null,
+        );
+      }
+    }
+
+    if (finalYesterdayReport != null && ref.mounted) {
+      await ref.read(localStoreProvider).saveDailyReport(finalYesterdayReport);
+      if (!ref.mounted) return;
+
+      if (state.session.status == PairingStatus.active &&
+          state.session.sharePhoneReport) {
+        await _publishDailySnapshotResilient(
+          dayKey: prevDayKey,
+          reportJson: finalYesterdayReport.toJson(),
+        );
+      }
     }
   }
 
@@ -1867,7 +1989,6 @@ class LvAppController extends Notifier<LvAppState> {
     }
     if (_midnightGuardUntil != null &&
         now.isBefore(_midnightGuardUntil!) &&
-        !justUnlocked &&
         nativeLastUnlock == null &&
         nativeUnlockCount != null &&
         _preMidnightUnlockCount > 0 &&
@@ -1877,12 +1998,86 @@ class LvAppController extends Notifier<LvAppState> {
     return false;
   }
 
+  static bool _isHeartReactionItem(TimelineItem item) {
+    final targetId = item.metadata['target_item_id'];
+    return item.metadata['reaction'] == 'heart' &&
+        targetId is String &&
+        targetId.isNotEmpty;
+  }
+
+  static TimelineItem _applyHeartReactionToTarget(
+    TimelineItem target, {
+    required bool fromMe,
+  }) {
+    final alreadyMe = target.metadata['hearted_by_me'] == true;
+    final alreadyPartner = target.metadata['hearted_by_partner'] == true;
+    final nextMe = alreadyMe || fromMe;
+    final nextPartner = alreadyPartner || !fromMe;
+    if (nextMe == alreadyMe && nextPartner == alreadyPartner) {
+      return target;
+    }
+    final prevCount = (target.metadata['heart_count'] as num?)?.toInt() ?? 0;
+    final minComputed = (nextMe ? 1 : 0) + (nextPartner ? 1 : 0);
+    final nextCount = math.max(prevCount + 1, minComputed);
+    return target.copyWith(
+      metadata: {
+        ...target.metadata,
+        if (nextMe) 'hearted_by_me': true,
+        if (nextPartner) 'hearted_by_partner': true,
+        'heart_count': nextCount,
+      },
+    );
+  }
+
+  List<TimelineItem> _foldHeartReactions(
+    List<TimelineItem> rawItems, {
+    Set<String> pendingLocalHeartTargetIds = const {},
+  }) {
+    final visible = <TimelineItem>[];
+    final reactions = <TimelineItem>[];
+    for (final item in rawItems) {
+      if (_isHeartReactionItem(item)) {
+        reactions.add(item);
+      } else {
+        visible.add(item);
+      }
+    }
+    if (reactions.isEmpty && pendingLocalHeartTargetIds.isEmpty) {
+      return visible;
+    }
+    final indexById = <String, int>{
+      for (var i = 0; i < visible.length; i++) visible[i].id: i,
+    };
+    for (final reaction in reactions) {
+      final targetId = reaction.metadata['target_item_id'] as String?;
+      if (targetId == null || targetId.isEmpty) continue;
+      final idx = indexById[targetId];
+      if (idx != null) {
+        visible[idx] = _applyHeartReactionToTarget(
+          visible[idx],
+          fromMe: reaction.isMe,
+        );
+      }
+    }
+    for (final targetId in pendingLocalHeartTargetIds) {
+      final idx = indexById[targetId];
+      if (idx != null) {
+        visible[idx] = _applyHeartReactionToTarget(
+          visible[idx],
+          fromMe: true,
+        );
+      }
+    }
+    return visible;
+  }
+
   /// Restores real partner profile, encrypted event history, and BOTH partners'
   /// 7-day footprint/phone-report snapshots once a live Supabase couple is active.
   Future<void> _syncAfterActivePairing() async {
     final transport = _transport;
     if (transport == null || transport.isDemoMode || !ref.mounted) return;
     try {
+      final existingIdsBeforeFetch = state.timeline.map((e) => e.id).toSet();
       final history = await transport.fetchHistoryAndSnapshots();
       if (!ref.mounted) return;
       final localReports = await ref.read(localStoreProvider).loadDailyReports();
@@ -1984,10 +2179,15 @@ class LvAppController extends Notifier<LvAppState> {
       }.toList()
         ..sort();
 
+      final foldedHistoryTimeline = _foldHeartReactions(
+        history.timeline,
+        pendingLocalHeartTargetIds: _pendingLocalHeartTargetIds,
+      );
+
       final existingIds = state.timeline.map((e) => e.id).toSet();
       final newlySyncedIncoming =
           (_hasSyncedCloudTimeline && _activeTabIndex != 1)
-              ? history.timeline
+              ? foldedHistoryTimeline
                   .where((item) => !item.isMe && !existingIds.contains(item.id))
                   .length
               : 0;
@@ -2003,27 +2203,41 @@ class LvAppController extends Notifier<LvAppState> {
         if (!ref.mounted) return;
       }
 
-      // Preserve any locally queued (pending outbox) timeline items not yet on server
+      // Preserve any locally queued (pending outbox) timeline items AND any
+      // local items appended while `fetchHistoryAndSnapshots()` was in flight
+      // so concurrent uploads never vanish until the next refresh.
       final pendingIds = state.session.coupleId.isNotEmpty
           ? _outbox.pendingTimelineIdsForCouple(state.session.coupleId)
           : const <String>{};
-      final mergedTimeline = List<TimelineItem>.from(history.timeline);
+      final mergedTimeline = List<TimelineItem>.from(foldedHistoryTimeline);
       final syncedIds = mergedTimeline.map((e) => e.id).toSet();
-      if (pendingIds.isNotEmpty) {
-        for (final localItem in state.timeline) {
-          if (pendingIds.contains(localItem.id) &&
-              syncedIds.add(localItem.id)) {
-            mergedTimeline.add(localItem);
-          }
+      var appendedLocal = false;
+      for (final localItem in state.timeline) {
+        if (_isHeartReactionItem(localItem)) continue;
+        final isPending = pendingIds.contains(localItem.id);
+        final addedDuringFetch = !existingIdsBeforeFetch.contains(localItem.id);
+        if ((isPending || addedDuringFetch) && syncedIds.add(localItem.id)) {
+          mergedTimeline.add(localItem);
+          appendedLocal = true;
         }
+      }
+      if (appendedLocal) {
         mergedTimeline.sort((a, b) => a.timestamp.compareTo(b.timestamp));
       }
 
       EmergencyAlert? resolvedEmergency = history.pendingEmergency;
+      EmergencyAlert? newlyTriggeredEmergency;
       if (resolvedEmergency != null) {
-        if (!_recordSeenEmergencyId(resolvedEmergency.id)) {
+        final age = _now().difference(resolvedEmergency.createdAt);
+        final isFresh = age <= const Duration(minutes: 10) &&
+            age >= const Duration(minutes: -5);
+        if (isFresh && _recordSeenEmergencyId(resolvedEmergency.id)) {
+          newlyTriggeredEmergency = resolvedEmergency;
+        } else {
           resolvedEmergency = state.activeEmergency;
         }
+      } else {
+        resolvedEmergency = state.activeEmergency;
       }
 
       _lastCloudSyncAt = _now();
@@ -2043,6 +2257,14 @@ class LvAppController extends Notifier<LvAppState> {
         activeEmergency: resolvedEmergency,
         unreadTimelineCount: state.unreadTimelineCount + newlySyncedIncoming,
       );
+
+      if (newlyTriggeredEmergency != null) {
+        await ref.read(telemetryBridgeProvider).triggerNativeEmergencyAlarm(
+              senderName: newlyTriggeredEmergency.senderName,
+              message: newlyTriggeredEmergency.message,
+            );
+        if (!ref.mounted) return;
+      }
 
       await checkPartnerInactivityNow();
       if (!ref.mounted) return;
@@ -2346,6 +2568,8 @@ class LvAppController extends Notifier<LvAppState> {
     if (!ref.mounted) return;
     final savedCareReminders = await localStore.loadCareReminders();
     if (!ref.mounted) return;
+    final savedPrivacy = await localStore.loadPrivacyPreferences();
+    if (!ref.mounted) return;
     const resolvedUserId = 'me_local';
     final savedSoloTimeline = await localStore.loadSoloTimeline(
       currentUserId: resolvedUserId,
@@ -2374,6 +2598,7 @@ class LvAppController extends Notifier<LvAppState> {
       permissionWizardDismissed: state.permissionWizardDismissed,
       needsPermissionWizard: false,
       backgroundGuardRunning: state.backgroundGuardRunning,
+      isRealtimeConnected: false,
       themeModePreference: state.themeModePreference,
       pendingDeepLinkInviteCode: state.pendingDeepLinkInviteCode,
       isAppInForeground: state.isAppInForeground,
@@ -2389,6 +2614,9 @@ class LvAppController extends Notifier<LvAppState> {
         isDemoMode: false,
         isSoloMode: true,
         status: PairingStatus.unpaired,
+        shareLocation: savedPrivacy?.shareLocation ?? true,
+        sharePhoneReport: savedPrivacy?.sharePhoneReport ?? true,
+        shareAutoReport: savedPrivacy?.shareAutoReport ?? true,
         mapEngine: state.session.mapEngine,
         locationPowerMode: state.session.locationPowerMode,
       ),
@@ -2536,6 +2764,11 @@ class LvAppController extends Notifier<LvAppState> {
 
   /// Queries live OS permission status and updates [LvAppState.permissionHealth]
   /// and [LvAppState.needsPermissionWizard].
+  ///
+  /// Uses platform-aware permission auditing (4 items on iOS, 6 on Android) and
+  /// never abruptly unmounts an already-open permission wizard when returning
+  /// from OS settings so users can finish reading Android 14+ / keep-alive tips
+  /// before tapping "完成并进入主屏".
   Future<PermissionHealthSnapshot> refreshPermissionHealth() async {
     final bridge = ref.read(telemetryBridgeProvider);
     final fetched = await bridge.fetchPermissionHealth();
@@ -2543,13 +2776,17 @@ class LvAppController extends Notifier<LvAppState> {
     if (fetched == null) {
       return state.permissionHealth;
     }
-    final shouldShowWizard = !state.session.isDemoMode &&
+    final isIos = defaultTargetPlatform == TargetPlatform.iOS;
+    final allGranted = fetched.isAllGrantedFor(isIos: isIos);
+    final eligibleForAutoWizard = !state.session.isDemoMode &&
         state.session.status == PairingStatus.active &&
-        !state.permissionWizardDismissed &&
-        !fetched.isAllGranted;
+        !state.permissionWizardDismissed;
+    final nextNeedsWizard = state.needsPermissionWizard
+        ? true
+        : (eligibleForAutoWizard && !allGranted);
     state = state.copyWith(
       permissionHealth: fetched,
-      needsPermissionWizard: shouldShowWizard,
+      needsPermissionWizard: nextNeedsWizard,
     );
     return fetched;
   }
@@ -2635,9 +2872,27 @@ class LvAppController extends Notifier<LvAppState> {
     await _applyMyNativeSnapshot(snap, uploadToCloud: true);
   }
 
+  /// Serializes all telemetry / daily-buffer mutations onto [_telemetryQueue]
+  /// so concurrent native events, manual refreshes, and midnight rollovers
+  /// never interleave or race against `_todayMyTrack` / `_localTodayKey`.
+  Future<void> _enqueueTelemetryWork(Future<void> Function() task) {
+    final completer = Completer<void>();
+    _telemetryQueue = _telemetryQueue.then((_) async {
+      try {
+        await task();
+        if (!completer.isCompleted) completer.complete();
+      } catch (e, st) {
+        if (!completer.isCompleted) completer.completeError(e, st);
+      }
+    });
+    return completer.future;
+  }
+
   /// Refreshes native app usage / screen time and uploads ONLY the daily
   /// encrypted snapshot (eliminating duplicate `location_live` uploads when
   /// called from the 10-minute periodic cadence inside telemetry stream).
+  ///
+  /// Must ONLY be called from inside [_telemetryQueue].
   Future<void> _refreshAndUploadDailySnapshotOnly() async {
     if (!ref.mounted || state.session.status != PairingStatus.active) return;
     if (!state.session.sharePhoneReport) return;
@@ -2645,7 +2900,7 @@ class LvAppController extends Notifier<LvAppState> {
     final snap = await ref.read(telemetryBridgeProvider).fetchDeviceTelemetry();
     if (!ref.mounted) return;
     if (snap != null) {
-      await _applyMyNativeSnapshot(
+      await _applyMyNativeSnapshotLocked(
         snap,
         uploadToCloud: true,
         uploadLiveLocation: false,
@@ -2686,51 +2941,71 @@ class LvAppController extends Notifier<LvAppState> {
           )
           .then((resolved) async {
         if (!ref.mounted || resolved == null || resolved.isEmpty) return;
+        await _enqueueTelemetryWork(() async {
+          if (!ref.mounted) return;
+          // Only apply resolved place name if user is still near this coordinate.
+          final dist = CoordConverter.haversineMeters(
+            state.myState.point,
+            point,
+          );
+          if (dist > 150) return;
 
-        // Only apply resolved place name if user is still near this coordinate.
-        final dist = CoordConverter.haversineMeters(state.myState.point, point);
-        if (dist > 150) return;
-
-        var trackUpdated = false;
-        if (_localTodayKey == dayKey && _todayMyTrack.isNotEmpty) {
-          for (var i = _todayMyTrack.length - 1; i >= 0; i--) {
-            final tp = _todayMyTrack[i];
-            if (CoordConverter.haversineMeters(tp.point, point) <= 120) {
-              _todayMyTrack[i] = TrackPoint(
-                point: tp.point,
-                timestamp: tp.timestamp,
-                speedKmh: tp.speedKmh,
-                placeName: resolved,
-                accuracyMeters: tp.accuracyMeters,
-              );
-              trackUpdated = true;
-              break;
+          var trackUpdated = false;
+          if (_localTodayKey == dayKey && _todayMyTrack.isNotEmpty) {
+            for (var i = _todayMyTrack.length - 1; i >= 0; i--) {
+              final tp = _todayMyTrack[i];
+              if (CoordConverter.haversineMeters(tp.point, point) <= 120) {
+                _todayMyTrack[i] = TrackPoint(
+                  point: tp.point,
+                  timestamp: tp.timestamp,
+                  speedKmh: tp.speedKmh,
+                  placeName: resolved,
+                  accuracyMeters: tp.accuracyMeters,
+                );
+                trackUpdated = true;
+                break;
+              }
             }
           }
-        }
 
-        var nextMyReports = state.myDailyReports;
-        if (trackUpdated) {
-          final updatedDaily = _buildCurrentMyDailyReport(dayKey);
-          await ref.read(localStoreProvider).saveDailyReport(updatedDaily);
-          if (!ref.mounted) return;
-          nextMyReports = Map<String, DailyPhoneReport>.from(
-            state.myDailyReports,
-          )..[dayKey] = updatedDaily;
-        }
+          var nextMyReports = state.myDailyReports;
+          if (trackUpdated) {
+            _refreshCachedTodayTrackSnapshot();
+            final updatedDaily = _buildCurrentMyDailyReport(dayKey);
+            await ref.read(localStoreProvider).saveDailyReport(updatedDaily);
+            if (!ref.mounted) return;
+            nextMyReports = Map<String, DailyPhoneReport>.from(
+              state.myDailyReports,
+            )..[dayKey] = updatedDaily;
+          }
 
-        if (state.myState.placeName != resolved || trackUpdated) {
-          state = state.copyWith(
-            myState: state.myState.copyWith(placeName: resolved),
-            myDailyReports: nextMyReports,
-          );
-          await _pushHomeWidgetUpdate();
-        }
+          if (state.myState.placeName != resolved || trackUpdated) {
+            state = state.copyWith(
+              myState: state.myState.copyWith(placeName: resolved),
+              myDailyReports: nextMyReports,
+            );
+            await _pushHomeWidgetUpdate();
+          }
+        });
       }).catchError((Object _, StackTrace _) {}),
     );
   }
 
   Future<void> _applyMyNativeSnapshot(
+    NativeDeviceTelemetry snap, {
+    required bool uploadToCloud,
+    bool uploadLiveLocation = true,
+  }) {
+    return _enqueueTelemetryWork(
+      () => _applyMyNativeSnapshotLocked(
+        snap,
+        uploadToCloud: uploadToCloud,
+        uploadLiveLocation: uploadLiveLocation,
+      ),
+    );
+  }
+
+  Future<void> _applyMyNativeSnapshotLocked(
     NativeDeviceTelemetry snap, {
     required bool uploadToCloud,
     bool uploadLiveLocation = true,
@@ -2741,7 +3016,9 @@ class LvAppController extends Notifier<LvAppState> {
     if (!ref.mounted) return;
     final dayKey = _dayKey(now);
 
-    final hasRealCoords = snap.lat != null && snap.lng != null;
+    final allowLocationTelemetry = state.session.shareLocation;
+    final hasRealCoords =
+        allowLocationTelemetry && snap.lat != null && snap.lng != null;
     final point =
         hasRealCoords ? GeoPoint(snap.lat!, snap.lng!) : state.myState.point;
 
@@ -2767,9 +3044,11 @@ class LvAppController extends Notifier<LvAppState> {
 
     final updatedMe = state.myState.copyWith(
       point: point,
-      speedKmh: snap.speedKmh,
-      motionMode: snap.isWalkingWithPhone
-          ? MotionMode.walking
+      speedKmh: allowLocationTelemetry ? snap.speedKmh : 0.0,
+      motionMode: allowLocationTelemetry
+          ? (snap.isWalkingWithPhone
+              ? MotionMode.walking
+              : state.myState.motionMode)
           : state.myState.motionMode,
       batteryPct: snap.batteryPct,
       isCharging: snap.isCharging,
@@ -2782,7 +3061,7 @@ class LvAppController extends Notifier<LvAppState> {
       updatedAt: now,
     );
 
-    // Update local today's track, network intervals, unlock count & app usages
+    // Update local today's track (only when GPS sharing/recording is allowed)
     if (hasRealCoords &&
         (_todayMyTrack.isEmpty ||
             CoordConverter.haversineMeters(_todayMyTrack.last.point, point) >
@@ -2795,6 +3074,7 @@ class LvAppController extends Notifier<LvAppState> {
           placeName: placeName,
         ),
       );
+      _refreshCachedTodayTrackSnapshot();
     }
 
     _mergeNetworkIntervalsFromNativeOrSample(
@@ -2897,16 +3177,55 @@ class LvAppController extends Notifier<LvAppState> {
     return now.difference(_lastAvatarSyncedAt!) >= const Duration(minutes: 30);
   }
 
+  /// Keeps only intervals overlapping local calendar day of [now], clamping
+  /// any cross-midnight interval start to today's local `00:00`.
+  List<NetworkInterval> _filterNetworkIntervalsForDay(
+    List<NetworkInterval> intervals,
+    DateTime now,
+  ) {
+    if (intervals.isEmpty) return const [];
+    final localNow = now.toLocal();
+    final dayStart = DateTime(localNow.year, localNow.month, localNow.day);
+    final nextDayStart = DateTime(
+      localNow.year,
+      localNow.month,
+      localNow.day + 1,
+    );
+    final filtered = <NetworkInterval>[];
+    for (final item in intervals) {
+      final startLocal = item.startTime.toLocal();
+      final endLocal = item.endTime.toLocal();
+      final effectiveEnd = endLocal.isBefore(startLocal) ? startLocal : endLocal;
+      if (effectiveEnd.isBefore(dayStart) ||
+          !startLocal.isBefore(nextDayStart)) {
+        continue;
+      }
+      if (startLocal.isBefore(dayStart) && !effectiveEnd.isAfter(dayStart)) {
+        continue;
+      }
+      final clampedStart =
+          startLocal.isBefore(dayStart) ? dayStart : startLocal;
+      final clampedEnd = effectiveEnd.isAfter(nextDayStart)
+          ? nextDayStart.subtract(const Duration(seconds: 1))
+          : effectiveEnd;
+      filtered.add(
+        item.copyWith(startTime: clampedStart, endTime: clampedEnd),
+      );
+    }
+    return filtered;
+  }
+
   void _mergeNetworkIntervalsFromNativeOrSample({
     required List<NetworkInterval> nativeIntervals,
     required String currentLabel,
     required bool isWifi,
     required DateTime now,
   }) {
-    if (nativeIntervals.isNotEmpty) {
+    final todayNative = _filterNetworkIntervalsForDay(nativeIntervals, now);
+    if (todayNative.isNotEmpty) {
       final merged = _mergeNetworkIntervalLists(
         _todayMyNetworkIntervals,
-        nativeIntervals,
+        todayNative,
       );
       _todayMyNetworkIntervals
         ..clear()
@@ -2959,7 +3278,7 @@ class LvAppController extends Notifier<LvAppState> {
       sensitiveEvents: List.of(_todayMySensitiveEvents),
       networkIntervals: List.of(_todayMyNetworkIntervals),
       appUsages: List.of(_todayMyAppUsages),
-      trackPoints: List.of(_todayMyTrack),
+      trackPoints: _cachedTodayTrackSnapshot,
     );
   }
 
@@ -2970,11 +3289,19 @@ class LvAppController extends Notifier<LvAppState> {
       if (!ref.mounted) return;
       // Single-step serialized async queue ensures strict arrival-order processing
       // without overlapping mutations across concurrent GPS / unlock events.
-      _telemetryQueue = _telemetryQueue
-          .then((_) => _processNativeTelemetryEvent(raw))
-          .catchError((Object _, StackTrace _) {});
+      unawaited(
+        _enqueueTelemetryWork(() => _processNativeTelemetryEvent(raw))
+            .catchError((Object _, StackTrace _) {}),
+      );
     });
   }
+
+  static const Set<AutoReportType> _locationOnlyReportTypes = {
+    AutoReportType.arrivedPlace,
+    AutoReportType.leftPlace,
+    AutoReportType.boardedVehicle,
+    AutoReportType.exitedVehicle,
+  };
 
   Future<void> _processNativeTelemetryEvent(Map<String, dynamic> raw) async {
     if (!ref.mounted) return;
@@ -2997,10 +3324,13 @@ class LvAppController extends Notifier<LvAppState> {
         raw['call_duration_sec'] == null;
     if (isPureInviteEvent) return;
 
-    final canRecordLocally = state.session.isSoloMode ||
-        (state.session.shareLocation &&
-            state.session.status == PairingStatus.active);
-    if (!canRecordLocally) {
+    // Process telemetry in Solo mode or active paired mode even when
+    // `shareLocation == false` so battery, network, unlock counts, phone
+    // report snapshots, non-location auto-reports, and reconnect flushes keep
+    // working uninterrupted.
+    final canProcessTelemetry = state.session.isSoloMode ||
+        state.session.status == PairingStatus.active;
+    if (!canProcessTelemetry) {
       return;
     }
 
@@ -3009,9 +3339,11 @@ class LvAppController extends Notifier<LvAppState> {
     if (!ref.mounted) return;
     final dayKey = _dayKey(now);
 
+    final allowLocationTelemetry = state.session.shareLocation;
     final rawLat = (raw['lat'] as num?)?.toDouble();
     final rawLng = (raw['lng'] as num?)?.toDouble();
-    final hasCoords = rawLat != null && rawLng != null;
+    final hasCoords =
+        allowLocationTelemetry && rawLat != null && rawLng != null;
     final point = hasCoords ? GeoPoint(rawLat, rawLng) : state.myState.point;
 
     final battery =
@@ -3021,11 +3353,15 @@ class LvAppController extends Notifier<LvAppState> {
     final wifiSsid = netKind == NetworkKind.wifi
         ? (raw['wifi_ssid'] as String? ?? state.myState.wifiSsid)
         : null;
-    final speedKmh = (raw['speed_kmh'] as num?)?.toDouble() ?? 0;
+    final speedKmh = allowLocationTelemetry
+        ? ((raw['speed_kmh'] as num?)?.toDouble() ?? 0)
+        : 0.0;
     final isWalkingWithPhone = raw['is_walking_with_phone'] == true;
-    final motion = isWalkingWithPhone
-        ? MotionMode.walking
-        : MotionModeX.fromName(raw['motion'] as String?);
+    final motion = allowLocationTelemetry
+        ? (isWalkingWithPhone
+            ? MotionMode.walking
+            : MotionModeX.fromName(raw['motion'] as String?))
+        : state.myState.motionMode;
     final isMock = raw['is_mock'] as bool? ?? false;
     final justUnlocked = raw['just_unlocked'] == true;
 
@@ -3075,6 +3411,7 @@ class LvAppController extends Notifier<LvAppState> {
           placeName: placeName,
         ),
       );
+      _refreshCachedTodayTrackSnapshot();
     }
 
     final rawIntervals = (raw['network_intervals'] as List?) ?? const [];
@@ -3105,16 +3442,24 @@ class LvAppController extends Notifier<LvAppState> {
           DateTime.fromMillisecondsSinceEpoch(rawLastUnlock.toInt());
     }
 
+    // If native explicitly reports a last_unlock_at from yesterday, suppress
+    // both unlock-count increments and late-night unlock auto-report triggers
+    // for today so yesterday's events never bleed across midnight.
+    final hasStaleYesterdayUnlockTs = nativeLastUnlock != null &&
+        nativeLastUnlock.millisecondsSinceEpoch > 0 &&
+        _dayKey(nativeLastUnlock) != dayKey;
+    final effectiveJustUnlocked = justUnlocked && !hasStaleYesterdayUnlockTs;
+
     final staleYesterday = _isStaleYesterdayCounter(
       now: now,
       todayKey: dayKey,
       nativeLastUnlock: nativeLastUnlock,
       nativeUnlockCount: nativeUnlockCount,
-      justUnlocked: justUnlocked,
+      justUnlocked: effectiveJustUnlocked,
     );
 
     if (staleYesterday) {
-      if (justUnlocked) {
+      if (effectiveJustUnlocked) {
         _todayMyUnlockCount += 1;
         _todayMyLastUnlockAt = now;
       }
@@ -3122,13 +3467,13 @@ class LvAppController extends Notifier<LvAppState> {
       if (nativeUnlockCount != null &&
           nativeUnlockCount > _todayMyUnlockCount) {
         _todayMyUnlockCount = nativeUnlockCount;
-      } else if (justUnlocked) {
+      } else if (effectiveJustUnlocked) {
         _todayMyUnlockCount += 1;
       }
       if (nativeLastUnlock != null &&
           nativeLastUnlock.isAfter(_todayMyLastUnlockAt)) {
         _todayMyLastUnlockAt = nativeLastUnlock;
-      } else if (justUnlocked) {
+      } else if (effectiveJustUnlocked) {
         _todayMyLastUnlockAt = now;
       }
       final rawScreenMins = (raw['screen_time_minutes'] as num?)?.toInt();
@@ -3164,6 +3509,7 @@ class LvAppController extends Notifier<LvAppState> {
         prevNet != null &&
         prevNet != netKind;
 
+    var shouldResyncAfterOfflineReconnect = false;
     if (!state.session.isSoloMode &&
         state.session.status == PairingStatus.active) {
       if (recoveredOrSwitchedOnline && _transport != null) {
@@ -3175,11 +3521,12 @@ class LvAppController extends Notifier<LvAppState> {
           if (!ref.mounted) return;
         }
         if (prevNet == NetworkKind.offline) {
-          unawaited(_syncAfterActivePairing());
+          shouldResyncAfterOfflineReconnect = true;
         }
       }
 
-      if (hasCoords || state.hasMyRealLocation || state.session.isDemoMode) {
+      if (allowLocationTelemetry &&
+          (hasCoords || state.hasMyRealLocation || state.session.isDemoMode)) {
         final includeAvatar =
             _shouldIncludeAvatarInLiveLocation(updatedMe, now);
         final uploaded = await _publishEventResilient(
@@ -3216,7 +3563,7 @@ class LvAppController extends Notifier<LvAppState> {
               isCharging: isCharging,
               networkKind: netKind,
               wifiSsid: wifiSsid,
-              justUnlocked: justUnlocked,
+              justUnlocked: effectiveJustUnlocked,
               isScreenOn: raw['is_screen_on'] == true,
               isMockLocation: isMock,
               endedCallDurationSec:
@@ -3229,8 +3576,16 @@ class LvAppController extends Notifier<LvAppState> {
 
       for (final item in generated) {
         if (!ref.mounted) return;
+        if (!allowLocationTelemetry &&
+            _locationOnlyReportTypes.contains(item.reportType)) {
+          continue;
+        }
         await _appendAndPublishTimeline(item);
       }
+    }
+
+    if (shouldResyncAfterOfflineReconnect && ref.mounted) {
+      unawaited(_syncAfterActivePairing());
     }
   }
 
@@ -3359,33 +3714,35 @@ class LvAppController extends Notifier<LvAppState> {
           event.payload,
           currentUserId: state.session.myUserId,
         );
+        // Fold lightweight heart-reaction events directly onto the referenced
+        // report card's metadata without appending a noisy chat bubble.
+        if (_isHeartReactionItem(item)) {
+          if (!item.isMe) {
+            _partnerLastHeartbeatAt = item.timestamp;
+          }
+          final targetId = item.metadata['target_item_id'] as String;
+          final updatedTimeline = List<TimelineItem>.from(state.timeline);
+          final targetIdx =
+              updatedTimeline.indexWhere((e) => e.id == targetId);
+          if (targetIdx != -1) {
+            updatedTimeline[targetIdx] = _applyHeartReactionToTarget(
+              updatedTimeline[targetIdx],
+              fromMe: item.isMe,
+            );
+          }
+          state = state.copyWith(
+            timeline: updatedTimeline,
+            lastCiphertextPreview: event.rawEnvelope,
+          );
+          break;
+        }
         if (state.timeline.any((existing) => existing.id == item.id)) {
           return;
         }
         if (!item.isMe) {
           _partnerLastHeartbeatAt = item.timestamp;
         }
-        var updatedTimeline = List<TimelineItem>.from(state.timeline);
-        // Apply heart reaction metadata back onto the referenced report card.
-        final targetId = item.metadata['target_item_id'] as String?;
-        if (item.metadata['reaction'] == 'heart' &&
-            targetId != null &&
-            targetId.isNotEmpty) {
-          final targetIdx = updatedTimeline.indexWhere((e) => e.id == targetId);
-          if (targetIdx != -1) {
-            final target = updatedTimeline[targetIdx];
-            final prevCount =
-                (target.metadata['heart_count'] as num?)?.toInt() ?? 0;
-            updatedTimeline[targetIdx] = target.copyWith(
-              metadata: {
-                ...target.metadata,
-                'hearted_by_partner': true,
-                'heart_count': prevCount + 1,
-              },
-            );
-          }
-        }
-        updatedTimeline.add(item);
+        final updatedTimeline = [...state.timeline, item];
 
         final shouldIncrementUnread = !item.isMe && _activeTabIndex != 1;
         state = state.copyWith(
@@ -3404,10 +3761,12 @@ class LvAppController extends Notifier<LvAppState> {
                       ? '发来一张端到端加密照片'
                       : '发来一张照片：${item.text}')
                   : item.text;
-          ref.read(telemetryBridgeProvider).showLocalNotification(
-                title: '${state.partnerState.nickname} · 绿了么',
-                body: body,
-              );
+          unawaited(
+            ref.read(telemetryBridgeProvider).showLocalNotification(
+                  title: '${state.partnerState.nickname} · 绿了么',
+                  body: body,
+                ),
+          );
         }
         break;
       case 'emergency':
@@ -3425,10 +3784,12 @@ class LvAppController extends Notifier<LvAppState> {
           activeEmergency: alert,
           lastCiphertextPreview: event.rawEnvelope,
         );
-        ref.read(telemetryBridgeProvider).triggerNativeEmergencyAlarm(
-              senderName: alert.senderName,
-              message: alert.message,
-            );
+        unawaited(
+          ref.read(telemetryBridgeProvider).triggerNativeEmergencyAlarm(
+                senderName: alert.senderName,
+                message: alert.message,
+              ),
+        );
         break;
       case 'emergency_ack':
         final ackedId = event.payload['alert_id'] as String?;
@@ -3544,24 +3905,27 @@ class LvAppController extends Notifier<LvAppState> {
     await _appendAndPublishTimeline(item);
   }
 
-  /// Sends a gentle heart reaction on a partner's auto-report / timeline card,
-  /// marking the card locally and dispatching an E2EE reaction message.
+  /// Sends a lightweight heart reaction on a partner's auto-report / timeline
+  /// card, folding metadata directly onto the target card without spamming
+  /// visible sticker bubbles into the chat stream.
   Future<void> sendHeartReaction(TimelineItem target) async {
     if (!ref.mounted) return;
-    final alreadyHearted = target.metadata['hearted_by_me'] == true;
-    if (alreadyHearted) return;
+    final currentTarget = state.timeline.cast<TimelineItem?>().firstWhere(
+          (e) => e?.id == target.id,
+          orElse: () => target,
+        );
+    if (currentTarget == null ||
+        currentTarget.metadata['hearted_by_me'] == true) {
+      return;
+    }
 
-    final updatedTimeline = state.timeline.map((entry) {
-      if (entry.id != target.id) return entry;
-      final prevCount = (entry.metadata['heart_count'] as num?)?.toInt() ?? 0;
-      return entry.copyWith(
-        metadata: {
-          ...entry.metadata,
-          'hearted_by_me': true,
-          'heart_count': prevCount + 1,
-        },
-      );
-    }).toList();
+    final updatedTimeline = state.timeline
+        .map(
+          (entry) => entry.id == target.id
+              ? _applyHeartReactionToTarget(entry, fromMe: true)
+              : entry,
+        )
+        .toList();
     state = state.copyWith(timeline: updatedTimeline);
 
     if (state.session.isSoloMode) {
@@ -3569,23 +3933,28 @@ class LvAppController extends Notifier<LvAppState> {
       return;
     }
 
-    final snippet = target.text.trim().length > 24
-        ? '${target.text.trim().substring(0, 24)}…'
-        : target.text.trim();
+    final reactionId = _uuid.v4();
     final reactionItem = TimelineItem(
-      id: _uuid.v4(),
+      id: reactionId,
       senderId: state.session.myUserId,
       isMe: true,
-      kind: TimelineKind.chat,
-      text: snippet.isEmpty ? '给你点了颗爱心' : '给「$snippet」点了颗爱心',
-      stickerId: 'hug',
+      kind: TimelineKind.autoReport,
+      text: '',
       metadata: {
         'reaction': 'heart',
         'target_item_id': target.id,
       },
       timestamp: _now(),
     );
-    await _appendAndPublishTimeline(reactionItem);
+    _pendingLocalHeartTargetIds.add(target.id);
+    final uploaded = await _publishEventResilient(
+      category: 'auto_report',
+      payload: reactionItem.toJson(),
+      timelineItemId: reactionId,
+    );
+    if (uploaded) {
+      _pendingLocalHeartTargetIds.remove(target.id);
+    }
   }
 
   /// Sends a compressed JPEG photo (<= 160KB) encrypted end-to-end inside chat.
@@ -3836,12 +4205,19 @@ class LvAppController extends Notifier<LvAppState> {
     if (!ref.mounted) {
       throw StateError('控制器已释放');
     }
+    final injected = ref.read(syncTransportOverrideProvider);
+    final hasInjectedCloud = injected != null && !injected.isDemoMode;
+    if (state.session.isDemoMode ||
+        _transport is DemoE2eeSyncTransport ||
+        (!state.config.hasSupabaseConfig && !hasInjectedCloud)) {
+      throw StateError('当前未连接云端同步服务，请先在「设置 → 高级与安全验证」配置同步后端后再生成双人邀请码');
+    }
     final transport = await _ensureCloudTransportReady();
     if (!ref.mounted) {
       throw StateError('控制器已释放');
     }
-    if (transport == null) {
-      throw StateError('请先在「设置 → 云端 / 自托管后端配置」连接同步后端，再生成双人邀请码');
+    if (transport == null || transport.isDemoMode) {
+      throw StateError('当前未连接云端同步服务，请先在「设置 → 高级与安全验证」配置同步后端后再生成双人邀请码');
     }
     final code = await transport.createInviteCode();
     if (!ref.mounted) return code;
@@ -3854,10 +4230,17 @@ class LvAppController extends Notifier<LvAppState> {
   Future<void> redeemPairingInviteCode(String code) async {
     await _bootstrapFuture;
     if (!ref.mounted) return;
+    final injected = ref.read(syncTransportOverrideProvider);
+    final hasInjectedCloud = injected != null && !injected.isDemoMode;
+    if (state.session.isDemoMode ||
+        _transport is DemoE2eeSyncTransport ||
+        (!state.config.hasSupabaseConfig && !hasInjectedCloud)) {
+      throw StateError('当前未连接云端同步服务，请先在「设置 → 高级与安全验证」配置同步后端后再输入邀请码配对');
+    }
     final transport = await _ensureCloudTransportReady();
     if (!ref.mounted) return;
-    if (transport == null) {
-      throw StateError('请先在「设置 → 云端 / 自托管后端配置」连接同步后端，再输入邀请码配对');
+    if (transport == null || transport.isDemoMode) {
+      throw StateError('当前未连接云端同步服务，请先在「设置 → 高级与安全验证」配置同步后端后再输入邀请码配对');
     }
     final paired = await transport.acceptInviteCode(code);
     if (!ref.mounted) return;
@@ -4125,10 +4508,15 @@ class LvAppController extends Notifier<LvAppState> {
 
   /// Resumes bidirectional sharing immediately (called manually or when a
   /// timed pause expires).
+  ///
+  /// When [autoResumed] is true (timed pause expiry), only the pause initiator
+  /// (`pausedBy == myUserId` or `pausedBy == null`) appends the timeline card
+  /// so both devices never emit duplicate auto-resume notices.
   Future<void> resumeSharing({bool autoResumed = false}) async {
     if (!ref.mounted) return;
     _timedPauseTimer?.cancel();
     _timedPauseTimer = null;
+    final initiatorId = _pausedByUserId;
     _pausedByUserId = null;
 
     final wasPaused = state.session.status == PairingStatus.paused ||
@@ -4149,7 +4537,12 @@ class LvAppController extends Notifier<LvAppState> {
     } catch (_) {}
     if (!ref.mounted) return;
 
-    if (wasPaused && state.session.hasPartner) {
+    final isPauseInitiator = initiatorId == null ||
+        initiatorId.isEmpty ||
+        initiatorId == state.session.myUserId;
+    if (wasPaused &&
+        state.session.hasPartner &&
+        (!autoResumed || isPauseInitiator)) {
       await _appendAndPublishTimeline(
         TimelineItem(
           id: _uuid.v4(),
@@ -4170,14 +4563,36 @@ class LvAppController extends Notifier<LvAppState> {
     if (!ref.mounted || _isDissolving) return;
     _isDissolving = true;
     try {
+      // In Demo mode, exit Demo cleanly into Solo mode instead of wiping
+      // partner coordinates to Null Island (0, 0) while leaving Demo active.
+      if (state.session.isDemoMode || _transport is DemoE2eeSyncTransport) {
+        await _disposeTransportAndSubscriptions();
+        if (!ref.mounted) return;
+        final localStore = ref.read(localStoreProvider);
+        await localStore.clearPrivacyPreferences();
+        await localStore.saveAnniversaryDate(null);
+        if (!ref.mounted) return;
+        await enterSoloMode();
+        if (!ref.mounted) return;
+        state = state.copyWith(
+          statusBannerMessage: '已退出演示体验并切换为单人守护模式',
+        );
+        return;
+      }
+
+      var remoteDissolveFailed = false;
       try {
         await _transport?.dissolveAndWipe();
       } catch (_) {
-        // Offline or server failure must NEVER prevent complete local wipe.
+        // Offline or server failure must NEVER prevent complete local wipe,
+        // while honestly notifying the user that remote cleanup could not run.
+        remoteDissolveFailed = true;
       }
       if (!ref.mounted) return;
       await _wipeLocalCoupleState(
-        bannerMessage: '已解除配对并销毁端侧密钥与云端密文',
+        bannerMessage: remoteDissolveFailed
+            ? '已清理本机密钥与数据；当前离线未能即时通知云端，联网后将自动完成云端解绑同步'
+            : '已解除配对并销毁端侧密钥与云端密文',
       );
     } finally {
       _isDissolving = false;
@@ -4198,6 +4613,7 @@ class LvAppController extends Notifier<LvAppState> {
     _lastAvatarSyncedAt = null;
     _lastAvatarSyncedB64 = null;
     _seenEmergencyIds.clear();
+    _pendingLocalHeartTargetIds.clear();
     _outbox.clearAll();
     _reportEngine?.reset();
 
@@ -4259,6 +4675,7 @@ class LvAppController extends Notifier<LvAppState> {
         partnerNickname: '另一半',
         safetyFingerprint: '------',
         status: PairingStatus.unpaired,
+        isDemoMode: false,
         isSoloMode: false,
         shareLocation: true,
         sharePhoneReport: true,
@@ -4274,6 +4691,7 @@ class LvAppController extends Notifier<LvAppState> {
       selectedDayKey: todayKey,
       isPartnerTyping: false,
       backgroundGuardRunning: false,
+      isRealtimeConnected: false,
       hasReceivedPartnerLocation: false,
       hasReceivedPartnerReport: false,
       needsPermissionWizard: false,
@@ -4288,18 +4706,147 @@ class LvAppController extends Notifier<LvAppState> {
     );
   }
 
-  Future<void> saveCloudConfig({
+  /// Normalizes, validates, persists, and reconnects runtime cloud sync config.
+  ///
+  /// Rejects privileged admin keys (`sb_secret_*` / `service_role` JWTs) and
+  /// malformed URLs before persisting, clears any sticky Solo mode preference
+  /// when valid cloud credentials are provided, and returns a structured
+  /// [CloudConfigResult] carrying exact Supabase bootstrap diagnostics.
+  Future<CloudConfigResult> saveCloudConfig({
     required String supabaseUrl,
     required String supabaseAnonKey,
     required String amapWebKey,
   }) async {
+    final trimmedRawUrl = supabaseUrl.trim();
+    final normalizedUrl = AppConfig.normalizeSupabaseUrl(supabaseUrl);
+    final normalizedAnon = AppConfig.normalizeKey(supabaseAnonKey);
+    final normalizedAmap = AppConfig.normalizeKey(amapWebKey);
+    final urlWasNormalized =
+        trimmedRawUrl.isNotEmpty && normalizedUrl != trimmedRawUrl;
+
+    if (AppConfig.isForbiddenSecretKey(supabaseAnonKey)) {
+      const msg =
+          '检测到管理员私钥（Secret / service_role key），严禁写入客户端，请改复制中部的 Publishable key！';
+      if (ref.mounted) {
+        state = state.copyWith(statusBannerMessage: msg);
+      }
+      return CloudConfigResult(
+        ok: false,
+        normalizedUrl: normalizedUrl,
+        urlWasNormalized: urlWasNormalized,
+        errorMessage: msg,
+        diagnosticHint: msg,
+        connectedToCloud: false,
+      );
+    }
+
+    if (normalizedUrl.isNotEmpty && !AppConfig.isValidHttpUrl(normalizedUrl)) {
+      const msg =
+          'Supabase Project URL 格式无效，请填写以 https:// 或 http:// 开头的完整项目地址';
+      if (ref.mounted) {
+        state = state.copyWith(statusBannerMessage: msg);
+      }
+      return CloudConfigResult(
+        ok: false,
+        normalizedUrl: normalizedUrl,
+        urlWasNormalized: urlWasNormalized,
+        errorMessage: msg,
+        diagnosticHint: msg,
+        connectedToCloud: false,
+      );
+    }
+
+    if (normalizedUrl.isEmpty != normalizedAnon.isEmpty) {
+      const msg = 'Project URL 与 Publishable / Anon Key 需要同时填写，或同时留空以切换为本地模式';
+      if (ref.mounted) {
+        state = state.copyWith(statusBannerMessage: msg);
+      }
+      return CloudConfigResult(
+        ok: false,
+        normalizedUrl: normalizedUrl,
+        urlWasNormalized: urlWasNormalized,
+        errorMessage: msg,
+        diagnosticHint: msg,
+        connectedToCloud: false,
+      );
+    }
+
     await ref.read(keyStoreProvider).saveRuntimeConfig(
-          supabaseUrl: supabaseUrl,
-          supabaseAnonKey: supabaseAnonKey,
-          amapWebKey: amapWebKey,
+          supabaseUrl: normalizedUrl,
+          supabaseAnonKey: normalizedAnon,
+          amapWebKey: normalizedAmap,
         );
-    if (!ref.mounted) return;
-    await _bootstrap();
+    if (!ref.mounted) {
+      return CloudConfigResult(
+        ok: false,
+        normalizedUrl: normalizedUrl,
+        urlWasNormalized: urlWasNormalized,
+        errorMessage: '页面已关闭',
+        connectedToCloud: false,
+      );
+    }
+
+    final hasCloudCredentials =
+        normalizedUrl.isNotEmpty && normalizedAnon.isNotEmpty;
+    if (hasCloudCredentials) {
+      // Clear sticky Solo preference so saving valid cloud config immediately
+      // exits Solo lock-in and connects to the configured cloud backend.
+      await ref.read(localStoreProvider).savePreferredMode(null);
+      if (!ref.mounted) {
+        return CloudConfigResult(
+          ok: false,
+          normalizedUrl: normalizedUrl,
+          urlWasNormalized: urlWasNormalized,
+          errorMessage: '页面已关闭',
+          connectedToCloud: false,
+        );
+      }
+    }
+
+    await _trackBootstrapFuture(_bootstrap());
+    if (!ref.mounted) {
+      return CloudConfigResult(
+        ok: false,
+        normalizedUrl: normalizedUrl,
+        urlWasNormalized: urlWasNormalized,
+        errorMessage: '页面已关闭',
+        connectedToCloud: false,
+      );
+    }
+
+    if (!hasCloudCredentials) {
+      return CloudConfigResult(
+        ok: true,
+        normalizedUrl: normalizedUrl,
+        urlWasNormalized: urlWasNormalized,
+        diagnosticHint: '已清除云端配置并切换为本地模式',
+        connectedToCloud: false,
+      );
+    }
+
+    final diag = _lastCloudBootstrapDiagnostic;
+    final connected = _transport != null && !_transport!.isDemoMode;
+    if (diag != null || !connected) {
+      final msg = diag?.message ?? '暂时无法连接云端同步服务，请检查 Project URL 与 API Key 后重试';
+      return CloudConfigResult(
+        ok: false,
+        normalizedUrl: normalizedUrl,
+        urlWasNormalized: urlWasNormalized,
+        errorMessage: msg,
+        diagnosticHint: diag?.message ?? msg,
+        connectedToCloud: false,
+      );
+    }
+
+    return CloudConfigResult(
+      ok: true,
+      normalizedUrl: normalizedUrl,
+      urlWasNormalized: urlWasNormalized,
+      diagnosticHint: urlWasNormalized
+          ? '已自动规范化项目地址并成功连接云端同步服务'
+          : '已成功连接云端同步服务',
+      connectedToCloud: true,
+    );
   }
 
   /// Resolves a canonical WGS-84 coordinate to a Chinese street address

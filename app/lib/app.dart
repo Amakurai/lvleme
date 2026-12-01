@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -5,12 +7,14 @@ import 'core/models/lv_models.dart';
 import 'core/state/lv_app_controller.dart';
 import 'core/theme/lv_theme.dart';
 import 'features/auth_pairing/onboarding_pairing_screen.dart';
+import 'features/auth_pairing/pairing_screen.dart';
 import 'features/auth_pairing/permission_wizard_screen.dart';
 import 'features/auto_report/auto_report_chat_screen.dart';
 import 'features/emergency/emergency_overlay_screen.dart';
 import 'features/footprints/footprints_screen.dart';
 import 'features/map_live/live_map_screen.dart';
 import 'features/phone_report/phone_report_screen.dart';
+import 'features/settings/advanced_security_screen.dart';
 import 'features/settings/settings_screen.dart';
 
 /// Root MaterialApp widget for 「绿了么 (LvLeMe)」.
@@ -44,7 +48,56 @@ class LvLeMeApp extends ConsumerWidget {
         Locale('en', 'US'),
       ],
       locale: const Locale('zh', 'CN'),
+      builder: (context, child) => _GlobalEmergencyHost(
+        child: child ?? const SizedBox.shrink(),
+      ),
       home: LvHomeShell(enableNetworkTiles: enableNetworkTiles),
+    );
+  }
+}
+
+/// Global top-level emergency takeover wrapper hosted inside
+/// [MaterialApp.builder] above the root [Navigator], ensuring incoming
+/// emergency alerts immediately cover any secondary route, lightbox, bottom
+/// sheet, or modal dialog and can always be acknowledged on the spot.
+class _GlobalEmergencyHost extends ConsumerWidget {
+  const _GlobalEmergencyHost({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final activeEmergency = ref.watch(
+      lvAppProvider.select((s) => s.activeEmergency),
+    );
+    final emergencyPartnerVisual = ref.watch(
+      lvAppProvider.select(
+        (s) => s.activeEmergency == null
+            ? null
+            : (
+                avatarEmoji: s.partnerState.avatarEmoji,
+                avatarKey: s.partnerState.avatarKey,
+                avatarImageB64: s.partnerState.avatarImageB64,
+              ),
+      ),
+    );
+
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        child,
+        if (activeEmergency != null && emergencyPartnerVisual != null)
+          Positioned.fill(
+            child: EmergencyOverlayScreen(
+              alert: activeEmergency,
+              partnerAvatarEmoji: emergencyPartnerVisual.avatarEmoji,
+              partnerAvatarKey: emergencyPartnerVisual.avatarKey,
+              partnerAvatarImageB64: emergencyPartnerVisual.avatarImageB64,
+              onAcknowledge: () =>
+                  ref.read(lvAppProvider.notifier).acknowledgeEmergency(),
+            ),
+          ),
+      ],
     );
   }
 }
@@ -61,11 +114,21 @@ class LvHomeShell extends ConsumerStatefulWidget {
 class _LvHomeShellState extends ConsumerState<LvHomeShell>
     with WidgetsBindingObserver {
   int _tabIndex = 0;
+  String? _lastShownBannerMessage;
+  String? _lastHandledDeepLinkCode;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final current = ref.read(lvAppProvider);
+      if (current.isInitialized) {
+        _maybeShowStatusBanner(current.statusBannerMessage);
+        _maybeHandlePendingDeepLink(current);
+      }
+    });
   }
 
   @override
@@ -80,7 +143,7 @@ class _LvHomeShellState extends ConsumerState<LvHomeShell>
     final inForeground = state == AppLifecycleState.resumed;
     ctrl.setAppForegroundState(inForeground);
     if (inForeground) {
-      ctrl.onAppResumed();
+      unawaited(ctrl.onAppResumed());
     }
   }
 
@@ -91,12 +154,102 @@ class _LvHomeShellState extends ConsumerState<LvHomeShell>
   }
 
   void _openSettings() {
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) =>
-            SettingsScreen(enableNetworkTiles: widget.enableNetworkTiles),
+    unawaited(
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) =>
+              SettingsScreen(enableNetworkTiles: widget.enableNetworkTiles),
+        ),
       ),
     );
+  }
+
+  void _openAdvancedSecurity() {
+    if (!mounted) return;
+    final nav = Navigator.maybeOf(context);
+    if (nav == null) return;
+    unawaited(
+      nav.push(
+        MaterialPageRoute<void>(
+          builder: (_) => const AdvancedSecurityScreen(),
+        ),
+      ),
+    );
+  }
+
+  void _maybeShowStatusBanner(String? message) {
+    final trimmed = message?.trim();
+    if (trimmed == null || trimmed.isEmpty) {
+      _lastShownBannerMessage = null;
+      return;
+    }
+    if (_lastShownBannerMessage == trimmed) return;
+    _lastShownBannerMessage = trimmed;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final messenger = ScaffoldMessenger.maybeOf(context);
+      if (messenger == null) return;
+      messenger.hideCurrentSnackBar();
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(trimmed),
+          duration: const Duration(seconds: 4),
+        ),
+      );
+    });
+  }
+
+  void _maybeHandlePendingDeepLink(LvAppState current) {
+    final code = current.pendingDeepLinkInviteCode?.trim();
+    if (code == null || code.isEmpty) {
+      _lastHandledDeepLinkCode = null;
+      return;
+    }
+
+    // OnboardingPairingScreen handles & consumes deep-link codes directly.
+    final showingOnboarding = !current.session.isDemoMode &&
+        !current.session.isSoloMode &&
+        current.session.status == PairingStatus.unpaired;
+    if (showingOnboarding || current.session.isPaired) {
+      return;
+    }
+
+    if (_lastHandledDeepLinkCode == code) return;
+    _lastHandledDeepLinkCode = code;
+
+    if (current.config.hasSupabaseConfig) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        final nav = Navigator.maybeOf(context);
+        if (nav == null) return;
+        unawaited(
+          nav.push(
+            MaterialPageRoute<void>(
+              builder: (_) => const PairingScreen(),
+            ),
+          ),
+        );
+      });
+    } else {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        final messenger = ScaffoldMessenger.maybeOf(context);
+        if (messenger == null) return;
+        messenger.hideCurrentSnackBar();
+        messenger.showSnackBar(
+          SnackBar(
+            content: Text(
+              '收到配对邀请码 $code，请先在「高级与安全验证」填入 Supabase 配置后再配对',
+            ),
+            duration: const Duration(seconds: 5),
+            action: SnackBarAction(
+              label: '去配置',
+              onPressed: _openAdvancedSecurity,
+            ),
+          ),
+        );
+      });
+    }
   }
 
   @override
@@ -123,6 +276,63 @@ class _LvHomeShellState extends ConsumerState<LvHomeShell>
       },
     );
 
+    // Surface cloud/sync status banner messages with deduplication so real
+    // bootstrap, offline dissolve, and security notices are never silently lost.
+    ref.listen<String?>(
+      lvAppProvider.select((s) => s.statusBannerMessage),
+      (previous, next) {
+        if (previous == next) return;
+        _maybeShowStatusBanner(next);
+      },
+    );
+
+    // Globally react to incoming `lvleme://pair?code=...` deep links while
+    // unpaired in cloud (including Demo and Solo modes).
+    ref.listen<({bool isInitialized, String? code})>(
+      lvAppProvider.select(
+        (s) => (
+          isInitialized: s.isInitialized,
+          code: s.pendingDeepLinkInviteCode,
+        ),
+      ),
+      (previous, next) {
+        if (!next.isInitialized) return;
+        if (previous?.code == next.code &&
+            previous?.isInitialized == next.isInitialized) {
+          return;
+        }
+        _maybeHandlePendingDeepLink(ref.read(lvAppProvider));
+      },
+    );
+
+    // Pop any lingering secondary route (Settings, GeofenceEditor, Lightbox,
+    // etc.) back to root whenever the remote partner dissolves the pairing.
+    ref.listen<({bool isPaired, PairingStatus status, String? banner})>(
+      lvAppProvider.select(
+        (s) => (
+          isPaired: s.session.isPaired,
+          status: s.session.status,
+          banner: s.statusBannerMessage,
+        ),
+      ),
+      (previous, next) {
+        final isDissolve = previous != null &&
+            previous.isPaired &&
+            !next.isPaired &&
+            next.status == PairingStatus.unpaired &&
+            (next.banner?.contains('解除配对') == true ||
+                next.banner?.contains('解绑') == true);
+        if (!isDissolve) return;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          final nav = Navigator.maybeOf(context);
+          if (nav != null && nav.canPop()) {
+            nav.popUntil((route) => route.isFirst);
+          }
+        });
+      },
+    );
+
     final showOnboarding = ref.watch(
       lvAppProvider.select(
         (s) =>
@@ -139,6 +349,7 @@ class _LvHomeShellState extends ConsumerState<LvHomeShell>
       return const OnboardingPairingScreen();
     }
 
+    final adaptive = context.lvColors;
     final unreadReportCount = ref.watch(
       lvAppProvider.select((s) => s.unreadTimelineCount),
     );
@@ -148,20 +359,6 @@ class _LvHomeShellState extends ConsumerState<LvHomeShell>
             !s.session.isDemoMode &&
             s.session.status == PairingStatus.active &&
             s.needsPermissionWizard,
-      ),
-    );
-    final activeEmergency = ref.watch(
-      lvAppProvider.select((s) => s.activeEmergency),
-    );
-    final emergencyPartnerVisual = ref.watch(
-      lvAppProvider.select(
-        (s) => s.activeEmergency == null
-            ? null
-            : (
-                avatarEmoji: s.partnerState.avatarEmoji,
-                avatarKey: s.partnerState.avatarKey,
-                avatarImageB64: s.partnerState.avatarImageB64,
-              ),
       ),
     );
 
@@ -191,7 +388,7 @@ class _LvHomeShellState extends ConsumerState<LvHomeShell>
     return Stack(
       children: [
         Scaffold(
-          backgroundColor: LvColors.surfaceBg,
+          backgroundColor: adaptive.surfaceBg,
           body: IndexedStack(
             index: _tabIndex,
             children: pages,
@@ -207,19 +404,6 @@ class _LvHomeShellState extends ConsumerState<LvHomeShell>
         if (showPermissionWizard)
           const Positioned.fill(
             child: PermissionWizardScreen(isModal: true),
-          ),
-
-        // Full-screen emergency takeover whenever an incoming alert arrives
-        if (activeEmergency != null && emergencyPartnerVisual != null)
-          Positioned.fill(
-            child: EmergencyOverlayScreen(
-              alert: activeEmergency,
-              partnerAvatarEmoji: emergencyPartnerVisual.avatarEmoji,
-              partnerAvatarKey: emergencyPartnerVisual.avatarKey,
-              partnerAvatarImageB64: emergencyPartnerVisual.avatarImageB64,
-              onAcknowledge: () =>
-                  ref.read(lvAppProvider.notifier).acknowledgeEmergency(),
-            ),
           ),
       ],
     );
@@ -274,25 +458,29 @@ class _FloatingPillDock extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final adaptive = context.lvColors;
     return ColoredBox(
-      color: LvColors.surfaceBg,
+      key: const ValueKey('floating-pill-dock-outer'),
+      color: adaptive.surfaceBg,
       child: SafeArea(
         top: false,
         child: Padding(
           padding: const EdgeInsets.fromLTRB(16, 6, 16, 10),
           child: Container(
+            key: const ValueKey('floating-pill-dock-bar'),
             height: 60,
             padding: const EdgeInsets.all(4),
             decoration: BoxDecoration(
-              color: LvColors.cardWhite,
+              color: adaptive.card,
               borderRadius: BorderRadius.circular(999),
               border: Border.all(
-                color: LvColors.cardBorder,
+                color: adaptive.hairline,
                 width: 1,
               ),
               boxShadow: [
                 BoxShadow(
-                  color: LvColors.charcoal.withValues(alpha: 0.05),
+                  color: (adaptive.isDark ? Colors.black : LvColors.charcoal)
+                      .withValues(alpha: adaptive.isDark ? 0.28 : 0.05),
                   blurRadius: 10,
                   offset: const Offset(0, 3),
                 ),
@@ -333,6 +521,7 @@ class _FloatingDockItem extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final adaptive = context.lvColors;
     return Semantics(
       button: true,
       selected: selected,
@@ -347,11 +536,13 @@ class _FloatingDockItem extends StatelessWidget {
           curve: Curves.easeOutCubic,
           height: double.infinity,
           decoration: BoxDecoration(
-            color: selected ? LvColors.limeSoft : Colors.transparent,
+            color: selected ? adaptive.limeTint : Colors.transparent,
             borderRadius: BorderRadius.circular(999),
             border: selected
                 ? Border.all(
-                    color: LvColors.limeDeep.withValues(alpha: 0.18),
+                    color: adaptive.limeText.withValues(
+                      alpha: adaptive.isDark ? 0.28 : 0.18,
+                    ),
                     width: 1,
                   )
                 : null,
@@ -366,8 +557,8 @@ class _FloatingDockItem extends StatelessWidget {
                     selected ? destination.selectedIcon : destination.icon,
                     size: 20,
                     color: selected
-                        ? LvColors.charcoal
-                        : LvColors.textSecondary,
+                        ? adaptive.limeText
+                        : adaptive.textSecondary,
                   ),
                   if (unreadCount > 0)
                     Positioned(
@@ -384,7 +575,7 @@ class _FloatingDockItem extends StatelessWidget {
                           color: LvColors.coral,
                           borderRadius: BorderRadius.circular(999),
                           border: Border.all(
-                            color: Colors.white,
+                            color: adaptive.card,
                             width: 1.5,
                           ),
                         ),
@@ -410,7 +601,7 @@ class _FloatingDockItem extends StatelessWidget {
                 style: TextStyle(
                   fontSize: 10.5,
                   fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                  color: selected ? LvColors.charcoal : LvColors.textSecondary,
+                  color: selected ? adaptive.limeText : adaptive.textSecondary,
                   height: 1.15,
                 ),
               ),

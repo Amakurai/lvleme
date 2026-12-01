@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:cryptography/cryptography.dart';
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, debugDefaultTargetPlatformOverride;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -17,20 +19,29 @@ import 'package:lvleme/core/state/lv_app_controller.dart';
 import 'package:lvleme/core/storage/lv_local_store.dart';
 import 'package:lvleme/core/storage/secure_key_store.dart';
 import 'package:lvleme/core/sync/sync_transport.dart';
+import 'package:lvleme/core/theme/lv_theme.dart';
+import 'package:lvleme/features/auth_pairing/onboarding_pairing_screen.dart';
+import 'package:lvleme/features/auth_pairing/pairing_screen.dart';
+import 'package:lvleme/features/emergency/emergency_overlay_screen.dart';
+import 'package:lvleme/features/settings/advanced_security_screen.dart';
+import 'package:lvleme/features/settings/settings_screen.dart';
 import 'package:lvleme/native_bridge/media_bridge.dart';
 import 'package:lvleme/native_bridge/telemetry_bridge.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:supabase_flutter/supabase_flutter.dart' show PostgrestException;
+import 'package:supabase_flutter/supabase_flutter.dart'
+    show AuthException, PostgrestException;
 
 class _ControllableTelemetryBridge extends TelemetryBridge {
   _ControllableTelemetryBridge({
     this.initialInviteCode,
     this.startGuardResult = false,
+    this.nextPermissionHealth,
   }) : super(enablePlatformChannels: false);
 
   final String? initialInviteCode;
   bool startGuardResult;
   NativeDeviceTelemetry? nextTelemetrySnapshot;
+  PermissionHealthSnapshot? nextPermissionHealth;
 
   final StreamController<Map<String, dynamic>> _telemetryCtrl =
       StreamController.broadcast();
@@ -52,6 +63,10 @@ class _ControllableTelemetryBridge extends TelemetryBridge {
 
   @override
   Future<String?> getInitialInviteCode() async => initialInviteCode;
+
+  @override
+  Future<PermissionHealthSnapshot?> fetchPermissionHealth() async =>
+      nextPermissionHealth;
 
   @override
   Future<bool> startBackgroundGuard({
@@ -109,25 +124,28 @@ class _FullLifecycleMockTransport
   _FullLifecycleMockTransport({
     E2eeService? e2ee,
     this.failDissolve = false,
+    this.coupleId = 'couple-v2-001',
+    this.nextHistoryBundle = const SyncHistoryBundle(),
   }) : _e2ee = e2ee ?? E2eeService();
 
   final E2eeService _e2ee;
-  String coupleId = 'couple-v2-001';
+  String coupleId;
   bool failDissolve;
   bool disposed = false;
   bool isOffline = false;
   Object? nextUploadError;
+  Object? nextInitError;
+  SyncHistoryBundle nextHistoryBundle;
 
-  final StreamController<DecryptedIncomingEvent> _eventCtrl =
+  StreamController<DecryptedIncomingEvent> _eventCtrl =
       StreamController.broadcast();
-  final StreamController<bool> _typingCtrl = StreamController.broadcast();
-  final StreamController<CoupleSession> _pairingCtrl =
+  StreamController<bool> _typingCtrl = StreamController.broadcast();
+  StreamController<CoupleSession> _pairingCtrl = StreamController.broadcast();
+  StreamController<void> _pingCtrl = StreamController.broadcast();
+  StreamController<bool> _connCtrl = StreamController.broadcast();
+  StreamController<CoupleStatusChange> _statusCtrl =
       StreamController.broadcast();
-  final StreamController<void> _pingCtrl = StreamController.broadcast();
-  final StreamController<bool> _connCtrl = StreamController.broadcast();
-  final StreamController<CoupleStatusChange> _statusCtrl =
-      StreamController.broadcast();
-  final StreamController<SyncSecurityWarning> _warningCtrl =
+  StreamController<SyncSecurityWarning> _warningCtrl =
       StreamController.broadcast();
 
   final List<({bool paused, DateTime? pausedUntil})> pauseCalls = [];
@@ -197,8 +215,24 @@ class _FullLifecycleMockTransport
   void emitSecurityWarning(SyncSecurityWarning warning) =>
       _warningCtrl.add(warning);
 
+  void _ensureOpenStreams() {
+    if (_eventCtrl.isClosed) _eventCtrl = StreamController.broadcast();
+    if (_typingCtrl.isClosed) _typingCtrl = StreamController.broadcast();
+    if (_pairingCtrl.isClosed) _pairingCtrl = StreamController.broadcast();
+    if (_pingCtrl.isClosed) _pingCtrl = StreamController.broadcast();
+    if (_connCtrl.isClosed) _connCtrl = StreamController.broadcast();
+    if (_statusCtrl.isClosed) _statusCtrl = StreamController.broadcast();
+    if (_warningCtrl.isClosed) _warningCtrl = StreamController.broadcast();
+  }
+
   @override
   Future<void> initialize() async {
+    final err = nextInitError;
+    if (err != null) {
+      nextInitError = null;
+      throw err;
+    }
+    _ensureOpenStreams();
     final idA = await _e2ee.generateIdentityKeyPair();
     final idB = await _e2ee.generateIdentityKeyPair();
     _coupleKey = await _e2ee.deriveCoupleKey(
@@ -239,7 +273,7 @@ class _FullLifecycleMockTransport
 
   @override
   Future<SyncHistoryBundle> fetchHistoryAndSnapshots() async =>
-      const SyncHistoryBundle();
+      nextHistoryBundle;
 
   @override
   Future<PreparedEncryptedEvent?> encryptEventForOutbox({
@@ -994,6 +1028,873 @@ void main() {
         tester.widget<MaterialApp>(find.byType(MaterialApp)).themeMode,
         equals(ThemeMode.dark),
       );
+    });
+  });
+
+  group('Wave 3 P0/P1 state, lifecycle, midnight rollover, heart folding & shell regressions', () {
+    test('saveCloudConfig normalizes URLs, blocks sb_secret_/service_role & invalid URLs, escapes Solo lock-in, and surfaces real bootstrap diagnostics', () async {
+      final keyStore = SecureKeyStore(inMemoryOnly: true);
+      final localStore = LvLocalStore(inMemoryOnly: true);
+      final transport = _FullLifecycleMockTransport(coupleId: '');
+
+      final container = ProviderContainer(
+        overrides: [
+          keyStoreProvider.overrideWithValue(keyStore),
+          localStoreProvider.overrideWithValue(localStore),
+          telemetryBridgeProvider.overrideWithValue(
+            TelemetryBridge(enablePlatformChannels: false),
+          ),
+          syncTransportOverrideProvider.overrideWithValue(transport),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      final ctrl = container.read(lvAppProvider.notifier);
+      await ctrl.ensureInitialized();
+
+      // Enter Solo mode -> preferredMode='solo', transport disposed, isRealtimeConnected=false
+      await ctrl.enterSoloMode();
+      expect(container.read(lvAppProvider).session.isSoloMode, isTrue);
+      expect(container.read(lvAppProvider).isRealtimeConnected, isFalse);
+      expect(await localStore.loadPreferredMode(), equals('solo'));
+
+      // 1. Reject sb_secret_* admin key without mutating stored config
+      final secretRes = await ctrl.saveCloudConfig(
+        supabaseUrl: 'https://demo.supabase.co/rest/v1/',
+        supabaseAnonKey: 'sb_secret_super_privileged_key',
+        amapWebKey: '',
+      );
+      expect(secretRes.ok, isFalse);
+      expect(secretRes.connectedToCloud, isFalse);
+      expect(secretRes.urlWasNormalized, isTrue);
+      expect(secretRes.normalizedUrl, equals('https://demo.supabase.co'));
+      expect(secretRes.errorMessage, contains('管理员私钥'));
+      expect((await keyStore.loadRuntimeConfig()).hasSupabaseConfig, isFalse);
+
+      // 2. Reject JWT carrying service_role claim
+      final serviceRoleJwt =
+          '${base64Url.encode(utf8.encode('{"alg":"HS256"}'))}.${base64Url.encode(utf8.encode('{"role":"service_role"}'))}.sig';
+      final jwtRes = await ctrl.saveCloudConfig(
+        supabaseUrl: 'https://demo.supabase.co',
+        supabaseAnonKey: serviceRoleJwt,
+        amapWebKey: '',
+      );
+      expect(jwtRes.ok, isFalse);
+      expect(jwtRes.errorMessage, contains('管理员私钥'));
+
+      // 3. Reject malformed non-empty URL
+      final badUrlRes = await ctrl.saveCloudConfig(
+        supabaseUrl: 'not-a-valid-http-url',
+        supabaseAnonKey: 'sb_publishable_valid_key',
+        amapWebKey: '',
+      );
+      expect(badUrlRes.ok, isFalse);
+      expect(badUrlRes.connectedToCloud, isFalse);
+      expect(badUrlRes.errorMessage, isNotNull);
+
+      // 4. Cloud bootstrap failure returns actionable diagnostic (never swallows error!)
+      transport.nextInitError = const AuthException(
+        'Anonymous sign-ins are disabled',
+        statusCode: '422',
+        code: 'anonymous_provider_disabled',
+      );
+      final diagRes = await ctrl.saveCloudConfig(
+        supabaseUrl: 'https://demo.supabase.co/rest/v1/ ',
+        supabaseAnonKey: '  sb_publishable_valid_key \n',
+        amapWebKey: '',
+      );
+      expect(diagRes.ok, isFalse);
+      expect(diagRes.connectedToCloud, isFalse);
+      expect(diagRes.urlWasNormalized, isTrue);
+      expect(diagRes.normalizedUrl, equals('https://demo.supabase.co'));
+      expect(diagRes.diagnosticHint, contains('匿名登录未开启'));
+      expect(await localStore.loadPreferredMode(), isNull);
+
+      // 5. Valid cloud config succeeds, normalizes URL, and escapes Solo lock-in
+      await ctrl.enterSoloMode();
+      expect(container.read(lvAppProvider).session.isSoloMode, isTrue);
+      final okRes = await ctrl.saveCloudConfig(
+        supabaseUrl: 'https://demo.supabase.co/auth/v1/',
+        supabaseAnonKey: 'sb_publishable_valid_key',
+        amapWebKey: 'amap-web-key',
+      );
+      expect(okRes.ok, isTrue);
+      expect(okRes.connectedToCloud, isTrue);
+      expect(okRes.urlWasNormalized, isTrue);
+      expect(okRes.normalizedUrl, equals('https://demo.supabase.co'));
+      expect(container.read(lvAppProvider).session.isSoloMode, isFalse);
+      expect(container.read(lvAppProvider).session.isDemoMode, isFalse);
+      expect(await localStore.loadPreferredMode(), isNull);
+    });
+
+    test('blocks fake pairing in Demo mode, Demo dissolve exits cleanly to Solo without Null Island (0,0), and cleans residual artifacts after offline partner dissolve', () async {
+      final keyStore = SecureKeyStore(inMemoryOnly: true);
+      final localStore = LvLocalStore(inMemoryOnly: true);
+
+      // 1. Demo mode rejects fake invite generation & fake redemption
+      final demoContainer = ProviderContainer(
+        overrides: [
+          keyStoreProvider.overrideWithValue(keyStore),
+          localStoreProvider.overrideWithValue(localStore),
+          telemetryBridgeProvider.overrideWithValue(
+            TelemetryBridge(enablePlatformChannels: false),
+          ),
+        ],
+      );
+      addTearDown(demoContainer.dispose);
+
+      final demoCtrl = demoContainer.read(lvAppProvider.notifier);
+      await demoCtrl.ensureInitialized();
+      expect(demoContainer.read(lvAppProvider).session.isDemoMode, isTrue);
+
+      await expectLater(
+        () => demoCtrl.generatePairingInviteCode(),
+        throwsA(isA<StateError>()),
+      );
+      await expectLater(
+        () => demoCtrl.redeemPairingInviteCode('AB12CD'),
+        throwsA(isA<StateError>()),
+      );
+
+      // 2. Demo dissolve cleanly switches to Solo mode with zero Null Island (0,0) zombie
+      await demoCtrl.dissolvePairingAndWipe();
+      final afterDemoDissolve = demoContainer.read(lvAppProvider);
+      expect(afterDemoDissolve.session.isDemoMode, isFalse);
+      expect(afterDemoDissolve.session.isSoloMode, isTrue);
+      expect(afterDemoDissolve.session.hasPartner, isFalse);
+      expect(afterDemoDissolve.formattedDistance, equals('个人守护中'));
+      expect(afterDemoDissolve.partnerState.point, isNot(equals(const GeoPoint(0, 0))));
+      expect(afterDemoDissolve.anniversaryDate, isNull);
+
+      // 3. Offline remote dissolve cleanup on cloud cold start
+      final residualStore = LvLocalStore(inMemoryOnly: true);
+      await residualStore.savePrivacyPreferences(
+        const PrivacyPreferences(
+          shareLocation: false,
+          shareAutoReport: false,
+          paused: true,
+          pausedBy: 'user-partner-002',
+        ),
+      );
+      await residualStore.saveAnniversaryDate(DateTime(2025, 5, 20));
+      final unpairedCloudTransport = _FullLifecycleMockTransport(coupleId: '');
+      final cloudContainer = ProviderContainer(
+        overrides: [
+          keyStoreProvider.overrideWithValue(SecureKeyStore(inMemoryOnly: true)),
+          localStoreProvider.overrideWithValue(residualStore),
+          telemetryBridgeProvider.overrideWithValue(
+            TelemetryBridge(enablePlatformChannels: false),
+          ),
+          syncTransportOverrideProvider.overrideWithValue(
+            unpairedCloudTransport,
+          ),
+        ],
+      );
+      addTearDown(cloudContainer.dispose);
+
+      await cloudContainer.read(lvAppProvider.notifier).ensureInitialized();
+      expect(await residualStore.loadPrivacyPreferences(), isNull);
+      expect(await residualStore.loadAnniversaryDate(), isNull);
+      expect(cloudContainer.read(lvAppProvider).anniversaryDate, isNull);
+      expect(cloudContainer.read(lvAppProvider).session.shareLocation, isTrue);
+    });
+
+    test('refreshPermissionHealth is platform-aware on iOS and keeps an already-open wizard mounted on Android resume', () async {
+      final bridge = _ControllableTelemetryBridge(
+        nextPermissionHealth: const PermissionHealthSnapshot(
+          fineLocation: true,
+          backgroundLocation: true,
+          notifications: true,
+          phoneState: false,
+          usageStats: false,
+          batteryOptimizationIgnored: false,
+          activityRecognition: true,
+        ),
+      );
+      addTearDown(bridge.close);
+
+      // 1. iOS: 4 iOS permissions granted -> needsPermissionWizard stays false
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      try {
+        final iosContainer = ProviderContainer(
+          overrides: [
+            keyStoreProvider.overrideWithValue(SecureKeyStore(inMemoryOnly: true)),
+            localStoreProvider.overrideWithValue(LvLocalStore(inMemoryOnly: true)),
+            telemetryBridgeProvider.overrideWithValue(bridge),
+            syncTransportOverrideProvider.overrideWithValue(
+              _FullLifecycleMockTransport(),
+            ),
+          ],
+        );
+        addTearDown(iosContainer.dispose);
+        await iosContainer.read(lvAppProvider.notifier).ensureInitialized();
+        expect(iosContainer.read(lvAppProvider).needsPermissionWizard, isFalse);
+      } finally {
+        debugDefaultTargetPlatformOverride = null;
+      }
+
+      // 2. Android: 5/6 opens wizard; returning with 6/6 updates counts WITHOUT tearing down wizard
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      try {
+        bridge.nextPermissionHealth = const PermissionHealthSnapshot(
+          fineLocation: true,
+          backgroundLocation: true,
+          notifications: true,
+          phoneState: true,
+          usageStats: true,
+          batteryOptimizationIgnored: false,
+        );
+        final androidContainer = ProviderContainer(
+          overrides: [
+            keyStoreProvider.overrideWithValue(SecureKeyStore(inMemoryOnly: true)),
+            localStoreProvider.overrideWithValue(LvLocalStore(inMemoryOnly: true)),
+            telemetryBridgeProvider.overrideWithValue(bridge),
+            syncTransportOverrideProvider.overrideWithValue(
+              _FullLifecycleMockTransport(),
+            ),
+          ],
+        );
+        addTearDown(androidContainer.dispose);
+        final ctrl = androidContainer.read(lvAppProvider.notifier);
+        await ctrl.ensureInitialized();
+        expect(androidContainer.read(lvAppProvider).needsPermissionWizard, isTrue);
+
+        bridge.nextPermissionHealth = const PermissionHealthSnapshot(
+          fineLocation: true,
+          backgroundLocation: true,
+          notifications: true,
+          phoneState: true,
+          usageStats: true,
+          batteryOptimizationIgnored: true,
+        );
+        await ctrl.refreshPermissionHealth();
+        expect(
+          androidContainer.read(lvAppProvider).permissionHealth.isAllGranted,
+          isTrue,
+        );
+        // Wizard stays mounted until user taps "完成并进入主屏" (`dismissPermissionWizard`).
+        expect(androidContainer.read(lvAppProvider).needsPermissionWizard, isTrue);
+
+        await ctrl.dismissPermissionWizard();
+        expect(androidContainer.read(lvAppProvider).needsPermissionWizard, isFalse);
+      } finally {
+        debugDefaultTargetPlatformOverride = null;
+      }
+    });
+
+    test('shareLocation == false preserves non-location telemetry, phone snapshots, non-location auto-reports, and reconnect outbox flush while blocking GPS uploads & geofence reports', () async {
+      final now = DateTime(2026, 12, 1, 14, 0, 0);
+      final bridge = _ControllableTelemetryBridge();
+      final transport = _FullLifecycleMockTransport();
+      addTearDown(bridge.close);
+
+      final container = ProviderContainer(
+        overrides: [
+          keyStoreProvider.overrideWithValue(SecureKeyStore(inMemoryOnly: true)),
+          localStoreProvider.overrideWithValue(LvLocalStore(inMemoryOnly: true)),
+          telemetryBridgeProvider.overrideWithValue(bridge),
+          geocodingServiceProvider.overrideWithValue(
+            GeocodingService(
+              client: MockClient((_) async => http.Response('{}', 200)),
+            ),
+          ),
+          syncTransportOverrideProvider.overrideWithValue(transport),
+          lvAppClockProvider.overrideWithValue(() => now),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      final ctrl = container.read(lvAppProvider.notifier);
+      await ctrl.ensureInitialized();
+
+      // Add a geofence right where the upcoming GPS event will fall.
+      ctrl.addGeofence(
+        const GeofencePlace(
+          id: 'home-test',
+          name: '测试温馨家',
+          category: 'home',
+          center: GeoPoint(30.6500, 104.0600),
+          radiusMeters: 200,
+        ),
+      );
+      await ctrl.toggleSharingOption(shareLocation: false);
+
+      // Go offline, queue a chat message, emit offline telemetry, then recover to Wi-Fi
+      transport.isOffline = true;
+      await ctrl.sendChatMessage('关定位期间也要能补传');
+      expect(container.read(lvAppProvider).pendingOutboxCount, equals(1));
+
+      bridge.emitTelemetry({
+        'network_type': 'offline',
+        'battery_pct': 60,
+        'is_charging': false,
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+
+      // Network recovers -> flushes queued offline outbox even with shareLocation == false
+      transport.isOffline = false;
+      bridge.emitTelemetry({
+        'network_type': 'wifi',
+        'wifi_ssid': 'HomeWiFi_5G',
+        'battery_pct': 60,
+        'is_charging': false,
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      expect(container.read(lvAppProvider).pendingOutboxCount, equals(0));
+
+      // Subsequent telemetry carries GPS inside geofence + driving + low battery + call ended + unlocks
+      bridge.emitTelemetry({
+        'lat': 30.6500,
+        'lng': 104.0600,
+        'speed_kmh': 35.0,
+        'motion': 'driving',
+        'battery_pct': 12,
+        'is_charging': false,
+        'network_type': 'wifi',
+        'wifi_ssid': 'HomeWiFi_5G',
+        'unlock_count': 9,
+        'last_unlock_at': now.toIso8601String(),
+        'call_duration_sec': 75,
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+
+      final st = container.read(lvAppProvider);
+      // 1. ZERO GPS track points, ZERO location_live uploads, ZERO geofence/transit auto-reports
+      expect(st.myDailyReports['2026-12-01']?.trackPoints, isEmpty);
+      expect(
+        transport.uploadedEvents.where((e) => e.wireCategory == 'location_live'),
+        isEmpty,
+      );
+      expect(
+        st.timeline.any(
+          (t) =>
+              t.reportType == AutoReportType.arrivedPlace ||
+              t.reportType == AutoReportType.leftPlace ||
+              t.reportType == AutoReportType.boardedVehicle ||
+              t.reportType == AutoReportType.exitedVehicle,
+        ),
+        isFalse,
+      );
+
+      // 2. Non-location telemetry, phone snapshot, non-location auto-reports & outbox flush STILL work!
+      expect(st.myState.batteryPct, equals(12));
+      expect(st.myState.wifiSsid, equals('HomeWiFi_5G'));
+      expect(st.myDailyReports['2026-12-01']?.unlockCount, equals(9));
+      expect(transport.uploadedSnapshots.any((s) => s.dayKey == '2026-12-01'), isTrue);
+      expect(
+        st.timeline.any((t) => t.reportType == AutoReportType.callEnded),
+        isTrue,
+      );
+      expect(
+        st.timeline.any((t) => t.reportType == AutoReportType.lowBattery),
+        isTrue,
+      );
+      expect(st.pendingOutboxCount, equals(0));
+    });
+
+    test('atomic midnight rollover filters yesterday network intervals, clamps cross-midnight intervals, blocks stale yesterday just_unlocked, and reuses cached track reference on non-GPS ticks', () async {
+      var now = DateTime(2026, 12, 1, 23, 58, 0);
+      final bridge = _ControllableTelemetryBridge();
+      final transport = _FullLifecycleMockTransport();
+      addTearDown(bridge.close);
+
+      final container = ProviderContainer(
+        overrides: [
+          keyStoreProvider.overrideWithValue(SecureKeyStore(inMemoryOnly: true)),
+          localStoreProvider.overrideWithValue(LvLocalStore(inMemoryOnly: true)),
+          telemetryBridgeProvider.overrideWithValue(bridge),
+          geocodingServiceProvider.overrideWithValue(
+            GeocodingService(
+              client: MockClient((_) async => http.Response('{}', 200)),
+            ),
+          ),
+          syncTransportOverrideProvider.overrideWithValue(transport),
+          lvAppClockProvider.overrideWithValue(() => now),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      final ctrl = container.read(lvAppProvider.notifier);
+      await ctrl.ensureInitialized();
+
+      // Day 1 GPS + unlock
+      bridge.emitTelemetry({
+        'lat': 30.6500,
+        'lng': 104.0600,
+        'battery_pct': 80,
+        'network_type': 'wifi',
+        'wifi_ssid': 'HomeWiFi',
+        'unlock_count': 33,
+        'last_unlock_at': now.toIso8601String(),
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+
+      final trackBefore =
+          container.read(lvAppProvider).myDailyReports['2026-12-01']!.trackPoints;
+      final segmentsBefore = container.read(
+        dayTrackSegmentsProvider((isPartner: false, dayKey: '2026-12-01')),
+      );
+
+      // Non-GPS battery tick MUST keep identical immutable trackPoints reference
+      // so `dayTrackSegmentsProvider` does NOT re-run StayClusterer!
+      bridge.emitTelemetry({
+        'battery_pct': 79,
+        'network_type': 'wifi',
+        'wifi_ssid': 'HomeWiFi',
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+
+      final trackAfter =
+          container.read(lvAppProvider).myDailyReports['2026-12-01']!.trackPoints;
+      final segmentsAfter = container.read(
+        dayTrackSegmentsProvider((isPartner: false, dayKey: '2026-12-01')),
+      );
+      expect(identical(trackBefore, trackAfter), isTrue);
+      expect(identical(segmentsBefore, segmentsAfter), isTrue);
+
+      // Cross midnight to 2026-12-02 00:02 and trigger both snapshot & stream
+      // concurrently with yesterday intervals, a cross-midnight interval, and a
+      // stale yesterday `just_unlocked: true` event!
+      final yesterdayUnlockTs = now;
+      now = DateTime(2026, 12, 2, 0, 2, 0);
+      bridge.nextTelemetrySnapshot = NativeDeviceTelemetry(
+        deviceModel: 'TestPhone',
+        batteryPct: 78,
+        isCharging: false,
+        networkKind: NetworkKind.wifi,
+        wifiSsid: 'HomeWiFi',
+        screenTimeMinutes: 120,
+        unlockCount: 33,
+        isMockLocationDetected: false,
+        hasUsageStatsPermission: true,
+        hasLocationAlwaysPermission: true,
+        appUsages: const [],
+        lastUnlockAt: yesterdayUnlockTs,
+        networkIntervals: [
+          NetworkInterval(
+            label: 'WiFi:YesterdayOffice',
+            startTime: DateTime(2026, 12, 1, 9, 0),
+            endTime: DateTime(2026, 12, 1, 18, 0),
+            isWifi: true,
+          ),
+          NetworkInterval(
+            label: 'WiFi:HomeWiFi',
+            startTime: DateTime(2026, 12, 1, 23, 30),
+            endTime: DateTime(2026, 12, 2, 0, 2),
+            isWifi: true,
+          ),
+        ],
+      );
+
+      final refreshFuture = ctrl.refreshMyTelemetryNow();
+      bridge.emitTelemetry({
+        'battery_pct': 78,
+        'network_type': 'wifi',
+        'wifi_ssid': 'HomeWiFi',
+        'just_unlocked': true,
+        'unlock_count': 33,
+        'last_unlock_at': yesterdayUnlockTs.toIso8601String(),
+        'network_intervals': [
+          NetworkInterval(
+            label: 'WiFi:YesterdayOnly',
+            startTime: DateTime(2026, 12, 1, 10, 0),
+            endTime: DateTime(2026, 12, 1, 12, 0),
+            isWifi: true,
+          ).toJson(),
+        ],
+      });
+      await refreshFuture;
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+
+      final day2Report = container.read(lvAppProvider).myDailyReports['2026-12-02'];
+      expect(day2Report, isNotNull);
+      // Yesterday's intervals dropped; cross-midnight interval clamped to 00:00!
+      expect(
+        day2Report!.networkIntervals.any((i) => i.label.contains('Yesterday')),
+        isFalse,
+      );
+      final clamped = day2Report.networkIntervals.firstWhere(
+        (i) => i.label == 'WiFi:HomeWiFi',
+      );
+      expect(clamped.startTime, equals(DateTime(2026, 12, 2, 0, 0)));
+      // Stale yesterday unlock did NOT increment today's count OR emit lateNightUnlock!
+      expect(day2Report.unlockCount, equals(0));
+      expect(
+        container.read(lvAppProvider).timeline.any(
+              (t) => t.reportType == AutoReportType.lateNightUnlock,
+            ),
+        isFalse,
+      );
+      expect(container.read(lvAppProvider).selectedDayKey, equals('2026-12-02'));
+    });
+
+    test('folds heart reactions without spamming bubbles across send/realtime/refresh, rings on history-recovered emergency, guards plugins, suppresses duplicate non-initiator auto-resume card, and preserves PrivacyPreferences in enterSoloMode', () async {
+      final now = DateTime(2026, 12, 1, 16, 0, 0);
+      final bridge = _ControllableTelemetryBridge();
+      final reportCard = TimelineItem(
+        id: 'partner-report-1',
+        senderId: 'user-partner-002',
+        isMe: false,
+        kind: TimelineKind.autoReport,
+        reportType: AutoReportType.arrivedPlace,
+        text: 'Ta 到达了 公司',
+        timestamp: now.subtract(const Duration(minutes: 10)),
+      );
+      final recoveredAlert = EmergencyAlert(
+        id: 'hist-emerg-001',
+        senderId: 'user-partner-002',
+        senderName: '牛油果',
+        message: '历史恢复紧急提醒测试',
+        createdAt: now.subtract(const Duration(minutes: 2)),
+        isIncoming: true,
+      );
+      final transport = _FullLifecycleMockTransport(
+        nextHistoryBundle: SyncHistoryBundle(
+          timeline: [reportCard],
+          pendingEmergency: recoveredAlert,
+        ),
+      );
+      final registry = ActivityPluginRegistry()..register(_FakeActivityPlugin());
+      addTearDown(bridge.close);
+
+      final container = ProviderContainer(
+        overrides: [
+          keyStoreProvider.overrideWithValue(SecureKeyStore(inMemoryOnly: true)),
+          localStoreProvider.overrideWithValue(LvLocalStore(inMemoryOnly: true)),
+          telemetryBridgeProvider.overrideWithValue(bridge),
+          pluginRegistryProvider.overrideWithValue(registry),
+          syncTransportOverrideProvider.overrideWithValue(transport),
+          lvAppClockProvider.overrideWithValue(() => now),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      final ctrl = container.read(lvAppProvider.notifier);
+      await ctrl.ensureInitialized();
+
+      // 1. History-recovered fresh emergency triggers native alarm once (not silent!)
+      expect(container.read(lvAppProvider).activeEmergency?.id, equals('hist-emerg-001'));
+      expect(bridge.triggerAlarmCalls, equals(1));
+      await ctrl.refreshPartnerSnapshots();
+      expect(bridge.triggerAlarmCalls, equals(1));
+      await ctrl.acknowledgeEmergency();
+
+      // 2. Heart reaction folds onto target card WITHOUT appending a hug/chat bubble
+      final countBeforeHeart = container.read(lvAppProvider).timeline.length;
+      await ctrl.sendHeartReaction(reportCard);
+      final afterMyHeart = container.read(lvAppProvider).timeline;
+      expect(afterMyHeart.length, equals(countBeforeHeart));
+      expect(afterMyHeart.any((e) => e.stickerId == 'hug'), isFalse);
+      final myHeartedCard =
+          afterMyHeart.firstWhere((e) => e.id == reportCard.id);
+      expect(myHeartedCard.metadata['hearted_by_me'], isTrue);
+      expect(myHeartedCard.metadata['heart_count'], equals(1));
+
+      final sentHeartPayload = transport.decryptedOutboxHistory.last['payload']
+          as Map<String, dynamic>;
+      expect(sentHeartPayload['sticker_id'], isNull);
+      expect(
+        (sentHeartPayload['metadata'] as Map)['reaction'],
+        equals('heart'),
+      );
+
+      // Incoming partner heart reaction via Realtime also folds WITHOUT adding a bubble
+      transport.emitIncoming(
+        DecryptedIncomingEvent(
+          id: 'evt-partner-heart',
+          senderId: transport.partnerUserId,
+          category: 'auto_report',
+          timestamp: now,
+          payload: TimelineItem(
+            id: 'heart-from-partner-1',
+            senderId: transport.partnerUserId,
+            isMe: false,
+            kind: TimelineKind.autoReport,
+            text: '',
+            metadata: {
+              'reaction': 'heart',
+              'target_item_id': reportCard.id,
+            },
+            timestamp: now,
+          ).toJson(),
+          rawEnvelope: const EncryptedEnvelope(
+            ciphertextB64: 'YWJj',
+            nonceB64: 'MTIz',
+            macB64: 'NDU2',
+          ),
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      final afterPartnerHeart = container.read(lvAppProvider).timeline;
+      expect(afterPartnerHeart.length, equals(countBeforeHeart));
+      final bothHearted =
+          afterPartnerHeart.firstWhere((e) => e.id == reportCard.id);
+      expect(bothHearted.metadata['hearted_by_me'], isTrue);
+      expect(bothHearted.metadata['hearted_by_partner'], isTrue);
+      expect(bothHearted.metadata['heart_count'], equals(2));
+
+      // Refreshing history with raw heart events folds them & filters bubbles out
+      transport.nextHistoryBundle = SyncHistoryBundle(
+        timeline: [
+          reportCard,
+          TimelineItem(
+            id: 'heart-me-hist',
+            senderId: transport.currentUserId,
+            isMe: true,
+            kind: TimelineKind.autoReport,
+            text: '',
+            metadata: {'reaction': 'heart', 'target_item_id': reportCard.id},
+            timestamp: now,
+          ),
+          TimelineItem(
+            id: 'heart-partner-hist',
+            senderId: transport.partnerUserId,
+            isMe: false,
+            kind: TimelineKind.chat,
+            text: 'legacy heart',
+            stickerId: 'hug',
+            metadata: {'reaction': 'heart', 'target_item_id': reportCard.id},
+            timestamp: now,
+          ),
+        ],
+      );
+      await ctrl.refreshPartnerSnapshots();
+      final refreshedTimeline = container.read(lvAppProvider).timeline;
+      expect(refreshedTimeline.length, equals(1));
+      expect(refreshedTimeline.first.metadata['hearted_by_me'], isTrue);
+      expect(refreshedTimeline.first.metadata['hearted_by_partner'], isTrue);
+      expect(refreshedTimeline.first.metadata['heart_count'], equals(2));
+
+      // 3. Plugin poll guards: blocked when shareAutoReport == false OR paused
+      await ctrl.toggleSharingOption(shareAutoReport: false);
+      expect(await ctrl.pollActivityPluginsNow(force: true), equals(0));
+      await ctrl.toggleSharingOption(shareAutoReport: true);
+      await ctrl.togglePauseAllSharing();
+      expect(await ctrl.pollActivityPluginsNow(force: true), equals(0));
+      await ctrl.resumeSharing();
+
+      // 4. Timed pause auto-resume: partner-initiated pause does NOT emit a duplicate
+      //    auto-resume card on the non-initiator device!
+      transport.emitStatusChange(
+        CoupleStatusChange(
+          coupleId: transport.currentCoupleId,
+          status: CoupleLifecycleStatus.paused,
+          pausedBy: transport.partnerUserId,
+          pausedUntil: now.add(const Duration(minutes: 30)),
+          updatedAt: now,
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      final lenBeforePartnerAutoResume =
+          container.read(lvAppProvider).timeline.length;
+      await ctrl.resumeSharing(autoResumed: true);
+      expect(
+        container.read(lvAppProvider).timeline.length,
+        equals(lenBeforePartnerAutoResume),
+      );
+
+      // 5. enterSoloMode loads persisted PrivacyPreferences without state drift
+      await ctrl.toggleSharingOption(shareAutoReport: false);
+      await ctrl.enterSoloMode();
+      expect(container.read(lvAppProvider).session.isSoloMode, isTrue);
+      expect(container.read(lvAppProvider).session.shareAutoReport, isFalse);
+    });
+
+    test('computeSleepRhythm ignores 5-day-old late-night events and 5-day-old reports while capturing genuine last-night window', () {
+      final now = DateTime(2026, 12, 1, 10, 0);
+      final fiveDaysAgoEvent = TimelineItem(
+        id: 'old-late-1',
+        senderId: 'partner',
+        isMe: false,
+        kind: TimelineKind.highlightCard,
+        reportType: AutoReportType.lateNightUnlock,
+        text: 'Ta 还没入睡，刚刚解锁了手机',
+        timestamp: DateTime(2026, 11, 26, 2, 15),
+      );
+
+      final summaryOldOnly = computeSleepRhythm(
+        source: {
+          '2026-11-26': DailyPhoneReport.empty('2026-11-26').copyWith(
+            lastUnlockAt: DateTime(2026, 11, 26, 23, 50),
+            unlockCount: 15,
+          ),
+          '2026-12-01': DailyPhoneReport.empty('2026-12-01'),
+        },
+        timeline: [fiveDaysAgoEvent],
+        isPartner: true,
+        now: now,
+      );
+      expect(summaryOldOnly.lastNightActiveLabel, equals('暂无记录'));
+      expect(summaryOldOnly.isLateNight, isFalse);
+
+      // Genuine last-night window (yesterday 23:45) IS detected accurately
+      final lastNightEvent = TimelineItem(
+        id: 'real-last-night',
+        senderId: 'partner',
+        isMe: false,
+        kind: TimelineKind.highlightCard,
+        reportType: AutoReportType.lateNightUnlock,
+        text: 'Ta 还没入睡，刚刚解锁了手机',
+        timestamp: DateTime(2026, 11, 30, 23, 45),
+      );
+      final summaryReal = computeSleepRhythm(
+        source: {'2026-12-01': DailyPhoneReport.empty('2026-12-01')},
+        timeline: [fiveDaysAgoEvent, lastNightEvent],
+        isPartner: true,
+        now: now,
+      );
+      expect(summaryReal.isLateNight, isTrue);
+      expect(summaryReal.lastNightActiveLabel, equals('23:45'));
+    });
+
+    testWidgets('renders dark-mode _FloatingPillDock without white bar, displays EmergencyOverlayScreen above pushed secondary routes, pops secondary routes on remote dissolve, and routes deep-link invites', (tester) async {
+      final now = DateTime(2026, 12, 1, 15, 0);
+      final bridge = _ControllableTelemetryBridge(
+        nextPermissionHealth: const PermissionHealthSnapshot(
+          fineLocation: true,
+          backgroundLocation: true,
+          notifications: true,
+          phoneState: true,
+          usageStats: true,
+          batteryOptimizationIgnored: true,
+        ),
+      );
+      final transport = _FullLifecycleMockTransport();
+      addTearDown(bridge.close);
+
+      final container = ProviderContainer(
+        overrides: [
+          keyStoreProvider.overrideWithValue(SecureKeyStore(inMemoryOnly: true)),
+          localStoreProvider.overrideWithValue(LvLocalStore(inMemoryOnly: true)),
+          telemetryBridgeProvider.overrideWithValue(bridge),
+          mediaBridgeProvider.overrideWithValue(
+            MediaBridge(enablePlatformChannels: false),
+          ),
+          syncTransportOverrideProvider.overrideWithValue(transport),
+          lvAppClockProvider.overrideWithValue(() => now),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: const LvLeMeApp(enableNetworkTiles: false),
+        ),
+      );
+      await tester.runAsync(
+        () => container.read(lvAppProvider.notifier).ensureInitialized(),
+      );
+      await tester.pumpAndSettle();
+
+      // 1. Dark mode floating dock uses Warm Charcoal dark tokens (no white bar!)
+      await tester.runAsync(
+        () => container.read(lvAppProvider.notifier).setThemeModePreference('dark'),
+      );
+      await tester.pumpAndSettle();
+
+      final dockOuter = tester.widget<ColoredBox>(
+        find.byKey(const ValueKey('floating-pill-dock-outer')),
+      );
+      expect(dockOuter.color, equals(LvColors.darkSurfaceBg));
+      final dockBar = tester.widget<Container>(
+        find.byKey(const ValueKey('floating-pill-dock-bar')),
+      );
+      expect(
+        (dockBar.decoration as BoxDecoration?)?.color,
+        equals(LvColors.darkCard),
+      );
+
+      // 2. Push secondary SettingsScreen -> incoming emergency MUST cover it globally!
+      await tester.tap(find.byTooltip('设置与隐私'));
+      await tester.pumpAndSettle();
+      expect(find.byType(SettingsScreen), findsOneWidget);
+
+      transport.emitIncoming(
+        DecryptedIncomingEvent(
+          id: 'evt-emerg-over-settings',
+          senderId: transport.partnerUserId,
+          category: 'emergency',
+          timestamp: now,
+          payload: EmergencyAlert(
+            id: 'emerg-over-settings-1',
+            senderId: transport.partnerUserId,
+            senderName: '牛油果',
+            message: '二级页面置顶接管测试！',
+            createdAt: now,
+            isIncoming: true,
+          ).toJson(),
+          rawEnvelope: const EncryptedEnvelope(
+            ciphertextB64: 'YWJj',
+            nonceB64: 'MTIz',
+            macB64: 'NDU2',
+          ),
+        ),
+      );
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 30)));
+      await tester.pump(const Duration(milliseconds: 120));
+
+      expect(find.byType(EmergencyOverlayScreen), findsOneWidget);
+      expect(find.text('二级页面置顶接管测试！'), findsOneWidget);
+
+      await tester.tap(find.text('确认收到'));
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 30)));
+      await tester.pumpAndSettle();
+      expect(find.byType(EmergencyOverlayScreen), findsNothing);
+      expect(find.byType(SettingsScreen), findsOneWidget);
+
+      // 3. Remote partner dissolve pops secondary SettingsScreen back to root automatically
+      transport.emitStatusChange(
+        CoupleStatusChange(
+          coupleId: transport.currentCoupleId,
+          status: CoupleLifecycleStatus.dissolved,
+          updatedAt: now,
+        ),
+      );
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 30)));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(SettingsScreen), findsNothing);
+      expect(find.byType(OnboardingPairingScreen), findsOneWidget);
+      expect(find.textContaining('对方已解除配对'), findsOneWidget);
+
+      // 4. Deep-link invite while in Solo mode without Supabase config prompts
+      //    one-tap jump to AdvancedSecurityScreen; with config pushes PairingScreen.
+      await tester.runAsync(
+        () => container.read(lvAppProvider.notifier).enterSoloMode(),
+      );
+      await tester.pumpAndSettle();
+
+      bridge.emitTelemetry({'invite_code': 'SOLO88'});
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 30)));
+      await tester.pumpAndSettle();
+
+      expect(find.text('去配置'), findsOneWidget);
+      await tester.tap(find.text('去配置'));
+      await tester.pumpAndSettle();
+      expect(find.byType(AdvancedSecurityScreen), findsOneWidget);
+
+      // Navigate back, configure Supabase, stay in Solo mode, emit another deep link -> opens PairingScreen
+      await tester.tap(find.byTooltip('返回'));
+      await tester.pumpAndSettle();
+
+      transport.coupleId = '';
+      await tester.runAsync(() async {
+        await container.read(lvAppProvider.notifier).saveCloudConfig(
+              supabaseUrl: 'https://demo.supabase.co',
+              supabaseAnonKey: 'sb_publishable_demo',
+              amapWebKey: '',
+            );
+        await container.read(lvAppProvider.notifier).enterSoloMode();
+      });
+      await tester.pumpAndSettle();
+
+      bridge.emitTelemetry({'invite_code': 'PAIR77'});
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 30)));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(PairingScreen), findsOneWidget);
     });
   });
 }

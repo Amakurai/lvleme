@@ -91,46 +91,108 @@ List<FrequentPlaceStat> computeTopPlaces(
   return stats.take(3).toList(growable: false);
 }
 
+/// Parses a canonical local `YYYY-MM-DD` day key into local midnight `DateTime`.
+DateTime? _parseLocalDayKey(String dayKey) {
+  final parts = dayKey.trim().split('-');
+  if (parts.length != 3) return null;
+  final y = int.tryParse(parts[0]);
+  final m = int.tryParse(parts[1]);
+  final d = int.tryParse(parts[2]);
+  if (y == null || m == null || d == null) return null;
+  if (m < 1 || m > 12 || d < 1 || d > 31) return null;
+  final candidate = DateTime(y, m, d);
+  if (candidate.year != y || candidate.month != m || candidate.day != d) {
+    return null;
+  }
+  return candidate;
+}
+
 /// Pure calculation of the gentle sleep rhythm summary with strict `.toLocal()`
 /// normalization on every timestamp so UTC server payloads never suffer an
 /// 8-hour offset in China (UTC+8) or other non-UTC zones.
+///
+/// Strictly scopes late-night activity to the real "last night" window
+/// (`[yesterday 23:00, today 05:00)`) and requires `yesterdayReport` to match
+/// the exact `today - 1 day` key so multi-day gaps never misreport a 5-day-old
+/// record as last night.
 SleepRhythmSummary computeSleepRhythm({
   required Map<String, DailyPhoneReport> source,
   required List<TimelineItem> timeline,
-  required String selectedDayKey,
+  String selectedDayKey = '',
   required bool isPartner,
+  DateTime? now,
 }) {
+  final referenceLocal = now?.toLocal();
   final keys = source.keys.toList()..sort();
-  final todayKey = keys.isNotEmpty ? keys.last : selectedDayKey;
+  final String todayKey;
+  if (referenceLocal != null) {
+    todayKey = formatLocalDayKey(referenceLocal);
+  } else if (keys.isNotEmpty) {
+    todayKey = keys.last;
+  } else if (selectedDayKey.isNotEmpty) {
+    todayKey = selectedDayKey;
+  } else {
+    todayKey = formatLocalDayKey(DateTime.now());
+  }
+
+  final fallbackLocalNow = referenceLocal ?? DateTime.now().toLocal();
+  final todayStart = _parseLocalDayKey(todayKey) ??
+      DateTime(
+        fallbackLocalNow.year,
+        fallbackLocalNow.month,
+        fallbackLocalNow.day,
+      );
+  final yesterdayStart = DateTime(
+    todayStart.year,
+    todayStart.month,
+    todayStart.day - 1,
+  );
+  final expectedYesterdayKey = formatLocalDayKey(yesterdayStart);
+
+  // Real "last night" window: local yesterday 23:00 <= t < local today 05:00.
+  final lastNightWindowStart = DateTime(
+    yesterdayStart.year,
+    yesterdayStart.month,
+    yesterdayStart.day,
+    23,
+    0,
+  );
+  final lastNightWindowEnd = DateTime(
+    todayStart.year,
+    todayStart.month,
+    todayStart.day,
+    5,
+    0,
+  );
+
   final todayReport = source[todayKey];
-  final yesterdayReport =
-      keys.length >= 2 ? source[keys[keys.length - 2]] : null;
+  final yesterdayReport = source[expectedYesterdayKey];
 
   DateTime? lastNightActive;
   bool isLateNight = false;
 
-  final userLateEvents = timeline
-      .where(
-        (item) =>
-            item.isMe == !isPartner &&
-            item.reportType == AutoReportType.lateNightUnlock,
-      )
-      .toList()
+  final userLateEvents = timeline.where((item) {
+    if (item.isMe != !isPartner ||
+        item.reportType != AutoReportType.lateNightUnlock) {
+      return false;
+    }
+    final localTs = item.timestamp.toLocal();
+    return !localTs.isBefore(lastNightWindowStart) &&
+        localTs.isBefore(lastNightWindowEnd);
+  }).toList()
     ..sort((a, b) => b.timestamp.compareTo(a.timestamp));
 
   if (userLateEvents.isNotEmpty) {
-    final latest = userLateEvents.first.timestamp.toLocal();
-    if (latest.hour < 5 || latest.hour >= 23) {
-      lastNightActive = latest;
-      isLateNight = true;
-    }
+    lastNightActive = userLateEvents.first.timestamp.toLocal();
+    isLateNight = true;
   }
 
   if (lastNightActive == null &&
       todayReport != null &&
       todayReport.lastUnlockAt.millisecondsSinceEpoch > 0) {
     final todayLastLocal = todayReport.lastUnlockAt.toLocal();
-    if (todayLastLocal.hour < 5) {
+    if (formatLocalDayKey(todayLastLocal) == todayKey &&
+        todayLastLocal.hour < 5) {
       lastNightActive = todayLastLocal;
       isLateNight = true;
     }
@@ -139,10 +201,12 @@ SleepRhythmSummary computeSleepRhythm({
       yesterdayReport != null &&
       yesterdayReport.lastUnlockAt.millisecondsSinceEpoch > 0) {
     final yesterdayLastLocal = yesterdayReport.lastUnlockAt.toLocal();
-    lastNightActive = yesterdayLastLocal;
-    final h = yesterdayLastLocal.hour;
-    final m = yesterdayLastLocal.minute;
-    isLateNight = h < 5 || h > 23 || (h == 23 && m >= 30);
+    if (formatLocalDayKey(yesterdayLastLocal) == expectedYesterdayKey) {
+      lastNightActive = yesterdayLastLocal;
+      final h = yesterdayLastLocal.hour;
+      final m = yesterdayLastLocal.minute;
+      isLateNight = h < 5 || h > 23 || (h == 23 && m >= 30);
+    }
   }
 
   final morningCandidates = <DateTime>[];
@@ -321,15 +385,14 @@ final sleepRhythmProvider =
       (s) => isPartner ? s.partnerDailyReports : s.myDailyReports,
     ),
   );
-  final selectedDayKey = ref.watch(
-    lvAppProvider.select((s) => s.selectedDayKey),
-  );
   final timeline = ref.watch(lvAppProvider.select((s) => s.timeline));
+  final clock = ref.watch(lvAppClockProvider);
+  final now = clock();
   return computeSleepRhythm(
     source: reports,
     timeline: timeline,
-    selectedDayKey: selectedDayKey,
     isPartner: isPartner,
+    now: now,
   );
 });
 

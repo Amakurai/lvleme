@@ -335,6 +335,7 @@ void main() {
       expect(mySleep.sleepQualityNote, isNotEmpty);
 
       // 4. Synthetic sleepRhythmFor verification: late-night unlock vs healthy bedtime
+      final nowLocal = DateTime.now().toLocal();
       final lateState = state.copyWith(
         timeline: [
           TimelineItem(
@@ -344,7 +345,7 @@ void main() {
             kind: TimelineKind.highlightCard,
             reportType: AutoReportType.lateNightUnlock,
             text: 'Ta 还没入睡，刚刚解锁了手机',
-            timestamp: DateTime(2026, 11, 29, 1, 35),
+            timestamp: DateTime(nowLocal.year, nowLocal.month, nowLocal.day, 1, 35),
           ),
         ],
       );

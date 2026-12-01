@@ -36,7 +36,7 @@ class LvLeMeApp extends ConsumerWidget {
       title: '绿了么 LvLeMe',
       debugShowCheckedModeBanner: false,
       theme: LvTheme.lightTheme,
-      darkTheme: LvTheme.lightTheme, // WAVE2A_MERGE: LvTheme.darkTheme
+      darkTheme: LvTheme.darkTheme,
       themeMode: _resolveThemeMode(themePref),
       localizationsDelegates: GlobalMaterialLocalizations.delegates,
       supportedLocales: const [

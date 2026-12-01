@@ -166,7 +166,7 @@ class GeocodingService {
       return await future;
     } finally {
       if (identical(_inFlight[key], future)) {
-        _inFlight.remove(key);
+        unawaited(_inFlight.remove(key));
       }
     }
   }

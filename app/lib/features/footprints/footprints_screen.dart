@@ -1482,50 +1482,66 @@ class _FootprintsScreenState extends ConsumerState<FootprintsScreen>
                                         crossAxisAlignment:
                                             CrossAxisAlignment.start,
                                         children: [
-                                          Row(
-                                            children: [
-                                              LvPillBadge(
-                                                label: isStay
-                                                    ? '停留 ${seg.formattedDuration}'
-                                                    : '移动 ${seg.formattedDuration}',
-                                                backgroundColor: isStay
-                                                    ? adaptive.coralSoft
-                                                    : adaptive.limeTint,
-                                                foregroundColor: isStay
-                                                    ? adaptive.coralText
-                                                    : adaptive.limeText,
-                                                fontSize: 10.5,
-                                                padding:
-                                                    const EdgeInsets.symmetric(
-                                                  horizontal: 8,
-                                                  vertical: 3,
+                                          SizedBox(
+                                            width: double.infinity,
+                                            child: Wrap(
+                                              alignment:
+                                                  WrapAlignment.spaceBetween,
+                                              crossAxisAlignment:
+                                                  WrapCrossAlignment.center,
+                                              spacing: 8,
+                                              runSpacing: 4,
+                                              children: [
+                                                Wrap(
+                                                  spacing: 7,
+                                                  runSpacing: 4,
+                                                  crossAxisAlignment:
+                                                      WrapCrossAlignment.center,
+                                                  children: [
+                                                    LvPillBadge(
+                                                      label: isStay
+                                                          ? '停留 ${seg.formattedDuration}'
+                                                          : '移动 ${seg.formattedDuration}',
+                                                      backgroundColor: isStay
+                                                          ? adaptive.coralSoft
+                                                          : adaptive.limeTint,
+                                                      foregroundColor: isStay
+                                                          ? adaptive.coralText
+                                                          : adaptive.limeText,
+                                                      fontSize: 10.5,
+                                                      padding: const EdgeInsets
+                                                          .symmetric(
+                                                        horizontal: 8,
+                                                        vertical: 3,
+                                                      ),
+                                                    ),
+                                                    if (!isStay &&
+                                                        seg.distanceMeters > 0)
+                                                      Text(
+                                                        CoordConverter
+                                                            .formatDistance(
+                                                          seg.distanceMeters,
+                                                        ),
+                                                        style: TextStyle(
+                                                          fontSize: 11.5,
+                                                          fontWeight:
+                                                              FontWeight.w600,
+                                                          color: adaptive
+                                                              .textSecondary,
+                                                        ),
+                                                      ),
+                                                  ],
                                                 ),
-                                              ),
-                                              if (!isStay &&
-                                                  seg.distanceMeters > 0) ...[
-                                                const SizedBox(width: 7),
                                                 Text(
-                                                  CoordConverter.formatDistance(
-                                                    seg.distanceMeters,
-                                                  ),
+                                                  '${_timeFmt.format(seg.startTime.toLocal())} - ${_timeFmt.format(seg.endTime.toLocal())}',
                                                   style: TextStyle(
-                                                    fontSize: 11.5,
-                                                    fontWeight: FontWeight.w600,
-                                                    color:
-                                                        adaptive.textSecondary,
+                                                    fontSize: 11,
+                                                    color: adaptive.textMuted,
+                                                    fontWeight: FontWeight.w500,
                                                   ),
                                                 ),
                                               ],
-                                              const Spacer(),
-                                              Text(
-                                                '${_timeFmt.format(seg.startTime.toLocal())} - ${_timeFmt.format(seg.endTime.toLocal())}',
-                                                style: TextStyle(
-                                                  fontSize: 11,
-                                                  color: adaptive.textMuted,
-                                                  fontWeight: FontWeight.w500,
-                                                ),
-                                              ),
-                                            ],
+                                            ),
                                           ),
                                           const SizedBox(height: 6),
                                           Text(

@@ -809,12 +809,15 @@ class DailyPhoneReport {
           (json['sensitive_events'] as List?) ?? const [],
         ),
         networkIntervals: ((json['network_intervals'] as List?) ?? const [])
+            .whereType<Map>()
             .map((e) => NetworkInterval.fromJson(Map<String, dynamic>.from(e)))
             .toList(),
         appUsages: ((json['app_usages'] as List?) ?? const [])
+            .whereType<Map>()
             .map((e) => AppUsageEntry.fromJson(Map<String, dynamic>.from(e)))
             .toList(),
         trackPoints: ((json['track_points'] as List?) ?? const [])
+            .whereType<Map>()
             .map((e) => TrackPoint.fromJson(Map<String, dynamic>.from(e)))
             .toList(),
       );

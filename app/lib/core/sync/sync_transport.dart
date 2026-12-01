@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:math';
 
 import 'package:cryptography/cryptography.dart';
@@ -8,6 +7,7 @@ import 'package:uuid/uuid.dart';
 
 import '../crypto/e2ee_service.dart';
 import '../models/lv_models.dart';
+import '../storage/secure_key_store.dart';
 
 /// Decrypted incoming event emitted by [SyncTransport] after GCM verification.
 class DecryptedIncomingEvent {
@@ -112,6 +112,48 @@ class PreparedEncryptedEvent {
   final EncryptedEnvelope envelope;
 }
 
+/// Cloud pairing lifecycle status emitted by [SyncTransportSecurityAndLifecycle.coupleStatusStream].
+enum CoupleLifecycleStatus { active, paused, dissolved }
+
+/// Real-time or locally triggered couple lifecycle transition event.
+class CoupleStatusChange {
+  const CoupleStatusChange({
+    required this.coupleId,
+    required this.status,
+    this.pausedBy,
+    this.pausedUntil,
+    this.updatedAt,
+  });
+
+  final String coupleId;
+  final CoupleLifecycleStatus status;
+  final String? pausedBy;
+  final DateTime? pausedUntil;
+  final DateTime? updatedAt;
+}
+
+/// High-severity E2EE trust warning (e.g. unexpected partner X25519 key change).
+class SyncSecurityWarning {
+  const SyncSecurityWarning({
+    required this.code,
+    required this.message,
+    required this.coupleId,
+    this.previousPublicKeyB64,
+    this.observedPublicKeyB64,
+    required this.detectedAt,
+  });
+
+  final String code;
+  final String message;
+  final String coupleId;
+  final String? previousPublicKeyB64;
+  final String? observedPublicKeyB64;
+  final DateTime detectedAt;
+
+  @override
+  String toString() => message;
+}
+
 /// Abstract zero-trust sync transport so LvLeMe can switch seamlessly between:
 /// 1. Supabase free cloud / self-hosted Docker (`SupabaseE2eeSyncTransport`)
 /// 2. Zero-config local E2EE demo loopback (`DemoE2eeSyncTransport`)
@@ -196,9 +238,85 @@ abstract class SyncTransport {
   Future<void> dispose();
 }
 
+/// Extended lifecycle & TOFU security contract implemented by
+/// [DemoE2eeSyncTransport] and [SupabaseE2eeSyncTransport].
+abstract class SyncTransportSecurityAndLifecycle implements SyncTransport {
+  /// 60-digit (12 x 5) high-entropy safety verification code (~199.3 bits).
+  String get extendedSafetyFingerprint;
+
+  /// True when the remote partner's X25519 public key or fingerprint conflicts
+  /// with the locally pinned TOFU record.
+  bool get hasPartnerKeyMismatch;
+
+  /// Emits cloud couple lifecycle transitions (`active` / `paused` / `dissolved`).
+  Stream<CoupleStatusChange> get coupleStatusStream;
+
+  /// Emits high-severity E2EE trust warnings (e.g. partner key substitution).
+  Stream<SyncSecurityWarning> get securityWarningStream;
+
+  /// Transitions the active pairing between `paused` and `active`.
+  Future<void> setCouplePaused({
+    required bool paused,
+    DateTime? pausedUntil,
+  });
+}
+
+/// Default interface surface exposing v2 lifecycle & security members on every
+/// [SyncTransport] while keeping legacy `implements SyncTransport` mocks
+/// 100% source-compatible.
+extension SyncTransportSecurityAndLifecycleX on SyncTransport {
+  String get extendedSafetyFingerprint {
+    final self = this;
+    if (self is SyncTransportSecurityAndLifecycle) {
+      final SyncTransportSecurityAndLifecycle target = self;
+      return target.extendedSafetyFingerprint;
+    }
+    return '';
+  }
+
+  bool get hasPartnerKeyMismatch {
+    final self = this;
+    if (self is SyncTransportSecurityAndLifecycle) {
+      final SyncTransportSecurityAndLifecycle target = self;
+      return target.hasPartnerKeyMismatch;
+    }
+    return false;
+  }
+
+  Stream<CoupleStatusChange> get coupleStatusStream {
+    final self = this;
+    if (self is SyncTransportSecurityAndLifecycle) {
+      final SyncTransportSecurityAndLifecycle target = self;
+      return target.coupleStatusStream;
+    }
+    return const Stream<CoupleStatusChange>.empty();
+  }
+
+  Stream<SyncSecurityWarning> get securityWarningStream {
+    final self = this;
+    if (self is SyncTransportSecurityAndLifecycle) {
+      final SyncTransportSecurityAndLifecycle target = self;
+      return target.securityWarningStream;
+    }
+    return const Stream<SyncSecurityWarning>.empty();
+  }
+
+  Future<void> setCouplePaused({
+    required bool paused,
+    DateTime? pausedUntil,
+  }) async {
+    final self = this;
+    if (self is SyncTransportSecurityAndLifecycle) {
+      final SyncTransportSecurityAndLifecycle target = self;
+      await target.setCouplePaused(paused: paused, pausedUntil: pausedUntil);
+    }
+  }
+}
+
 /// Real end-to-end encrypted local loopback transport used when no Supabase
 /// credentials are configured yet.
-class DemoE2eeSyncTransport implements SyncTransport {
+class DemoE2eeSyncTransport
+    implements SyncTransport, SyncTransportSecurityAndLifecycle {
   DemoE2eeSyncTransport({E2eeService? e2ee}) : _e2ee = e2ee ?? E2eeService();
 
   final E2eeService _e2ee;
@@ -210,12 +328,17 @@ class DemoE2eeSyncTransport implements SyncTransport {
       StreamController.broadcast();
   final StreamController<void> _pingCtrl = StreamController.broadcast();
   final StreamController<bool> _connCtrl = StreamController.broadcast();
+  final StreamController<CoupleStatusChange> _coupleStatusCtrl =
+      StreamController.broadcast();
+  final StreamController<SyncSecurityWarning> _securityWarningCtrl =
+      StreamController.broadcast();
 
   late IdentityKeyBundle _myIdentity;
   late IdentityKeyBundle _partnerIdentity;
   late SecretKey _coupleKey;
 
   String _fingerprint = '000-000';
+  String _extendedFingerprint = '';
   final String _coupleId = 'demo-couple-lvleme-001';
   EncryptedEnvelope? _lastSentEnvelope;
 
@@ -238,6 +361,12 @@ class DemoE2eeSyncTransport implements SyncTransport {
   String get safetyFingerprint => _fingerprint;
 
   @override
+  String get extendedSafetyFingerprint => _extendedFingerprint;
+
+  @override
+  bool get hasPartnerKeyMismatch => false;
+
+  @override
   EncryptedEnvelope? get lastSentEnvelope => _lastSentEnvelope;
 
   @override
@@ -256,6 +385,13 @@ class DemoE2eeSyncTransport implements SyncTransport {
   Stream<bool> get realtimeConnectionStream => _connCtrl.stream;
 
   @override
+  Stream<CoupleStatusChange> get coupleStatusStream => _coupleStatusCtrl.stream;
+
+  @override
+  Stream<SyncSecurityWarning> get securityWarningStream =>
+      _securityWarningCtrl.stream;
+
+  @override
   Future<void> initialize() async {
     _myIdentity = await _e2ee.generateIdentityKeyPair();
     _partnerIdentity = await _e2ee.generateIdentityKeyPair();
@@ -267,6 +403,11 @@ class DemoE2eeSyncTransport implements SyncTransport {
     _fingerprint = await _e2ee.computeSafetyFingerprint(
       publicKeyAB64: _myIdentity.publicKeyB64,
       publicKeyBB64: _partnerIdentity.publicKeyB64,
+    );
+    _extendedFingerprint = await _e2ee.computeExtendedSafetyCode(
+      publicKeyAB64: _myIdentity.publicKeyB64,
+      publicKeyBB64: _partnerIdentity.publicKeyB64,
+      coupleId: _coupleId,
     );
   }
 
@@ -301,6 +442,25 @@ class DemoE2eeSyncTransport implements SyncTransport {
   }
 
   @override
+  Future<void> setCouplePaused({
+    required bool paused,
+    DateTime? pausedUntil,
+  }) async {
+    if (_coupleStatusCtrl.isClosed) return;
+    _coupleStatusCtrl.add(
+      CoupleStatusChange(
+        coupleId: _coupleId,
+        status: paused
+            ? CoupleLifecycleStatus.paused
+            : CoupleLifecycleStatus.active,
+        pausedBy: paused ? currentUserId : null,
+        pausedUntil: paused ? pausedUntil : null,
+        updatedAt: DateTime.now(),
+      ),
+    );
+  }
+
+  @override
   Future<SyncHistoryBundle> fetchHistoryAndSnapshots() async =>
       const SyncHistoryBundle();
 
@@ -309,20 +469,24 @@ class DemoE2eeSyncTransport implements SyncTransport {
     required String category,
     required Map<String, dynamic> payload,
   }) async {
-    final wireCategory =
-        category == 'profile_sync' ? 'location_live' : category;
     final wirePayload = category == 'profile_sync'
         ? {...payload, 'profile_only': true}
         : payload;
-    final aad = utf8.encode('$_coupleId:$wireCategory');
+    final aad = _e2ee.buildEventAad(
+      _coupleId,
+      category,
+      currentUserId,
+      schemaVer: E2eeService.currentSchemaVersion,
+    );
     final envelope = await _e2ee.encryptJson(
       payload: wirePayload,
       secretKey: _coupleKey,
       aad: aad,
+      schemaVer: E2eeService.currentSchemaVersion,
     );
     _lastSentEnvelope = envelope;
     return PreparedEncryptedEvent(
-      wireCategory: wireCategory,
+      wireCategory: category,
       envelope: envelope,
     );
   }
@@ -340,11 +504,17 @@ class DemoE2eeSyncTransport implements SyncTransport {
     required String dayKey,
     required Map<String, dynamic> reportJson,
   }) async {
-    final aad = utf8.encode('$_coupleId:snapshot:$dayKey');
+    final aad = _e2ee.buildSnapshotAad(
+      _coupleId,
+      currentUserId,
+      dayKey,
+      schemaVer: E2eeService.currentSchemaVersion,
+    );
     final envelope = await _e2ee.encryptJson(
       payload: reportJson,
       secretKey: _coupleKey,
       aad: aad,
+      schemaVer: E2eeService.currentSchemaVersion,
     );
     _lastSentEnvelope = envelope;
     return envelope;
@@ -366,11 +536,17 @@ class DemoE2eeSyncTransport implements SyncTransport {
     required String category,
     required Map<String, dynamic> payload,
   }) async {
-    final aad = utf8.encode('$_coupleId:$category');
+    final aad = _e2ee.buildEventAad(
+      _coupleId,
+      category,
+      currentUserId,
+      schemaVer: E2eeService.currentSchemaVersion,
+    );
     final envelope = await _e2ee.encryptJson(
       payload: payload,
       secretKey: _coupleKey,
       aad: aad,
+      schemaVer: E2eeService.currentSchemaVersion,
     );
     _lastSentEnvelope = envelope;
 
@@ -384,10 +560,14 @@ class DemoE2eeSyncTransport implements SyncTransport {
         hasAudio: hasAudio,
       );
 
-      _typingCtrl.add(true);
+      if (!_typingCtrl.isClosed) {
+        _typingCtrl.add(true);
+      }
       Future<void>.delayed(const Duration(milliseconds: 1100), () async {
         if (_eventCtrl.isClosed) return;
-        _typingCtrl.add(false);
+        if (!_typingCtrl.isClosed) {
+          _typingCtrl.add(false);
+        }
         await injectPartnerEncryptedEvent(
           category: 'chat',
           payload: {
@@ -424,7 +604,7 @@ class DemoE2eeSyncTransport implements SyncTransport {
   }
 
   /// Encrypts an event using Partner B's derived key and decrypts using User A's
-  /// key so the full E2EE roundtrip is exercised end-to-end.
+  /// key so the full E2EE v2 roundtrip is exercised end-to-end.
   Future<void> injectPartnerEncryptedEvent({
     required String category,
     required Map<String, dynamic> payload,
@@ -434,17 +614,25 @@ class DemoE2eeSyncTransport implements SyncTransport {
       remotePublicKeyB64: _myIdentity.publicKeyB64,
       coupleId: _coupleId,
     );
-    final aad = utf8.encode('$_coupleId:$category');
+    final aad = _e2ee.buildEventAad(
+      _coupleId,
+      category,
+      partnerUserId,
+      schemaVer: E2eeService.currentSchemaVersion,
+    );
     final envelope = await _e2ee.encryptJson(
       payload: payload,
       secretKey: partnerKey,
       aad: aad,
+      schemaVer: E2eeService.currentSchemaVersion,
     );
     _lastSentEnvelope = envelope;
-    final decrypted = await _e2ee.decryptJson(
+    final decrypted = await _e2ee.decryptEventJson(
       envelope: envelope,
       secretKey: _coupleKey,
-      aad: aad,
+      coupleId: _coupleId,
+      category: category,
+      senderId: partnerUserId,
     );
     if (!_eventCtrl.isClosed) {
       _eventCtrl.add(
@@ -465,11 +653,17 @@ class DemoE2eeSyncTransport implements SyncTransport {
     required String dayKey,
     required Map<String, dynamic> reportJson,
   }) async {
-    final aad = utf8.encode('$_coupleId:snapshot:$dayKey');
+    final aad = _e2ee.buildSnapshotAad(
+      _coupleId,
+      currentUserId,
+      dayKey,
+      schemaVer: E2eeService.currentSchemaVersion,
+    );
     _lastSentEnvelope = await _e2ee.encryptJson(
       payload: reportJson,
       secretKey: _coupleKey,
       aad: aad,
+      schemaVer: E2eeService.currentSchemaVersion,
     );
   }
 
@@ -482,6 +676,15 @@ class DemoE2eeSyncTransport implements SyncTransport {
   @override
   Future<void> dissolveAndWipe() async {
     _lastSentEnvelope = null;
+    if (!_coupleStatusCtrl.isClosed) {
+      _coupleStatusCtrl.add(
+        CoupleStatusChange(
+          coupleId: _coupleId,
+          status: CoupleLifecycleStatus.dissolved,
+          updatedAt: DateTime.now(),
+        ),
+      );
+    }
   }
 
   @override
@@ -491,26 +694,44 @@ class DemoE2eeSyncTransport implements SyncTransport {
     await _pairingCtrl.close();
     await _pingCtrl.close();
     await _connCtrl.close();
+    await _coupleStatusCtrl.close();
+    await _securityWarningCtrl.close();
   }
 }
 
 /// Real zero-trust Supabase Cloud / Self-Hosted sync transport.
 ///
 /// Handles:
-/// - Anonymous/Auth sign-in & X25519 public key registration
-/// - Realtime pairing completion listener (when Partner B redeems Partner A's code)
-/// - Full encrypted history & dual-partner 7-day daily snapshot restoration on launch
-/// - Realtime Postgres Changes + Broadcast (typing & live location ping)
-class SupabaseE2eeSyncTransport implements SyncTransport {
+/// - Anonymous/Auth sign-in, JWT refresh -> Realtime auth sync, and X25519 key registration
+/// - TOFU partner public-key pinning & 60-digit safety verification code
+/// - Dedicated `encrypted_live_state` table (with graceful fallback to `encrypted_events`)
+/// - Split history & dual-partner 7-day daily snapshot restoration (v2 AAD + v1 fallback)
+/// - Realtime Postgres Changes (`encrypted_live_state`, `encrypted_events`, `couples`) + Broadcast
+class SupabaseE2eeSyncTransport
+    implements SyncTransport, SyncTransportSecurityAndLifecycle {
   SupabaseE2eeSyncTransport({
     required this.client,
     required this.localIdentity,
     E2eeService? e2ee,
-  }) : _e2ee = e2ee ?? E2eeService();
+    SecureKeyStore? keyStore,
+    this.pendingInviteTimeout = const Duration(minutes: 15),
+  })  : _e2ee = e2ee ?? E2eeService(),
+        _keyStore = keyStore ?? SecureKeyStore(inMemoryOnly: true);
+
+  static const List<String> _timelineEventCategories = [
+    'chat',
+    'auto_report',
+    'emergency',
+    'emergency_ack',
+    'sensitive',
+    'plugin_ext',
+  ];
 
   final SupabaseClient client;
   final IdentityKeyBundle localIdentity;
   final E2eeService _e2ee;
+  final SecureKeyStore _keyStore;
+  final Duration pendingInviteTimeout;
 
   final StreamController<DecryptedIncomingEvent> _eventCtrl =
       StreamController.broadcast();
@@ -519,16 +740,29 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
       StreamController.broadcast();
   final StreamController<void> _pingCtrl = StreamController.broadcast();
   final StreamController<bool> _connCtrl = StreamController.broadcast();
+  final StreamController<CoupleStatusChange> _coupleStatusCtrl =
+      StreamController.broadcast();
+  final StreamController<SyncSecurityWarning> _securityWarningCtrl =
+      StreamController.broadcast();
 
+  StreamSubscription<AuthState>? _authSub;
   RealtimeChannel? _channel;
   RealtimeChannel? _pendingCoupleChannel;
   Timer? _pendingPairPollTimer;
+
   SecretKey? _coupleKey;
+  SecretKey? _pendingCandidateKey;
+  String? _pendingObservedPartnerPub;
   String _coupleId = '';
   String _partnerUserId = '';
   String _fingerprint = '';
+  String _extendedFingerprint = '';
+  bool _hasPartnerKeyMismatch = false;
+  bool _liveStateTableUnavailable = false;
   bool _realtimeConnected = false;
   bool _resubscribing = false;
+  bool _bindingPendingCouple = false;
+  bool _disposed = false;
   EncryptedEnvelope? _lastSentEnvelope;
 
   @override
@@ -550,6 +784,12 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
   String get safetyFingerprint => _fingerprint;
 
   @override
+  String get extendedSafetyFingerprint => _extendedFingerprint;
+
+  @override
+  bool get hasPartnerKeyMismatch => _hasPartnerKeyMismatch;
+
+  @override
   EncryptedEnvelope? get lastSentEnvelope => _lastSentEnvelope;
 
   @override
@@ -568,14 +808,35 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
   Stream<bool> get realtimeConnectionStream => _connCtrl.stream;
 
   @override
+  Stream<CoupleStatusChange> get coupleStatusStream => _coupleStatusCtrl.stream;
+
+  @override
+  Stream<SyncSecurityWarning> get securityWarningStream =>
+      _securityWarningCtrl.stream;
+
+  @override
   Future<void> initialize() async {
     if (client.auth.currentUser == null) {
       await client.auth.signInAnonymously();
     }
+
+    await _authSub?.cancel();
+    _authSub = client.auth.onAuthStateChange.listen((authState) {
+      if (_disposed) return;
+      final token = authState.session?.accessToken;
+      if (token != null &&
+          token.isNotEmpty &&
+          (authState.event == AuthChangeEvent.tokenRefreshed ||
+              authState.event == AuthChangeEvent.signedIn)) {
+        unawaited(_refreshRealtimeAuth(token));
+      }
+    });
+
     final token = client.auth.currentSession?.accessToken;
-    if (token != null) {
-      await client.realtime.setAuth(token);
+    if (token != null && token.isNotEmpty) {
+      await _refreshRealtimeAuth(token);
     }
+
     final uid = currentUserId;
     if (uid.isEmpty) return;
 
@@ -598,6 +859,14 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
     }
   }
 
+  Future<void> _refreshRealtimeAuth(String token) async {
+    try {
+      await client.realtime.setAuth(token);
+    } catch (_) {
+      // Realtime socket may not be opened yet; setAuth is retried on subscribe.
+    }
+  }
+
   @override
   Future<void> updateMyProfile({
     required String nickname,
@@ -608,9 +877,10 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
   }) async {
     final uid = currentUserId;
     if (uid.isEmpty) return;
-    final resolvedKey = (avatarKey != null && kDefaultAvatarKeys.contains(avatarKey))
-        ? avatarKey
-        : inferAvatarKeyFromEmoji(avatarEmoji);
+    final resolvedKey =
+        (avatarKey != null && kDefaultAvatarKeys.contains(avatarKey))
+            ? avatarKey
+            : inferAvatarKeyFromEmoji(avatarEmoji);
     // Only non-sensitive built-in avatar keys (`asset:avatar_*`) are written to
     // `profiles`; real user photos NEVER leave the E2EE encrypted envelope.
     await client.from('profiles').upsert({
@@ -626,60 +896,175 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
   }
 
   Future<void> _bindActiveCouple(Map<String, dynamic> coupleRow) async {
-    _coupleId = coupleRow['id'] as String;
+    final candidateCoupleId = (coupleRow['id'] as String? ?? '').trim();
+    if (candidateCoupleId.isEmpty) return;
+
     final uid = currentUserId;
-    final partnerId = coupleRow['user_a'] == uid
+    final candidatePartnerId = coupleRow['user_a'] == uid
         ? coupleRow['user_b'] as String?
         : coupleRow['user_a'] as String?;
 
-    if (partnerId == null) return;
-    _partnerUserId = partnerId;
+    if (candidatePartnerId == null || candidatePartnerId.isEmpty) return;
 
+    // Fetch partner X25519 public key and derive candidate key into local
+    // variables first so any transient network/crypto failure NEVER leaves
+    // `_coupleId` half-bound with a null `_coupleKey`.
     final partnerProfile = await client
         .from('profiles')
         .select('public_key_x25519')
-        .eq('id', partnerId)
+        .eq('id', candidatePartnerId)
         .single();
 
-    final remotePubB64 = partnerProfile['public_key_x25519'] as String;
-    _coupleKey = await _e2ee.deriveCoupleKey(
+    final remotePubB64 =
+        (partnerProfile['public_key_x25519'] as String? ?? '').trim();
+    final candidateKey = await _e2ee.deriveCoupleKey(
       localIdentity: localIdentity,
       remotePublicKeyB64: remotePubB64,
-      coupleId: _coupleId,
+      coupleId: candidateCoupleId,
     );
-    _fingerprint = await _e2ee.computeSafetyFingerprint(
+    final candidateFingerprint = await _e2ee.computeSafetyFingerprint(
       publicKeyAB64: localIdentity.publicKeyB64,
       publicKeyBB64: remotePubB64,
     );
+    final candidateExtendedFingerprint = await _e2ee.computeExtendedSafetyCode(
+      publicKeyAB64: localIdentity.publicKeyB64,
+      publicKeyBB64: remotePubB64,
+      coupleId: candidateCoupleId,
+    );
 
-    // Save fingerprint back to couple record if unset
-    if ((coupleRow['key_fingerprint'] as String?)?.isEmpty ?? true) {
+    // Strict TOFU verification against local pinned partner public key and
+    // server write-once fingerprint anchor.
+    final pinnedPub =
+        await _keyStore.loadPinnedPartnerPublicKey(candidateCoupleId);
+    final serverFingerprint =
+        (coupleRow['key_fingerprint'] as String? ?? '').trim();
+
+    final hasPinConflict = pinnedPub != null && pinnedPub != remotePubB64;
+    final hasServerFpConflict =
+        serverFingerprint.isNotEmpty && serverFingerprint != candidateFingerprint;
+
+    if (hasPinConflict || hasServerFpConflict) {
+      _coupleId = candidateCoupleId;
+      _partnerUserId = candidatePartnerId;
+      _fingerprint = candidateFingerprint;
+      _extendedFingerprint = candidateExtendedFingerprint;
+      // Fail closed: withhold active session key until user verifies the
+      // 60-digit safety code out-of-band and calls confirmPartnerKeyChange().
+      _coupleKey = null;
+      _pendingCandidateKey = candidateKey;
+      _pendingObservedPartnerPub = remotePubB64;
+      _hasPartnerKeyMismatch = true;
+
+      _emitSecurityWarning(
+        SyncSecurityWarning(
+          code: hasPinConflict ? 'partner_key_mismatch' : 'fingerprint_mismatch',
+          message: '检测到伴侣的端到端加密身份公钥发生非预期变更，已暂停自动加密同步。请先面对面或语音核对 60 位安全核对码后再确认信任。',
+          coupleId: candidateCoupleId,
+          previousPublicKeyB64: pinnedPub,
+          observedPublicKeyB64: remotePubB64,
+          detectedAt: DateTime.now(),
+        ),
+      );
+      await _cleanupPendingPairingWatchers();
+      return;
+    }
+
+    if (pinnedPub == null) {
+      await _keyStore.savePinnedPartnerPublicKey(
+        candidateCoupleId,
+        remotePubB64,
+      );
+    }
+
+    // Commit full couple binding atomically once every check succeeds.
+    _coupleId = candidateCoupleId;
+    _partnerUserId = candidatePartnerId;
+    _coupleKey = candidateKey;
+    _pendingCandidateKey = null;
+    _pendingObservedPartnerPub = null;
+    _fingerprint = candidateFingerprint;
+    _extendedFingerprint = candidateExtendedFingerprint;
+    _hasPartnerKeyMismatch = false;
+
+    // Write-once couple fingerprint via narrow SECURITY DEFINER RPC
+    if (serverFingerprint.isEmpty) {
       try {
-        await client
-            .from('couples')
-            .update({'key_fingerprint': _fingerprint}).eq('id', _coupleId);
+        await client.rpc(
+          'set_couple_key_fingerprint',
+          params: {
+            'p_couple_id': candidateCoupleId,
+            'p_fingerprint': candidateFingerprint,
+          },
+        );
       } catch (_) {}
     }
 
-    _pendingPairPollTimer?.cancel();
-    _pendingPairPollTimer = null;
-    await _pendingCoupleChannel?.unsubscribe();
-    _pendingCoupleChannel = null;
+    await _cleanupPendingPairingWatchers();
     await _subscribeRealtime();
   }
 
+  /// Explicitly accepts an observed partner X25519 public key change after the
+  /// user verifies [extendedSafetyFingerprint] with their partner out-of-band.
+  Future<void> confirmPartnerKeyChange() async {
+    final observedPub = _pendingObservedPartnerPub;
+    final candidateKey = _pendingCandidateKey;
+    if (!_hasPartnerKeyMismatch ||
+        _coupleId.isEmpty ||
+        observedPub == null ||
+        candidateKey == null) {
+      return;
+    }
+    await _keyStore.savePinnedPartnerPublicKey(_coupleId, observedPub);
+    _coupleKey = candidateKey;
+    _pendingCandidateKey = null;
+    _pendingObservedPartnerPub = null;
+    _hasPartnerKeyMismatch = false;
+    await _subscribeRealtime();
+  }
+
+  void _emitSecurityWarning(SyncSecurityWarning warning) {
+    if (!_disposed && !_securityWarningCtrl.isClosed) {
+      _securityWarningCtrl.add(warning);
+    }
+  }
+
+  void _emitCoupleStatus(CoupleStatusChange change) {
+    if (!_disposed && !_coupleStatusCtrl.isClosed) {
+      _coupleStatusCtrl.add(change);
+    }
+  }
+
+  Future<void> _removeChannelSafely(RealtimeChannel? channel) async {
+    if (channel == null) return;
+    try {
+      await client.removeChannel(channel);
+    } catch (_) {}
+  }
+
+  Future<void> _cleanupPendingPairingWatchers() async {
+    _pendingPairPollTimer?.cancel();
+    _pendingPairPollTimer = null;
+    final pendingCh = _pendingCoupleChannel;
+    _pendingCoupleChannel = null;
+    await _removeChannelSafely(pendingCh);
+  }
+
   Future<void> _subscribeRealtime() async {
-    await _channel?.unsubscribe();
+    final existingChannel = _channel;
+    _channel = null;
+    await _removeChannelSafely(existingChannel);
+
     final key = _coupleKey;
-    if (_coupleId.isEmpty || key == null) return;
+    final coupleId = _coupleId;
+    if (_disposed || coupleId.isEmpty || key == null) return;
 
     final token = client.auth.currentSession?.accessToken;
-    if (token != null) {
-      await client.realtime.setAuth(token);
+    if (token != null && token.isNotEmpty) {
+      await _refreshRealtimeAuth(token);
     }
 
     final subscribed = Completer<void>();
-    _channel = client.channel('couple:$_coupleId')
+    final nextChannel = client.channel('couple:$coupleId')
       ..onPostgresChanges(
         event: PostgresChangeEvent.insert,
         schema: 'public',
@@ -687,39 +1072,63 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
         filter: PostgresChangeFilter(
           type: PostgresChangeFilterType.eq,
           column: 'couple_id',
-          value: _coupleId,
+          value: coupleId,
         ),
         callback: (payload) async {
           final row = payload.newRecord;
-          if (row['sender_id'] == currentUserId) return;
-          try {
-            final category = row['category'] as String;
-            final envelope = EncryptedEnvelope.fromJson(row);
-            final aad = utf8.encode('$_coupleId:$category');
-            final decrypted = await _e2ee.decryptJson(
-              envelope: envelope,
-              secretKey: key,
-              aad: aad,
-            );
-            _eventCtrl.add(
-              DecryptedIncomingEvent(
-                id: row['id'] as String,
-                senderId: row['sender_id'] as String,
-                category: category,
-                timestamp: DateTime.parse(row['event_ts'] as String),
-                payload: decrypted,
-                rawEnvelope: envelope,
-              ),
-            );
-          } catch (_) {
-            // Tampered or invalid GCM MAC dropped silently.
-          }
+          final senderId = row['sender_id'] as String?;
+          if (senderId == null || senderId == currentUserId) return;
+          await _handleRealtimeEncryptedEventRow(
+            row: row,
+            coupleId: coupleId,
+            senderId: senderId,
+            key: key,
+            fromLiveStateTable: false,
+          );
+        },
+      )
+      ..onPostgresChanges(
+        event: PostgresChangeEvent.all,
+        schema: 'public',
+        table: 'encrypted_live_state',
+        filter: PostgresChangeFilter(
+          type: PostgresChangeFilterType.eq,
+          column: 'couple_id',
+          value: coupleId,
+        ),
+        callback: (payload) async {
+          if (payload.eventType == PostgresChangeEvent.delete) return;
+          final row = payload.newRecord;
+          final senderId = row['user_id'] as String?;
+          if (senderId == null || senderId == currentUserId) return;
+          await _handleRealtimeEncryptedEventRow(
+            row: row,
+            coupleId: coupleId,
+            senderId: senderId,
+            key: key,
+            fromLiveStateTable: true,
+          );
+        },
+      )
+      ..onPostgresChanges(
+        event: PostgresChangeEvent.update,
+        schema: 'public',
+        table: 'couples',
+        filter: PostgresChangeFilter(
+          type: PostgresChangeFilterType.eq,
+          column: 'id',
+          value: coupleId,
+        ),
+        callback: (payload) async {
+          await _handleRealtimeCoupleRowUpdate(payload.newRecord);
         },
       )
       ..onBroadcast(
         event: 'typing',
         callback: (payload) {
-          if (payload['sender_id'] != currentUserId) {
+          if (!_disposed &&
+              !_typingCtrl.isClosed &&
+              payload['sender_id'] != currentUserId) {
             _typingCtrl.add(payload['is_typing'] == true);
           }
         },
@@ -727,12 +1136,18 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
       ..onBroadcast(
         event: 'ping_live',
         callback: (payload) {
-          if (payload['sender_id'] != currentUserId) {
+          if (!_disposed &&
+              !_pingCtrl.isClosed &&
+              payload['sender_id'] != currentUserId) {
             _pingCtrl.add(null);
           }
         },
       )
       ..subscribe((status, error) {
+        if (_disposed) {
+          if (!subscribed.isCompleted) subscribed.complete();
+          return;
+        }
         if (status == RealtimeSubscribeStatus.subscribed) {
           _setRealtimeConnected(true);
           if (!subscribed.isCompleted) subscribed.complete();
@@ -744,23 +1159,161 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
         }
       });
 
+    _channel = nextChannel;
+
     await subscribed.future.timeout(
       const Duration(seconds: 5),
       onTimeout: () {},
     );
   }
 
+  Future<void> _handleRealtimeEncryptedEventRow({
+    required Map<String, dynamic> row,
+    required String coupleId,
+    required String senderId,
+    required SecretKey key,
+    required bool fromLiveStateTable,
+  }) async {
+    try {
+      final category = row['category'] as String?;
+      if (category == null || category.isEmpty) return;
+      final envelope = EncryptedEnvelope.fromJson(row);
+      final decrypted = await _decryptEventRow(
+        envelope: envelope,
+        secretKey: key,
+        coupleId: coupleId,
+        category: category,
+        senderId: senderId,
+        fromLiveStateTable: fromLiveStateTable,
+      );
+      if (_disposed || _eventCtrl.isClosed || _coupleId != coupleId) return;
+
+      final tsRaw =
+          (fromLiveStateTable ? row['updated_at'] : row['event_ts']) as String?;
+      final timestamp = tsRaw != null ? DateTime.tryParse(tsRaw) : null;
+      final eventId = fromLiveStateTable
+          ? 'live:$coupleId:$senderId:$category:${tsRaw ?? DateTime.now().toIso8601String()}'
+          : (row['id'] as String? ??
+              'evt:$coupleId:$senderId:${tsRaw ?? DateTime.now().toIso8601String()}');
+
+      _eventCtrl.add(
+        DecryptedIncomingEvent(
+          id: eventId,
+          senderId: senderId,
+          category: category,
+          timestamp: timestamp ?? DateTime.now(),
+          payload: decrypted,
+          rawEnvelope: envelope,
+        ),
+      );
+    } catch (_) {
+      // Tampered, cross-user reflected, or invalid GCM MAC dropped silently.
+    }
+  }
+
+  Future<void> _handleRealtimeCoupleRowUpdate(
+    Map<String, dynamic> row,
+  ) async {
+    if (_disposed) return;
+    final coupleId = row['id'] as String? ?? _coupleId;
+    final rawStatus = (row['status'] as String? ?? '').trim();
+    final pausedBy = row['paused_by'] as String?;
+    final pausedUntilRaw = row['paused_until'] as String?;
+    final updatedAtRaw = row['updated_at'] as String?;
+
+    final pausedUntil =
+        pausedUntilRaw != null ? DateTime.tryParse(pausedUntilRaw) : null;
+    final updatedAt =
+        updatedAtRaw != null ? DateTime.tryParse(updatedAtRaw) : DateTime.now();
+
+    switch (rawStatus) {
+      case 'paused':
+        _emitCoupleStatus(
+          CoupleStatusChange(
+            coupleId: coupleId,
+            status: CoupleLifecycleStatus.paused,
+            pausedBy: pausedBy,
+            pausedUntil: pausedUntil,
+            updatedAt: updatedAt,
+          ),
+        );
+      case 'active':
+        _emitCoupleStatus(
+          CoupleStatusChange(
+            coupleId: coupleId,
+            status: CoupleLifecycleStatus.active,
+            updatedAt: updatedAt,
+          ),
+        );
+      case 'dissolved':
+        await _clearLocalCoupleSession(
+          coupleIdToClear: coupleId,
+          emitDissolved: true,
+        );
+    }
+  }
+
+  Future<Map<String, dynamic>> _decryptEventRow({
+    required EncryptedEnvelope envelope,
+    required SecretKey secretKey,
+    required String coupleId,
+    required String category,
+    required String senderId,
+    required bool fromLiveStateTable,
+  }) async {
+    try {
+      return await _e2ee.decryptEventJson(
+        envelope: envelope,
+        secretKey: secretKey,
+        coupleId: coupleId,
+        category: category,
+        senderId: senderId,
+      );
+    } on SecretBoxAuthenticationError {
+      // Graceful interop when a v2 client fell back to writing a `profile_sync`
+      // envelope into `encrypted_events` under category `location_live` on a
+      // pre-0003 backend.
+      if (!fromLiveStateTable && category == 'location_live') {
+        return _e2ee.decryptEventJson(
+          envelope: envelope,
+          secretKey: secretKey,
+          coupleId: coupleId,
+          category: 'profile_sync',
+          senderId: senderId,
+        );
+      }
+      rethrow;
+    }
+  }
+
+  bool _isMissingLiveStateTableError(Object error) {
+    if (error is! PostgrestException) return false;
+    final code = (error.code ?? '').trim().toUpperCase();
+    final msg = error.message.toLowerCase();
+    if (code == '42P01' || code == 'PGRST205' || code == '404') {
+      return true;
+    }
+    if (msg.contains('encrypted_live_state') &&
+        (msg.contains('does not exist') ||
+            msg.contains('not found') ||
+            msg.contains('could not find') ||
+            msg.contains('schema cache'))) {
+      return true;
+    }
+    return false;
+  }
+
   void _setRealtimeConnected(bool connected) {
     if (_realtimeConnected == connected) return;
     _realtimeConnected = connected;
-    if (!_connCtrl.isClosed) {
+    if (!_disposed && !_connCtrl.isClosed) {
       _connCtrl.add(connected);
     }
   }
 
   @override
   Future<bool> ensureRealtimeConnected() async {
-    if (_coupleId.isEmpty || _coupleKey == null) return false;
+    if (_disposed || _coupleId.isEmpty || _coupleKey == null) return false;
     if (_realtimeConnected && _channel != null) return true;
     if (_resubscribing) return _realtimeConnected;
     _resubscribing = true;
@@ -776,21 +1329,26 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
   }
 
   Future<void> _completePendingPairing(Map<String, dynamic> updated) async {
-    if (_coupleId.isNotEmpty) return;
-    await _bindActiveCouple(updated);
-    if (!_pairingCtrl.isClosed) {
-      _pairingCtrl.add(
-        CoupleSession(
-          coupleId: _coupleId,
-          myUserId: currentUserId,
-          partnerUserId: _partnerUserId,
-          myNickname: '我',
-          partnerNickname: '另一半',
-          status: PairingStatus.active,
-          safetyFingerprint: _fingerprint,
-          isDemoMode: false,
-        ),
-      );
+    if (_disposed || _coupleId.isNotEmpty || _bindingPendingCouple) return;
+    _bindingPendingCouple = true;
+    try {
+      await _bindActiveCouple(updated);
+      if (!_disposed && !_pairingCtrl.isClosed && _coupleId.isNotEmpty) {
+        _pairingCtrl.add(
+          CoupleSession(
+            coupleId: _coupleId,
+            myUserId: currentUserId,
+            partnerUserId: _partnerUserId,
+            myNickname: '我',
+            partnerNickname: '另一半',
+            status: PairingStatus.active,
+            safetyFingerprint: _fingerprint,
+            isDemoMode: false,
+          ),
+        );
+      }
+    } finally {
+      _bindingPendingCouple = false;
     }
   }
 
@@ -801,27 +1359,31 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
     final code =
         List.generate(6, (_) => chars[rand.nextInt(chars.length)]).join();
 
+    // Clean up any stale pending invite rows created earlier by this user
+    try {
+      await client.rpc('revoke_my_pending_invites');
+    } catch (_) {
+      // Graceful no-op on pre-0003 backends.
+    }
+
+    final expiresAt = DateTime.now().toUtc().add(pendingInviteTimeout);
     final inserted = await client
         .from('couples')
         .insert({
           'user_a': currentUserId,
           'invite_code': code,
-          'invite_expires_at': DateTime.now()
-              .toUtc()
-              .add(const Duration(minutes: 15))
-              .toIso8601String(),
+          'invite_expires_at': expiresAt.toIso8601String(),
           'status': 'pending',
         })
         .select()
         .single();
 
     final pendingId = inserted['id'] as String;
-    _pendingPairPollTimer?.cancel();
-    await _pendingCoupleChannel?.unsubscribe();
+    await _cleanupPendingPairingWatchers();
 
     final token = client.auth.currentSession?.accessToken;
-    if (token != null) {
-      await client.realtime.setAuth(token);
+    if (token != null && token.isNotEmpty) {
+      await _refreshRealtimeAuth(token);
     }
 
     final subscribed = Completer<void>();
@@ -846,16 +1408,27 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
         if (!subscribed.isCompleted &&
             (status == RealtimeSubscribeStatus.subscribed ||
                 status == RealtimeSubscribeStatus.channelError ||
-                status == RealtimeSubscribeStatus.timedOut)) {
+                status == RealtimeSubscribeStatus.timedOut ||
+                status == RealtimeSubscribeStatus.closed)) {
           subscribed.complete();
         }
       });
 
-    // Resilient fallback poll every 3s for mobile cellular networks
+    // Resilient fallback poll every 3s with strict 15-minute automatic expiry
+    // stop-loss so abandoned invite codes never poll indefinitely.
+    final pollDeadline = DateTime.now().add(pendingInviteTimeout);
     _pendingPairPollTimer =
         Timer.periodic(const Duration(seconds: 3), (timer) async {
-      if (_coupleId.isNotEmpty) {
+      if (_disposed ||
+          _coupleId.isNotEmpty ||
+          DateTime.now().isAfter(pollDeadline)) {
         timer.cancel();
+        if (identical(_pendingPairPollTimer, timer)) {
+          _pendingPairPollTimer = null;
+        }
+        if (_coupleId.isEmpty) {
+          unawaited(_cleanupPendingPairingWatchers());
+        }
         return;
       }
       try {
@@ -863,7 +1436,12 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
             .from('couples')
             .select()
             .eq('id', pendingId)
-            .single();
+            .maybeSingle();
+        if (row == null || row['status'] == 'dissolved') {
+          timer.cancel();
+          unawaited(_cleanupPendingPairingWatchers());
+          return;
+        }
         if (row['status'] == 'active' && row['user_b'] != null) {
           timer.cancel();
           await _completePendingPairing(row);
@@ -896,6 +1474,48 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
       safetyFingerprint: _fingerprint,
       isDemoMode: false,
     );
+  }
+
+  @override
+  Future<void> setCouplePaused({
+    required bool paused,
+    DateTime? pausedUntil,
+  }) async {
+    if (_coupleId.isEmpty) return;
+    if (paused) {
+      final raw = await client.rpc(
+        'pause_couple',
+        params: {
+          'p_couple_id': _coupleId,
+          'p_paused_until': pausedUntil?.toUtc().toIso8601String(),
+        },
+      );
+      final map = raw is Map ? Map<String, dynamic>.from(raw) : const {};
+      final resolvedUntil = map['paused_until'] is String
+          ? DateTime.tryParse(map['paused_until'] as String)
+          : pausedUntil;
+      _emitCoupleStatus(
+        CoupleStatusChange(
+          coupleId: _coupleId,
+          status: CoupleLifecycleStatus.paused,
+          pausedBy: (map['paused_by'] as String?) ?? currentUserId,
+          pausedUntil: resolvedUntil,
+          updatedAt: DateTime.now(),
+        ),
+      );
+    } else {
+      await client.rpc(
+        'resume_couple',
+        params: {'p_couple_id': _coupleId},
+      );
+      _emitCoupleStatus(
+        CoupleStatusChange(
+          coupleId: _coupleId,
+          status: CoupleLifecycleStatus.active,
+          updatedAt: DateTime.now(),
+        ),
+      );
+    }
   }
 
   @override
@@ -932,7 +1552,9 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
       } catch (_) {}
     }
 
-    // 2. Fetch recent encrypted events (last 150 rows, newest first)
+    // 2A. Fetch partner's latest encrypted live state (`location_live` &
+    // `profile_sync`) from dedicated `encrypted_live_state` table, falling back
+    // cleanly to `encrypted_events` on pre-0003 backends or legacy v1 partners.
     PartnerLiveState? latestLoc;
     String? newestPartnerNickname;
     String? newestPartnerAvatarKey;
@@ -944,6 +1566,131 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
     bool avatarStateResolved = false;
     bool avatarExplicitlyCleared = false;
 
+    void absorbPartnerLivePayload({
+      required String category,
+      required Map<String, dynamic> decrypted,
+    }) {
+      final isProfileOnly =
+          category == 'profile_sync' || decrypted['profile_only'] == true;
+
+      newestPartnerNickname ??= decrypted['nickname'] as String?;
+      newestPartnerEmoji ??= decrypted['avatar_emoji'] as String?;
+      newestPartnerDeviceModel ??= decrypted['device_model'] as String?;
+      final rawKey = decrypted['avatar_key'] as String?;
+      if (newestPartnerAvatarKey == null &&
+          rawKey != null &&
+          kDefaultAvatarKeys.contains(rawKey)) {
+        newestPartnerAvatarKey = rawKey;
+      }
+      final rawMood = decrypted['mood_id'] as String?;
+      if (newestPartnerMoodId == null &&
+          rawMood != null &&
+          kMoodIds.contains(rawMood)) {
+        newestPartnerMoodId = rawMood;
+      }
+      final rawAnniv = decrypted['anniversary_date'] as String?;
+      if (newestAnniversaryDate == null &&
+          rawAnniv != null &&
+          rawAnniv.isNotEmpty) {
+        final parsedAnniv = DateTime.tryParse(rawAnniv);
+        if (parsedAnniv != null) {
+          newestAnniversaryDate = DateTime(
+            parsedAnniv.year,
+            parsedAnniv.month,
+            parsedAnniv.day,
+          );
+        }
+      }
+      if (!avatarStateResolved) {
+        if (decrypted['avatar_image_cleared'] == true) {
+          avatarExplicitlyCleared = true;
+          avatarStateResolved = true;
+        } else {
+          final rawImg = decrypted['avatar_image_b64'] as String?;
+          if (rawImg != null && rawImg.isNotEmpty) {
+            newestPartnerAvatarB64 = rawImg;
+            avatarStateResolved = true;
+          }
+        }
+      }
+
+      if (!isProfileOnly && latestLoc == null) {
+        latestLoc = PartnerLiveState.fromJson(decrypted);
+      }
+    }
+
+    var loadedLiveFromDedicatedTable = false;
+    if (!_liveStateTableUnavailable && _partnerUserId.isNotEmpty) {
+      try {
+        final liveRows = await client
+            .from('encrypted_live_state')
+            .select()
+            .eq('couple_id', _coupleId)
+            .eq('user_id', _partnerUserId)
+            .order('updated_at', ascending: false);
+
+        for (final row in liveRows) {
+          final category = row['category'] as String;
+          final senderId = row['user_id'] as String;
+          try {
+            final env = EncryptedEnvelope.fromJson(row);
+            final decrypted = await _decryptEventRow(
+              envelope: env,
+              secretKey: key,
+              coupleId: _coupleId,
+              category: category,
+              senderId: senderId,
+              fromLiveStateTable: true,
+            );
+            _lastSentEnvelope ??= env;
+            absorbPartnerLivePayload(category: category, decrypted: decrypted);
+            loadedLiveFromDedicatedTable = true;
+          } catch (_) {
+            // Ignore tampered or undecryptable live row.
+          }
+        }
+      } catch (e) {
+        if (_isMissingLiveStateTableError(e)) {
+          _liveStateTableUnavailable = true;
+        }
+      }
+    }
+
+    // Legacy fallback: read partner's latest `location_live` rows from
+    // `encrypted_events` when `encrypted_live_state` is absent or empty.
+    if (!loadedLiveFromDedicatedTable && _partnerUserId.isNotEmpty) {
+      try {
+        final legacyLiveRows = await client
+            .from('encrypted_events')
+            .select()
+            .eq('couple_id', _coupleId)
+            .eq('sender_id', _partnerUserId)
+            .eq('category', 'location_live')
+            .order('event_ts', ascending: false)
+            .limit(10);
+
+        for (final row in legacyLiveRows) {
+          final category = row['category'] as String;
+          final senderId = row['sender_id'] as String;
+          try {
+            final env = EncryptedEnvelope.fromJson(row);
+            final decrypted = await _decryptEventRow(
+              envelope: env,
+              secretKey: key,
+              coupleId: _coupleId,
+              category: category,
+              senderId: senderId,
+              fromLiveStateTable: false,
+            );
+            _lastSentEnvelope ??= env;
+            absorbPartnerLivePayload(category: category, decrypted: decrypted);
+          } catch (_) {}
+        }
+      } catch (_) {}
+    }
+
+    // 2B. Fetch chat / auto_report / emergency / sensitive / plugin_ext rows
+    // separately so high-frequency GPS updates NEVER evict timeline history.
     final timeline = <TimelineItem>[];
     final seenTimelineIds = <String>{};
     EmergencyAlert? pendingEmergency;
@@ -953,6 +1700,7 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
         .from('encrypted_events')
         .select()
         .eq('couple_id', _coupleId)
+        .inFilter('category', _timelineEventCategories)
         .order('event_ts', ascending: false)
         .limit(150);
 
@@ -961,65 +1709,17 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
       final senderId = row['sender_id'] as String;
       try {
         final env = EncryptedEnvelope.fromJson(row);
-        final aad = utf8.encode('$_coupleId:$category');
-        final decrypted = await _e2ee.decryptJson(
+        final decrypted = await _decryptEventRow(
           envelope: env,
           secretKey: key,
-          aad: aad,
+          coupleId: _coupleId,
+          category: category,
+          senderId: senderId,
+          fromLiveStateTable: false,
         );
         _lastSentEnvelope ??= env;
 
-        if ((category == 'location_live' || category == 'profile_sync') &&
-            senderId != currentUserId) {
-          final isProfileOnly =
-              category == 'profile_sync' || decrypted['profile_only'] == true;
-
-          // Capture the newest encrypted profile/avatar/mood metadata from partner
-          newestPartnerNickname ??= decrypted['nickname'] as String?;
-          newestPartnerEmoji ??= decrypted['avatar_emoji'] as String?;
-          newestPartnerDeviceModel ??= decrypted['device_model'] as String?;
-          final rawKey = decrypted['avatar_key'] as String?;
-          if (newestPartnerAvatarKey == null &&
-              rawKey != null &&
-              kDefaultAvatarKeys.contains(rawKey)) {
-            newestPartnerAvatarKey = rawKey;
-          }
-          final rawMood = decrypted['mood_id'] as String?;
-          if (newestPartnerMoodId == null &&
-              rawMood != null &&
-              kMoodIds.contains(rawMood)) {
-            newestPartnerMoodId = rawMood;
-          }
-          final rawAnniv = decrypted['anniversary_date'] as String?;
-          if (newestAnniversaryDate == null &&
-              rawAnniv != null &&
-              rawAnniv.isNotEmpty) {
-            final parsedAnniv = DateTime.tryParse(rawAnniv);
-            if (parsedAnniv != null) {
-              newestAnniversaryDate = DateTime(
-                parsedAnniv.year,
-                parsedAnniv.month,
-                parsedAnniv.day,
-              );
-            }
-          }
-          if (!avatarStateResolved) {
-            if (decrypted['avatar_image_cleared'] == true) {
-              avatarExplicitlyCleared = true;
-              avatarStateResolved = true;
-            } else {
-              final rawImg = decrypted['avatar_image_b64'] as String?;
-              if (rawImg != null && rawImg.isNotEmpty) {
-                newestPartnerAvatarB64 = rawImg;
-                avatarStateResolved = true;
-              }
-            }
-          }
-
-          if (!isProfileOnly && latestLoc == null) {
-            latestLoc = PartnerLiveState.fromJson(decrypted);
-          }
-        } else if (category == 'chat' ||
+        if (category == 'chat' ||
             category == 'auto_report' ||
             category == 'sensitive' ||
             category == 'plugin_ext') {
@@ -1049,15 +1749,15 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
 
     // Merge newest encrypted avatar photo / profile / mood fields onto latestLoc
     if (latestLoc != null) {
-      latestLoc = latestLoc.copyWith(
-        nickname: newestPartnerNickname ?? latestLoc.nickname,
-        avatarEmoji: newestPartnerEmoji ?? latestLoc.avatarEmoji,
-        avatarKey: newestPartnerAvatarKey ?? latestLoc.avatarKey,
+      latestLoc = latestLoc!.copyWith(
+        nickname: newestPartnerNickname ?? latestLoc!.nickname,
+        avatarEmoji: newestPartnerEmoji ?? latestLoc!.avatarEmoji,
+        avatarKey: newestPartnerAvatarKey ?? latestLoc!.avatarKey,
         avatarImageB64: avatarExplicitlyCleared
             ? null
-            : (newestPartnerAvatarB64 ?? latestLoc.avatarImageB64),
+            : (newestPartnerAvatarB64 ?? latestLoc!.avatarImageB64),
         clearAvatarImage: avatarExplicitlyCleared,
-        moodId: newestPartnerMoodId ?? latestLoc.moodId,
+        moodId: newestPartnerMoodId ?? latestLoc!.moodId,
       );
     }
 
@@ -1119,15 +1819,16 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
         try {
           final dayKey = row['day_key'] as String;
           final env = EncryptedEnvelope.fromJson(row);
-          final aad = utf8.encode('$_coupleId:snapshot:$dayKey');
-          final decrypted = await _e2ee.decryptJson(
+          final decrypted = await _e2ee.decryptSnapshotJson(
             envelope: env,
             secretKey: key,
-            aad: aad,
+            coupleId: _coupleId,
+            userId: userId,
+            dayKey: dayKey,
           );
           snapshots[dayKey] = DailyPhoneReport.fromJson(decrypted);
         } catch (_) {
-          // Skip malformed single-day row without discarding other days.
+          // Skip malformed or tampered single-day row without discarding other days.
         }
       }
     } catch (_) {}
@@ -1140,26 +1841,28 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
     required Map<String, dynamic> payload,
   }) async {
     final key = _coupleKey;
-    if (key == null || _coupleId.isEmpty) return null;
+    final uid = currentUserId;
+    if (key == null || _coupleId.isEmpty || uid.isEmpty) return null;
 
-    // Map `profile_sync` into allowed DB category `location_live` with
-    // `profile_only: true` inside the encrypted payload so Postgres's category
-    // CHECK constraint always accepts it while keeping photos strictly E2EE.
-    final wireCategory =
-        category == 'profile_sync' ? 'location_live' : category;
     final wirePayload = category == 'profile_sync'
         ? {...payload, 'profile_only': true}
         : payload;
 
-    final aad = utf8.encode('$_coupleId:$wireCategory');
+    final aad = _e2ee.buildEventAad(
+      _coupleId,
+      category,
+      uid,
+      schemaVer: E2eeService.currentSchemaVersion,
+    );
     final envelope = await _e2ee.encryptJson(
       payload: wirePayload,
       secretKey: key,
       aad: aad,
+      schemaVer: E2eeService.currentSchemaVersion,
     );
     _lastSentEnvelope = envelope;
     return PreparedEncryptedEvent(
-      wireCategory: wireCategory,
+      wireCategory: category,
       envelope: envelope,
     );
   }
@@ -1172,10 +1875,36 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
     if (_coupleId.isEmpty) return;
     _lastSentEnvelope = envelope;
 
+    final isLiveCategory =
+        wireCategory == 'location_live' || wireCategory == 'profile_sync';
+
+    if (isLiveCategory && !_liveStateTableUnavailable) {
+      try {
+        await client.from('encrypted_live_state').upsert({
+          'couple_id': _coupleId,
+          'user_id': currentUserId,
+          'category': wireCategory,
+          'ciphertext_b64': envelope.ciphertextB64,
+          'nonce_b64': envelope.nonceB64,
+          'mac_b64': envelope.macB64,
+          'schema_ver': envelope.schemaVer,
+        });
+        return;
+      } catch (e) {
+        if (!_isMissingLiveStateTableError(e)) {
+          rethrow;
+        }
+        _liveStateTableUnavailable = true;
+      }
+    }
+
+    // Legacy `encrypted_events` CHECK constraint maps `profile_sync` -> `location_live`.
+    final fallbackCategory =
+        wireCategory == 'profile_sync' ? 'location_live' : wireCategory;
     await client.from('encrypted_events').insert({
       'couple_id': _coupleId,
       'sender_id': currentUserId,
-      'category': wireCategory,
+      'category': fallbackCategory,
       'ciphertext_b64': envelope.ciphertextB64,
       'nonce_b64': envelope.nonceB64,
       'mac_b64': envelope.macB64,
@@ -1205,13 +1934,20 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
     required Map<String, dynamic> reportJson,
   }) async {
     final key = _coupleKey;
-    if (key == null || _coupleId.isEmpty) return null;
+    final uid = currentUserId;
+    if (key == null || _coupleId.isEmpty || uid.isEmpty) return null;
 
-    final aad = utf8.encode('$_coupleId:snapshot:$dayKey');
+    final aad = _e2ee.buildSnapshotAad(
+      _coupleId,
+      uid,
+      dayKey,
+      schemaVer: E2eeService.currentSchemaVersion,
+    );
     final envelope = await _e2ee.encryptJson(
       payload: reportJson,
       secretKey: key,
       aad: aad,
+      schemaVer: E2eeService.currentSchemaVersion,
     );
     _lastSentEnvelope = envelope;
     return envelope;
@@ -1268,33 +2004,78 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
     );
   }
 
-  @override
-  Future<void> dissolveAndWipe() async {
-    if (_coupleId.isNotEmpty) {
-      await client.rpc(
-        'dissolve_couple_and_wipe',
-        params: {'p_couple_id': _coupleId},
-      );
-    }
-    _pendingPairPollTimer?.cancel();
-    await _channel?.unsubscribe();
-    await _pendingCoupleChannel?.unsubscribe();
+  Future<void> _clearLocalCoupleSession({
+    required String coupleIdToClear,
+    required bool emitDissolved,
+  }) async {
+    await _cleanupPendingPairingWatchers();
+    final activeCh = _channel;
+    _channel = null;
+    await _removeChannelSafely(activeCh);
     _setRealtimeConnected(false);
+
     _coupleKey = null;
+    _pendingCandidateKey = null;
+    _pendingObservedPartnerPub = null;
     _coupleId = '';
     _partnerUserId = '';
+    _fingerprint = '';
+    _extendedFingerprint = '';
+    _hasPartnerKeyMismatch = false;
+    _lastSentEnvelope = null;
+
+    if (coupleIdToClear.isNotEmpty) {
+      try {
+        await _keyStore.clearPinnedPartnerPublicKey(coupleIdToClear);
+      } catch (_) {}
+      if (emitDissolved) {
+        _emitCoupleStatus(
+          CoupleStatusChange(
+            coupleId: coupleIdToClear,
+            status: CoupleLifecycleStatus.dissolved,
+            updatedAt: DateTime.now(),
+          ),
+        );
+      }
+    }
+  }
+
+  @override
+  Future<void> dissolveAndWipe() async {
+    final targetCoupleId = _coupleId;
+    try {
+      if (targetCoupleId.isNotEmpty) {
+        await client.rpc(
+          'dissolve_couple_and_wipe',
+          params: {'p_couple_id': targetCoupleId},
+        );
+      }
+    } catch (_) {
+      // Even when offline or remote RPC fails, always wipe local session state.
+    } finally {
+      await _clearLocalCoupleSession(
+        coupleIdToClear: targetCoupleId,
+        emitDissolved: targetCoupleId.isNotEmpty,
+      );
+    }
   }
 
   @override
   Future<void> dispose() async {
-    _pendingPairPollTimer?.cancel();
-    await _channel?.unsubscribe();
-    await _pendingCoupleChannel?.unsubscribe();
+    _disposed = true;
+    await _authSub?.cancel();
+    _authSub = null;
+    await _cleanupPendingPairingWatchers();
+    final activeCh = _channel;
+    _channel = null;
+    await _removeChannelSafely(activeCh);
     _realtimeConnected = false;
     await _eventCtrl.close();
     await _typingCtrl.close();
     await _pairingCtrl.close();
     await _pingCtrl.close();
     await _connCtrl.close();
+    await _coupleStatusCtrl.close();
+    await _securityWarningCtrl.close();
   }
 }

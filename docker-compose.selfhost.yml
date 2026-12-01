@@ -11,7 +11,9 @@
 #   cp .env.example .env   # 修改 POSTGRES_PASSWORD / JWT_SECRET / ANON_KEY
 #   docker compose up -d
 #
-# 下方提供一个最简本地 PostgreSQL 验证栈（可用于本地验证 SQL 迁移与 RLS 策略）：
+# 下方提供一个开箱可用的最简本地 PostgreSQL 验证栈（先注入 auth / role /
+# supabase_realtime 占位脚本 0000_dev_auth_stub.sql，再依次执行 0001–0003 迁移，
+# 可用于本地完整验证 SQL 迁移、约束、RPC 与 RLS 策略）：
 
 services:
   postgres:
@@ -26,7 +28,10 @@ services:
       - "54322:5432"
     volumes:
       - lvleme_pgdata:/var/lib/postgresql/data
-      - ./supabase/migrations:/docker-entrypoint-initdb.d:ro
+      - ./supabase/dev_init_auth_stub.sql:/docker-entrypoint-initdb.d/0000_dev_auth_stub.sql:ro
+      - ./supabase/migrations/0001_init_schema.sql:/docker-entrypoint-initdb.d/0001_init_schema.sql:ro
+      - ./supabase/migrations/0002_rls_and_ttl.sql:/docker-entrypoint-initdb.d/0002_rls_and_ttl.sql:ro
+      - ./supabase/migrations/0003_security_hardening_and_live_state.sql:/docker-entrypoint-initdb.d/0003_security_hardening_and_live_state.sql:ro
 
 volumes:
   lvleme_pgdata:

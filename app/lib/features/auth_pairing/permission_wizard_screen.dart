@@ -129,7 +129,7 @@ class _PermissionWizardScreenState extends ConsumerState<PermissionWizardScreen>
           icon: Icons.directions_walk_rounded,
           tintBg: adaptive.limeTint,
           tintFg: adaptive.limeText,
-          granted: health.batteryOptimizationIgnored,
+          granted: health.activityRecognition,
           onRequest: () => _requestSingle('activityRecognition'),
         )
       else ...[

@@ -15,6 +15,7 @@ import '../../core/theme/lv_illustrations.dart';
 import '../../core/theme/lv_theme.dart';
 import '../auth_pairing/pairing_screen.dart';
 import '../auth_pairing/permission_wizard_screen.dart';
+import '../settings/advanced_security_screen.dart';
 import 'map_provider_adapter.dart';
 
 /// Formats a warm, human-readable freshness subtitle for a partner GPS fix
@@ -106,6 +107,13 @@ class _LiveMapScreenState extends ConsumerState<LiveMapScreen>
     _cameraAnimController?.stop();
     _cameraAnimController?.dispose();
     _cameraAnimController = null;
+
+    if (!TickerMode.valuesOf(context).enabled) {
+      try {
+        _mapController.move(dest, clampedZoom);
+      } catch (_) {}
+      return;
+    }
 
     final latTween = Tween<double>(
       begin: startCenter.latitude,
@@ -354,8 +362,12 @@ class _LiveMapScreenState extends ConsumerState<LiveMapScreen>
       await ref.read(lvAppProvider.notifier).refreshMyTelemetryNow();
       if (!mounted) return;
       final latest = ref.read(lvAppProvider);
-      _recenterTo(latest.myState.point, latest.session.mapEngine);
-      ScaffoldMessenger.of(context).showSnackBar(
+      if (latest.hasMyRealLocation || latest.session.isDemoMode) {
+        _recenterTo(latest.myState.point, latest.session.mapEngine);
+      }
+      final messenger = ScaffoldMessenger.of(context);
+      messenger.hideCurrentSnackBar();
+      messenger.showSnackBar(
         SnackBar(
           content: Text(
             latest.hasMyRealLocation
@@ -982,11 +994,18 @@ class _LiveMapScreenState extends ConsumerState<LiveMapScreen>
             .clamp(math.max(initialSize + 0.14, 0.60), 0.78)
             .toDouble();
 
-        // Sync initial height smoothly without triggering any setState().
+        // Sync initial height after the current frame so notifying
+        // ValueListenableBuilder listeners never triggers markNeedsBuild during build.
         final double defaultPx = initialSize * maxHeight;
         if (!_hasUserDraggedSheet &&
             (_sheetHeightPxNotifier.value - defaultPx).abs() > 1.0) {
-          _sheetHeightPxNotifier.value = defaultPx;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted &&
+                !_hasUserDraggedSheet &&
+                (_sheetHeightPxNotifier.value - defaultPx).abs() > 1.0) {
+              _sheetHeightPxNotifier.value = defaultPx;
+            }
+          });
         }
 
         return Stack(
@@ -1067,6 +1086,23 @@ class _LiveMapScreenState extends ConsumerState<LiveMapScreen>
                                   child: Row(
                                     mainAxisSize: MainAxisSize.min,
                                     children: [
+                                      _DemoActionPill(
+                                        key: const ValueKey(
+                                          'demo-connect-cloud-pill',
+                                        ),
+                                        icon: Icons.cloud_done_outlined,
+                                        label: '连接云端双人配对',
+                                        backgroundColor: adaptive.limeTint,
+                                        foregroundColor: adaptive.limeText,
+                                        iconColor: adaptive.limeText,
+                                        onTap: () => Navigator.of(context).push(
+                                          MaterialPageRoute(
+                                            builder: (_) =>
+                                                const AdvancedSecurityScreen(),
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 5),
                                       _DemoActionPill(
                                         icon: Icons.play_arrow_rounded,
                                         label: '模拟对方移动/报备',
@@ -1438,6 +1474,8 @@ class _LiveMapTopBar extends ConsumerWidget {
         (s) => (
           isSolo: s.session.isSoloMode,
           isDemo: s.session.isDemoMode,
+          status: s.session.status,
+          pausedUntil: s.session.pausedUntil,
           hasMyReal: s.hasMyRealLocation,
           hasPartnerLoc: s.hasReceivedPartnerLocation,
           myAvatarKey: s.myState.avatarKey,
@@ -1449,13 +1487,25 @@ class _LiveMapTopBar extends ConsumerWidget {
       ),
     );
 
+    final isPaused = !snap.isSolo && snap.status == PairingStatus.paused;
+    final pausedUntilLocal = snap.pausedUntil?.toLocal();
+    final pausedUntilClock = pausedUntilLocal == null
+        ? null
+        : '${pausedUntilLocal.hour.toString().padLeft(2, '0')}:${pausedUntilLocal.minute.toString().padLeft(2, '0')}';
+
     final isPartnerReady = !snap.isSolo && (snap.isDemo || snap.hasPartnerLoc);
-    final topStatusLabel = snap.isSolo
-        ? '个人守护'
-        : (snap.isDemo ? '演示体验' : (isPartnerReady ? '已守护' : '等待同步'));
-    final liveDotColor = snap.isSolo
-        ? (snap.hasMyReal ? LvColors.limeBright : LvColors.warningAmber)
-        : (isPartnerReady ? LvColors.limeBright : LvColors.warningAmber);
+    final topStatusLabel = isPaused
+        ? (pausedUntilClock != null
+            ? '已暂停共享（至 $pausedUntilClock）'
+            : '已暂停共享')
+        : (snap.isSolo
+            ? '个人守护'
+            : (snap.isDemo ? '演示体验' : (isPartnerReady ? '已守护' : '等待同步')));
+    final liveDotColor = isPaused
+        ? LvColors.coral
+        : (snap.isSolo
+            ? (snap.hasMyReal ? LvColors.limeBright : LvColors.warningAmber)
+            : (isPartnerReady ? LvColors.limeBright : LvColors.warningAmber));
 
     return Row(
       children: [
@@ -1463,14 +1513,18 @@ class _LiveMapTopBar extends ConsumerWidget {
           child: Align(
             alignment: Alignment.centerLeft,
             child: GestureDetector(
-              onTap: onTapStatus,
+              key: isPaused ? const ValueKey('map-paused-status-pill') : null,
+              onTap: isPaused ? onTapSettings : onTapStatus,
               child: Container(
                 padding: const EdgeInsets.fromLTRB(6, 5, 12, 5),
                 decoration: BoxDecoration(
-                  color: adaptive.card,
+                  color: isPaused ? adaptive.coralSoft : adaptive.card,
                   borderRadius: BorderRadius.circular(999),
                   border: Border.all(
-                    color: adaptive.hairline,
+                    color: isPaused
+                        ? LvColors.coral
+                            .withValues(alpha: adaptive.isDark ? 0.50 : 0.40)
+                        : adaptive.hairline,
                     width: 1,
                   ),
                   boxShadow: [
@@ -1523,7 +1577,9 @@ class _LiveMapTopBar extends ConsumerWidget {
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
-                          color: adaptive.textPrimary,
+                          color: isPaused
+                              ? adaptive.coralText
+                              : adaptive.textPrimary,
                           fontSize: 13,
                           fontWeight: FontWeight.w700,
                         ),
@@ -1531,10 +1587,12 @@ class _LiveMapTopBar extends ConsumerWidget {
                     ),
                     const SizedBox(width: 5),
                     Icon(
-                      snap.isSolo
-                          ? Icons.shield_rounded
-                          : Icons.verified_user_rounded,
-                      color: adaptive.limeText,
+                      isPaused
+                          ? Icons.pause_circle_rounded
+                          : (snap.isSolo
+                              ? Icons.shield_rounded
+                              : Icons.verified_user_rounded),
+                      color: isPaused ? adaptive.coralText : adaptive.limeText,
                       size: 15,
                     ),
                   ],
@@ -1767,6 +1825,7 @@ class _LiveMapSheetBody extends ConsumerWidget {
         (s) => (
           isSolo: s.session.isSoloMode,
           isDemo: s.session.isDemoMode,
+          status: s.session.status,
           mapEngine: s.session.mapEngine,
           safetyFingerprint: s.session.safetyFingerprint,
           daysTogether: s.daysTogether,
@@ -1779,6 +1838,7 @@ class _LiveMapSheetBody extends ConsumerWidget {
     );
     final distanceMeters = ref.watch(partnerDistanceMetersProvider);
 
+    final isPaused = !snap.isSolo && snap.status == PairingStatus.paused;
     final isPartnerReady =
         !snap.isSolo && (snap.isDemo || snap.hasReceivedPartnerLocation);
     final showMyPin = snap.isSolo || snap.isDemo || snap.hasMyRealLocation;
@@ -1830,9 +1890,12 @@ class _LiveMapSheetBody extends ConsumerWidget {
             _DistanceBannerCard(
               distanceText: formattedDistance,
               isTogether: isTogether,
-              statusLabel: snap.isDemo
-                  ? '在一起守护中'
-                  : (isPartnerReady ? '在一起守护中' : '等待同步'),
+              isPaused: isPaused,
+              statusLabel: isPaused
+                  ? '已暂停共享'
+                  : (snap.isDemo
+                      ? '在一起守护中'
+                      : (isPartnerReady ? '在一起守护中' : '等待同步')),
               daysTogether: snap.daysTogether,
               onTap: onOpenSafetySheet,
             ),
@@ -1853,7 +1916,9 @@ class _LiveMapSheetBody extends ConsumerWidget {
                   builder: (_) => const PermissionWizardScreen(),
                 ),
               ),
-              onFocusPin: () => onRecenter(snap.myState.point, snap.mapEngine),
+              onFocusPin: snap.hasMyRealLocation || snap.isDemo
+                  ? () => onRecenter(snap.myState.point, snap.mapEngine)
+                  : onRefreshMyLocation,
             )
           else if (isPartnerReady)
             _PartnerStatusCard(
@@ -2281,7 +2346,9 @@ class _SoloMyStatusCard extends StatelessWidget {
                         : Icons.battery_std_rounded,
                     iconColor: myState.batteryPct > 0 && myState.batteryPct <= 20
                         ? adaptive.dangerText
-                        : adaptive.limeText,
+                        : (myState.batteryPct > 0
+                            ? adaptive.limeText
+                            : adaptive.textMuted),
                     text: myState.batteryPct > 0
                         ? '${myState.batteryPct}%'
                         : '--%',
@@ -2346,12 +2413,14 @@ class _DistanceBannerCard extends StatelessWidget {
     required this.statusLabel,
     required this.onTap,
     this.isTogether = false,
+    this.isPaused = false,
     this.daysTogether,
   });
 
   final String distanceText;
   final String statusLabel;
   final bool isTogether;
+  final bool isPaused;
   final int? daysTogether;
   final VoidCallback onTap;
 
@@ -2499,11 +2568,13 @@ class _DistanceBannerCard extends StatelessWidget {
                     width: 6,
                     height: 6,
                     decoration: BoxDecoration(
-                      color: isTogether
+                      color: isPaused
                           ? LvColors.coral
-                          : (adaptive.isDark
-                              ? LvColors.limePrimary
-                              : LvColors.limeDeep),
+                          : (isTogether
+                              ? LvColors.coral
+                              : (adaptive.isDark
+                                  ? LvColors.limePrimary
+                                  : LvColors.limeDeep)),
                       shape: BoxShape.circle,
                     ),
                   ),
@@ -2513,7 +2584,9 @@ class _DistanceBannerCard extends StatelessWidget {
                     style: TextStyle(
                       fontSize: 11,
                       fontWeight: FontWeight.w600,
-                      color: adaptive.textPrimary,
+                      color: isPaused
+                          ? adaptive.coralText
+                          : adaptive.textPrimary,
                     ),
                   ),
                 ],
@@ -2697,10 +2770,15 @@ class _PartnerStatusCard extends StatelessWidget {
                     icon: partner.isCharging
                         ? Icons.battery_charging_full_rounded
                         : Icons.battery_std_rounded,
-                    iconColor: partner.batteryPct <= 20
-                        ? adaptive.dangerText
-                        : adaptive.limeText,
-                    text: '${partner.batteryPct}%',
+                    iconColor:
+                        partner.batteryPct > 0 && partner.batteryPct <= 20
+                            ? adaptive.dangerText
+                            : (partner.batteryPct > 0
+                                ? adaptive.limeText
+                                : adaptive.textMuted),
+                    text: partner.batteryPct > 0
+                        ? '${partner.batteryPct}%'
+                        : '--%',
                   ),
                 ),
               ],

@@ -529,7 +529,7 @@ class _LvMapCanvasState extends State<LvMapCanvas> {
                       Marker(
                         point: adapter.toDisplayLatLng(callout.pointWgs),
                         width: 152,
-                        height: 54,
+                        height: 70,
                         alignment: Alignment.topCenter,
                         child: _MapPlaceCalloutBubble(callout: callout),
                       ),
@@ -657,108 +657,117 @@ class _MapPlaceCalloutBubble extends StatelessWidget {
             ? adaptive.hairline
             : LvColors.charcoal.withValues(alpha: 0.12));
 
-    return Semantics(
-      button: callout.onTap != null,
-      label: callout.subtitle != null && callout.subtitle!.isNotEmpty
-          ? '${callout.label}，停留${callout.subtitle}'
-          : callout.label,
-      child: GestureDetector(
-        onTap: callout.onTap,
-        behavior: HitTestBehavior.opaque,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          mainAxisAlignment: MainAxisAlignment.end,
-          children: [
-            Container(
-              constraints: const BoxConstraints(maxWidth: 146),
-              padding: const EdgeInsets.fromLTRB(5, 4, 10, 4),
-              decoration: BoxDecoration(
-                color: fillColor,
-                borderRadius: BorderRadius.circular(999),
-                border: Border.all(
-                  color: borderColor,
-                  width: callout.isHighlighted ? 1.5 : 1.0,
-                ),
-                boxShadow: [
-                  BoxShadow(
-                    color: (adaptive.isDark ? Colors.black : LvColors.charcoal)
-                        .withValues(
-                      alpha: callout.isHighlighted
-                          ? (adaptive.isDark ? 0.36 : 0.12)
-                          : (adaptive.isDark ? 0.28 : 0.07),
+    return MediaQuery.withClampedTextScaling(
+      maxScaleFactor: 1.15,
+      child: Semantics(
+        button: callout.onTap != null,
+        label: callout.subtitle != null && callout.subtitle!.isNotEmpty
+            ? '${callout.label}，停留${callout.subtitle}'
+            : callout.label,
+        child: GestureDetector(
+          onTap: callout.onTap,
+          behavior: HitTestBehavior.opaque,
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            alignment: Alignment.bottomCenter,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                Container(
+                  constraints: const BoxConstraints(maxWidth: 146),
+                  padding: const EdgeInsets.fromLTRB(5, 4, 10, 4),
+                  decoration: BoxDecoration(
+                    color: fillColor,
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(
+                      color: borderColor,
+                      width: callout.isHighlighted ? 1.5 : 1.0,
                     ),
-                    blurRadius: 6,
-                    offset: const Offset(0, 2),
-                  ),
-                ],
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  LvPlaceCategoryIcon(category: callout.category, size: 22),
-                  const SizedBox(width: 6),
-                  Flexible(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          callout.label,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w700,
-                            color: adaptive.textPrimary,
-                            height: 1.15,
-                          ),
+                    boxShadow: [
+                      BoxShadow(
+                        color:
+                            (adaptive.isDark ? Colors.black : LvColors.charcoal)
+                                .withValues(
+                          alpha: callout.isHighlighted
+                              ? (adaptive.isDark ? 0.36 : 0.12)
+                              : (adaptive.isDark ? 0.28 : 0.07),
                         ),
-                        if (callout.subtitle != null &&
-                            callout.subtitle!.isNotEmpty)
-                          Text(
-                            callout.subtitle!,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 9.5,
-                              fontWeight: FontWeight.w500,
-                              color: adaptive.textSecondary,
-                              height: 1.15,
+                        blurRadius: 6,
+                        offset: const Offset(0, 2),
+                      ),
+                    ],
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      LvPlaceCategoryIcon(category: callout.category, size: 22),
+                      const SizedBox(width: 6),
+                      Flexible(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              callout.label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w700,
+                                color: adaptive.textPrimary,
+                                height: 1.15,
+                              ),
                             ),
-                          ),
-                      ],
-                    ),
+                            if (callout.subtitle != null &&
+                                callout.subtitle!.isNotEmpty)
+                              Text(
+                                callout.subtitle!,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 9.5,
+                                  fontWeight: FontWeight.w500,
+                                  color: adaptive.textSecondary,
+                                  height: 1.15,
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ],
                   ),
-                ],
-              ),
-            ),
-            // Crisp downward pointer tip & anchor dot resting on the route
-            CustomPaint(
-              size: const Size(12, 6),
-              painter: _PinTailPainter(
-                fillColor: fillColor,
-                strokeColor: borderColor,
-              ),
-            ),
-            Container(
-              width: 8,
-              height: 8,
-              decoration: BoxDecoration(
-                color: callout.isHighlighted ? highlightAccent : LvColors.coral,
-                shape: BoxShape.circle,
-                border: Border.all(
-                  color: adaptive.isDark ? LvColors.darkCard : Colors.white,
-                  width: 1.8,
                 ),
-                boxShadow: [
-                  BoxShadow(
-                    color: LvColors.charcoal.withValues(alpha: 0.2),
-                    blurRadius: 4,
+                // Crisp downward pointer tip & anchor dot resting on the route
+                CustomPaint(
+                  size: const Size(12, 6),
+                  painter: _PinTailPainter(
+                    fillColor: fillColor,
+                    strokeColor: borderColor,
                   ),
-                ],
-              ),
+                ),
+                Container(
+                  width: 8,
+                  height: 8,
+                  decoration: BoxDecoration(
+                    color:
+                        callout.isHighlighted ? highlightAccent : LvColors.coral,
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                      color: adaptive.isDark ? LvColors.darkCard : Colors.white,
+                      width: 1.8,
+                    ),
+                    boxShadow: [
+                      BoxShadow(
+                        color: LvColors.charcoal.withValues(alpha: 0.2),
+                        blurRadius: 4,
+                      ),
+                    ],
+                  ),
+                ),
+              ],
             ),
-          ],
+          ),
         ),
       ),
     );

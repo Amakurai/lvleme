@@ -100,6 +100,7 @@ class _PhoneReportScreenState extends ConsumerState<PhoneReportScreen> {
           partnerAvatarKey: s.partnerState.avatarKey,
           partnerAvatarB64: s.partnerState.avatarImageB64,
           partnerMoodId: s.partnerState.moodId,
+          partnerDeviceModel: s.partnerState.deviceModel,
         ),
       ),
     );
@@ -148,6 +149,10 @@ class _PhoneReportScreenState extends ConsumerState<PhoneReportScreen> {
         viewingPartner ? peopleSnap.partnerAvatarB64 : peopleSnap.myAvatarB64;
     final activeMoodId =
         viewingPartner ? peopleSnap.partnerMoodId : peopleSnap.myMoodId;
+    final partnerModelLower = peopleSnap.partnerDeviceModel.toLowerCase();
+    final isPartnerIosDevice = partnerModelLower.contains('iphone') ||
+        partnerModelLower.contains('ipad') ||
+        partnerModelLower.contains('ios');
 
     final waitingForCloudReport = viewingPartner &&
         !sessionSnap.isDemoMode &&
@@ -334,9 +339,9 @@ class _PhoneReportScreenState extends ConsumerState<PhoneReportScreen> {
             child: RefreshIndicator(
               color: LvColors.charcoal,
               backgroundColor: LvColors.limePrimary,
-              onRefresh: () => sessionSnap.isSolo
-                  ? ref.read(lvAppProvider.notifier).refreshMyTelemetryNow()
-                  : ref.read(lvAppProvider.notifier).refreshPartnerSnapshots(),
+              onRefresh: () => viewingPartner
+                  ? ref.read(lvAppProvider.notifier).refreshPartnerSnapshots()
+                  : ref.read(lvAppProvider.notifier).refreshMyTelemetryNow(),
               child: waitingForCloudReport
                   ? _WaitingPartnerReportEmptyState(
                       partnerName: peopleSnap.partnerNickname,
@@ -953,11 +958,14 @@ class _PhoneReportScreenState extends ConsumerState<PhoneReportScreen> {
                                       ),
                                       const SizedBox(width: 8),
                                       Text(
-                                        isIos &&
-                                                !viewingPartner &&
-                                                report.appUsages.isEmpty
-                                            ? 'iOS 隐私沙盒'
-                                            : '本机系统统计',
+                                        viewingPartner
+                                            ? (isPartnerIosDevice &&
+                                                    report.appUsages.isEmpty
+                                                ? '对方为 iOS 设备'
+                                                : '对方设备统计')
+                                            : (isIos && report.appUsages.isEmpty
+                                                ? 'iOS 隐私沙盒'
+                                                : '本机系统统计'),
                                         style: TextStyle(
                                           fontSize: 11,
                                           fontWeight: FontWeight.w600,
@@ -975,8 +983,10 @@ class _PhoneReportScreenState extends ConsumerState<PhoneReportScreen> {
                                               vertical: 6,
                                             ),
                                             child: Text(
-                                              isIos
-                                                  ? 'iOS 系统沙盒限制不开放跨应用时长，已为你保留网络、足迹与步态守护。'
+                                              viewingPartner
+                                                  ? (isPartnerIosDevice
+                                                      ? '对方当前使用 ${peopleSnap.partnerDeviceModel}（iOS 设备受系统沙盒限制不开放跨应用统计，已保留网络、足迹与步态守护）。'
+                                                      : '对方设备暂未同步应用时长明细：iOS 设备受系统沙盒限制不开放跨应用统计，Android 设备需在权限体检中开启使用统计权限。')
                                                   : '$dateTitleLabel还没有采集到应用时长明细，开启「屏幕与 App 使用时长」权限后即可看到分布。',
                                               style: TextStyle(
                                                 fontSize: 12.5,

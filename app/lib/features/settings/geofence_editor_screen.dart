@@ -66,6 +66,9 @@ class _GeofenceEditorScreenState extends ConsumerState<GeofenceEditorScreen> {
 
   Timer? _geocodeDebounceTimer;
   DateTime? _lastManualGeocodeAt;
+  int _geocodeSeq = 0;
+  bool _hasPendingGeocode = false;
+  bool _pendingGeocodeSilent = true;
   int _recentTileErrors = 0;
   DateTime? _tileErrorWindowStart;
 
@@ -128,6 +131,9 @@ class _GeofenceEditorScreenState extends ConsumerState<GeofenceEditorScreen> {
     // FlutterMap, TileLayer, or the bottom editor form!
     _centerWgsNotifier.value = nextWgs;
     if (hasGesture) {
+      _geocodeSeq += 1;
+      _hasPendingGeocode = false;
+      _pendingGeocodeSilent = true;
       if (_resolvedAddressNotifier.value != null) {
         _resolvedAddressNotifier.value = null;
       }
@@ -185,14 +191,19 @@ class _GeofenceEditorScreenState extends ConsumerState<GeofenceEditorScreen> {
     try {
       _mapController.move(displayLatLng, 16.0);
     } catch (_) {}
+    _geocodeSeq += 1;
+    _hasPendingGeocode = false;
+    _pendingGeocodeSilent = true;
     _centerWgsNotifier.value = targetWgs;
     _resolvedAddressNotifier.value = null;
     _scheduleAutoReverseGeocode();
   }
 
-  Future<void> _resolveStreetAddress({bool silent = false}) async {
-    if (_isGeocodingNotifier.value) return;
-    if (!silent) {
+  Future<void> _resolveStreetAddress({
+    bool silent = false,
+    bool fromPending = false,
+  }) async {
+    if (!silent && !fromPending) {
       final now = DateTime.now();
       if (_lastManualGeocodeAt != null &&
           now.difference(_lastManualGeocodeAt!) <
@@ -202,21 +213,40 @@ class _GeofenceEditorScreenState extends ConsumerState<GeofenceEditorScreen> {
       _lastManualGeocodeAt = now;
     }
 
+    if (_isGeocodingNotifier.value) {
+      _hasPendingGeocode = true;
+      if (!silent) {
+        _pendingGeocodeSilent = false;
+      }
+      return;
+    }
+
+    final seq = ++_geocodeSeq;
+    _hasPendingGeocode = false;
+    _pendingGeocodeSilent = true;
     final targetWgs = _centerWgsNotifier.value;
     _isGeocodingNotifier.value = true;
     try {
       final resolved = await ref.read(lvAppProvider.notifier).reverseGeocode(
             targetWgs,
-            waitForRateLimit: !silent,
+            waitForRateLimit: true,
           );
       if (!mounted) return;
 
-      // Discard stale responses if the user panned away while geocoding ran.
-      if (CoordConverter.haversineMeters(
+      // Discard stale responses if a newer pan/pick superseded this request
+      // or the crosshair moved away while geocoding was in flight.
+      final movedAway = CoordConverter.haversineMeters(
             targetWgs,
             _centerWgsNotifier.value,
           ) >
-          35) {
+          35;
+      if (seq != _geocodeSeq || movedAway) {
+        if (!_hasPendingGeocode &&
+            !(_geocodeDebounceTimer?.isActive ?? false) &&
+            _resolvedAddressNotifier.value == null) {
+          _hasPendingGeocode = true;
+          _pendingGeocodeSilent = _pendingGeocodeSilent && silent;
+        }
         return;
       }
 
@@ -241,6 +271,17 @@ class _GeofenceEditorScreenState extends ConsumerState<GeofenceEditorScreen> {
     } finally {
       if (mounted) {
         _isGeocodingNotifier.value = false;
+        if (_hasPendingGeocode && !(_geocodeDebounceTimer?.isActive ?? false)) {
+          final nextSilent = _pendingGeocodeSilent;
+          _hasPendingGeocode = false;
+          _pendingGeocodeSilent = true;
+          unawaited(
+            _resolveStreetAddress(
+              silent: nextSilent,
+              fromPending: true,
+            ),
+          );
+        }
       }
     }
   }
@@ -257,6 +298,9 @@ class _GeofenceEditorScreenState extends ConsumerState<GeofenceEditorScreen> {
 
   void _pickFrequentPlace(_FrequentPlacePick pick, MapEngineType engine) {
     _geocodeDebounceTimer?.cancel();
+    _geocodeSeq += 1;
+    _hasPendingGeocode = false;
+    _pendingGeocodeSilent = true;
     final adapter = MapProviderAdapter.forEngine(engine);
     try {
       _mapController.move(adapter.toDisplayLatLng(pick.pointWgs), 16.0);

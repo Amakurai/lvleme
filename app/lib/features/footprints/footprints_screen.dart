@@ -166,6 +166,22 @@ class _FootprintsScreenState extends ConsumerState<FootprintsScreen>
     _playbackInterpCtrl.forward(from: 0.0);
   }
 
+  void _cancelCameraAnimation() {
+    _cameraAnimController?.stop();
+    _cameraAnimController?.dispose();
+    _cameraAnimController = null;
+  }
+
+  void _pausePlaybackIfPlaying() {
+    if (!_isPlaying) return;
+    _playbackInterpCtrl.stop();
+    if (mounted) {
+      setState(() => _isPlaying = false);
+    } else {
+      _isPlaying = false;
+    }
+  }
+
   /// Glides the route map camera smoothly to [dest] and [destZoom].
   void _animateMapMove(
     LatLng dest,
@@ -189,9 +205,14 @@ class _FootprintsScreenState extends ConsumerState<FootprintsScreen>
       return;
     }
 
-    _cameraAnimController?.stop();
-    _cameraAnimController?.dispose();
-    _cameraAnimController = null;
+    _cancelCameraAnimation();
+
+    if (!TickerMode.valuesOf(context).enabled) {
+      try {
+        _mapController.move(dest, clampedZoom);
+      } catch (_) {}
+      return;
+    }
 
     final latTween = Tween<double>(
       begin: startCenter.latitude,
@@ -471,20 +492,31 @@ class _FootprintsScreenState extends ConsumerState<FootprintsScreen>
             startIdx;
     final clampedFrac = startFrac.clamp(0.0, 0.99);
 
-    _cameraAnimController?.stop();
+    _cancelCameraAnimation();
     setState(() {
       _isPlaying = true;
       _showPlaybackBar = true;
       _playbackIndex = startIdx;
     });
 
-    final startPoint = snapshot[startIdx].point;
+    final segStart = snapshot[startIdx].point;
+    final segEnd =
+        snapshot[math.min(startIdx + 1, snapshot.length - 1)].point;
+    final resumePoint = GeoPoint(
+      segStart.lat + (segEnd.lat - segStart.lat) * clampedFrac,
+      segStart.lng + (segEnd.lng - segStart.lng) * clampedFrac,
+    );
     _playbackPoseNotifier.value = _PlaybackPose(
-      pointWgs: startPoint,
+      pointWgs: resumePoint,
       index: startIdx,
       progress: startIdx + clampedFrac,
     );
-    _moveCameraTo(startPoint, engine, zoom: 14.3, duration: const Duration(milliseconds: 220));
+    final adapter = MapProviderAdapter.forEngine(engine);
+    try {
+      final currentZoom = _mapController.camera.zoom;
+      final targetZoom = currentZoom < 13.4 ? 14.3 : currentZoom;
+      _mapController.move(adapter.toDisplayLatLng(resumePoint), targetZoom);
+    } catch (_) {}
     _playbackInterpCtrl.duration = _segmentDurationForSpeed(_playbackSpeed);
     _playbackInterpCtrl.forward(from: clampedFrac);
   }
@@ -524,6 +556,14 @@ class _FootprintsScreenState extends ConsumerState<FootprintsScreen>
       progress: clamped,
     );
 
+    _cancelCameraAnimation();
+    final adapter = MapProviderAdapter.forEngine(engine);
+    try {
+      final currentZoom = _mapController.camera.zoom;
+      final targetZoom = currentZoom < 13.4 ? 14.3 : currentZoom;
+      _mapController.move(adapter.toDisplayLatLng(interp), targetZoom);
+    } catch (_) {}
+
     if (_isPlaying) {
       _playbackInterpCtrl.stop();
       if (idx < maxIdx) {
@@ -533,13 +573,6 @@ class _FootprintsScreenState extends ConsumerState<FootprintsScreen>
         setState(() => _isPlaying = false);
       }
     }
-
-    _moveCameraTo(
-      interp,
-      engine,
-      zoom: 14.3,
-      duration: const Duration(milliseconds: 140),
-    );
   }
 
   void _stopPlaybackInternal({bool notifyUi = true}) {
@@ -547,7 +580,7 @@ class _FootprintsScreenState extends ConsumerState<FootprintsScreen>
     _playbackSnapshot = null;
     _playbackIndex = 0;
     _playbackPoseNotifier.value = null;
-    if (notifyUi) {
+    if (notifyUi && mounted) {
       setState(() {
         _isPlaying = false;
         _showPlaybackBar = false;
@@ -690,6 +723,7 @@ class _FootprintsScreenState extends ConsumerState<FootprintsScreen>
           subtitle: seg.duration.inMinutes >= 1 ? seg.formattedDuration : null,
           isHighlighted: _highlightedSegmentIndex == segIdx,
           onTap: () {
+            _pausePlaybackIfPlaying();
             setState(() => _highlightedSegmentIndex = segIdx);
             _moveCameraTo(seg.startPoint, engine, zoom: 14.8);
           },
@@ -702,7 +736,8 @@ class _FootprintsScreenState extends ConsumerState<FootprintsScreen>
 
   @override
   Widget build(BuildContext context) {
-    // Narrow listeners: map engine projection changes & cross-tab focus requests
+    // Narrow listeners: map engine projection changes, cross-tab day/mode
+    // changes & cross-tab focus requests
     ref.listen<MapEngineType>(
       lvAppProvider.select((s) => s.session.mapEngine),
       (previous, next) {
@@ -718,7 +753,44 @@ class _FootprintsScreenState extends ConsumerState<FootprintsScreen>
                 : (viewingPartner
                     ? app.partnerState.point
                     : app.myState.point));
-        _moveCameraTo(target, next, zoom: 13.6);
+        if (_isPlaying) {
+          _cancelCameraAnimation();
+          try {
+            final currentZoom = _mapController.camera.zoom;
+            _mapController.move(
+              MapProviderAdapter.forEngine(next).toDisplayLatLng(target),
+              currentZoom < 13.4 ? 14.2 : currentZoom,
+            );
+          } catch (_) {}
+        } else {
+          _moveCameraTo(target, next, zoom: 13.6);
+        }
+      },
+    );
+
+    ref.listen(
+      lvAppProvider.select(
+        (s) => (
+          selectedDayKey: s.selectedDayKey,
+          isSoloMode: s.session.isSoloMode,
+        ),
+      ),
+      (previous, next) {
+        if (previous == null) return;
+        final dayChanged = previous.selectedDayKey != next.selectedDayKey;
+        final soloChanged = previous.isSoloMode != next.isSoloMode;
+        if (!dayChanged && !soloChanged) return;
+
+        if (_isPlaying || _showPlaybackBar || _playbackSnapshot != null) {
+          _stopPlaybackInternal();
+        }
+        if (dayChanged) {
+          _scrollDateStripTo(next.selectedDayKey);
+        }
+        if (_highlightedSegmentIndex != null &&
+            (soloChanged || ref.read(lvAppProvider).pendingFocusPlace == null)) {
+          setState(() => _highlightedSegmentIndex = null);
+        }
       },
     );
 
@@ -1086,11 +1158,14 @@ class _FootprintsScreenState extends ConsumerState<FootprintsScreen>
                         label: '全景查看当天路线',
                         child: GestureDetector(
                           key: const ValueKey('footprints-fit-route-btn'),
-                          onTap: () => _fitPointsBounds(
-                            points.map((e) => e.point).toList(growable: false),
-                            sessionSnap.mapEngine,
-                            topSafePadding: topPadding,
-                          ),
+                          onTap: () {
+                            _pausePlaybackIfPlaying();
+                            _fitPointsBounds(
+                              points.map((e) => e.point).toList(growable: false),
+                              sessionSnap.mapEngine,
+                              topSafePadding: topPadding,
+                            );
+                          },
                           child: Container(
                             width: 44,
                             height: 44,
@@ -1428,6 +1503,7 @@ class _FootprintsScreenState extends ConsumerState<FootprintsScreen>
                                     : adaptive.hairline,
                                 borderWidth: isSelected ? 1.5 : 1.0,
                                 onTap: () {
+                                  _pausePlaybackIfPlaying();
                                   setState(
                                     () => _highlightedSegmentIndex = idx,
                                   );

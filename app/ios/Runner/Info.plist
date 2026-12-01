@@ -16,11 +16,31 @@
 	<string>绿了么使用运动传感器识别步行、乘车与上下车状态以触发自动报备。</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>绿了么需要麦克风权限以便录制端到端加密语音留言发送给你的伴侣（本地不留存明文录音）。</string>
+	<key>NSCameraUsageDescription</key>
+	<string>绿了么需要相机权限以拍摄情侣头像或端到端加密照片发送给伴侣。</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>绿了么需要相册权限以选择照片作为头像或端到端加密图片发送给伴侣。</string>
+	<key>LSApplicationQueriesSchemes</key>
+	<array>
+		<string>iosamap</string>
+		<string>baidumap</string>
+	</array>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLName</key>
+			<string>top.lvleme.lvleme</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>lvleme</string>
+			</array>
+		</dict>
+	</array>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>location</string>
-		<string>fetch</string>
-		<string>remote-notification</string>
 	</array>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>

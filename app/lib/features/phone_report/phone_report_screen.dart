@@ -6,15 +6,16 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/geo/stay_clusterer.dart';
 import '../../core/models/lv_models.dart';
+import '../../core/state/derived_providers.dart';
 import '../../core/state/lv_app_controller.dart';
 import '../../core/theme/lv_illustrations.dart';
 import '../../core/theme/lv_theme.dart';
 import '../auth_pairing/permission_wizard_screen.dart';
 
 /// Editorial Daily Phone Usage, Sleep Rhythm, 7-Day Trend Chart & Frequent
-/// Places Dashboard with Partner/Self switching, mini-route preview stay cards,
-/// animated screen-time donut, watermark metric tiles, color-coded network
-/// timeline bar, and clean cloud empty states.
+/// Places Dashboard powered by memoized Wave 2A derived providers, with
+/// Partner/Self switching, iOS privacy-compliant branching, adaptive large-text
+/// layouts, cached chart painters, and warm light/dark mode support.
 class PhoneReportScreen extends ConsumerStatefulWidget {
   const PhoneReportScreen({super.key});
 
@@ -23,12 +24,16 @@ class PhoneReportScreen extends ConsumerStatefulWidget {
 }
 
 class _PhoneReportScreenState extends ConsumerState<PhoneReportScreen> {
+  static final DateFormat _timeFmt = DateFormat('HH:mm');
+
   bool _viewingPartner = true;
   bool _chartShowUnlocks = false;
   int? _selectedTrendIndex;
+  bool _isRefreshingEmpty = false;
 
-  void _switchPerson(bool partner, LvAppState app) {
+  void _switchPerson(bool partner) {
     if (_viewingPartner == partner) return;
+    final app = ref.read(lvAppProvider);
     final targetDays = app.sortedDayKeysFor(partner: partner);
     if (!targetDays.contains(app.selectedDayKey) && targetDays.isNotEmpty) {
       ref.read(lvAppProvider.notifier).selectDayKey(targetDays.last);
@@ -39,57 +44,142 @@ class _PhoneReportScreenState extends ConsumerState<PhoneReportScreen> {
     });
   }
 
+  Future<void> _handleEmptyRefresh({required bool isSolo}) async {
+    if (_isRefreshingEmpty) return;
+    setState(() => _isRefreshingEmpty = true);
+    try {
+      if (isSolo) {
+        await ref.read(lvAppProvider.notifier).refreshMyTelemetryNow();
+      } else {
+        await ref.read(lvAppProvider.notifier).refreshPartnerSnapshots();
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isRefreshingEmpty = false);
+      }
+    }
+  }
+
+  static String _formatChineseDateLabel(String dayKey, String todayKey) {
+    if (dayKey == todayKey) return '今天';
+    final parsed = DateTime.tryParse(dayKey);
+    if (parsed != null) {
+      return '${parsed.month}月${parsed.day}日';
+    }
+    return dayKey;
+  }
+
   @override
   Widget build(BuildContext context) {
-    final app = ref.watch(lvAppProvider);
-    final clusterer = ref.watch(stayClustererProvider);
-    final isSolo = app.session.isSoloMode;
-    final hasPartner = app.session.hasPartner;
-    final viewingPartner = hasPartner ? _viewingPartner : false;
+    final adaptive = context.lvColors;
+    final isDark = adaptive.isDark;
+    final isIos = Theme.of(context).platform == TargetPlatform.iOS;
 
-    final activePerson = viewingPartner ? app.partnerState : app.myState;
-    final activeDays = app.sortedDayKeysFor(partner: viewingPartner);
-    final effectiveDayKey = activeDays.contains(app.selectedDayKey)
-        ? app.selectedDayKey
+    final sessionSnap = ref.watch(
+      lvAppProvider.select(
+        (s) => (
+          isSolo: s.session.isSoloMode,
+          hasPartner: s.session.hasPartner,
+          isDemoMode: s.session.isDemoMode,
+          hasReceivedPartnerReport: s.hasReceivedPartnerReport,
+          selectedDayKey: s.selectedDayKey,
+          usageStatsGranted: s.permissionHealth.usageStats,
+        ),
+      ),
+    );
+    final viewingPartner = sessionSnap.hasPartner ? _viewingPartner : false;
+
+    final peopleSnap = ref.watch(
+      lvAppProvider.select(
+        (s) => (
+          myNickname: s.myState.nickname,
+          myAvatarKey: s.myState.avatarKey,
+          myAvatarB64: s.myState.avatarImageB64,
+          myMoodId: s.myState.moodId,
+          partnerNickname: s.partnerState.nickname,
+          partnerAvatarKey: s.partnerState.avatarKey,
+          partnerAvatarB64: s.partnerState.avatarImageB64,
+          partnerMoodId: s.partnerState.moodId,
+        ),
+      ),
+    );
+
+    final activeReports = ref.watch(
+      lvAppProvider.select(
+        (s) => viewingPartner ? s.partnerDailyReports : s.myDailyReports,
+      ),
+    );
+
+    final activeDays = activeReports.keys.toList()..sort();
+    if (activeDays.isEmpty) {
+      activeDays.add(sessionSnap.selectedDayKey);
+    }
+    final effectiveDayKey = activeDays.contains(sessionSnap.selectedDayKey)
+        ? sessionSnap.selectedDayKey
         : activeDays.last;
+
     final now = DateTime.now();
     final todayKey =
         '${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
     final isToday = effectiveDayKey == todayKey;
     final dayWord = isToday ? '今天' : '当天';
     final shortDayWord = isToday ? '今日' : '当日';
+    final dateTitleLabel = _formatChineseDateLabel(effectiveDayKey, todayKey);
 
-    final report = app.reportFor(
-      partner: viewingPartner,
-      dayKey: effectiveDayKey,
+    final report = activeReports[effectiveDayKey] ??
+        DailyPhoneReport.empty(effectiveDayKey);
+
+    // Consume memoized Wave 2A derived providers (zero clustering in build()!)
+    final segments = ref.watch(
+      dayTrackSegmentsProvider(
+        (isPartner: viewingPartner, dayKey: effectiveDayKey),
+      ),
     );
-    final segments = clusterer.extractSegments(report.trackPoints);
-    final stays =
-        segments.where((s) => s.type == JourneySegmentType.stay).toList();
-    final timeFmt = DateFormat('HH:mm');
+    final stays = segments
+        .where((s) => s.type == JourneySegmentType.stay)
+        .toList(growable: false);
+    final sleepRhythm = ref.watch(sleepRhythmProvider(viewingPartner));
+    final weeklyTrend = ref.watch(weeklyTrendProvider(viewingPartner));
+    final topPlaces = ref.watch(topPlacesProvider(viewingPartner));
 
-    final sleepRhythm = app.sleepRhythmFor(partner: viewingPartner);
-    final weeklyTrend = app.weeklyTrendFor(partner: viewingPartner);
-    final topPlaces = app.topPlacesFor(partner: viewingPartner);
+    final activeAvatarKey =
+        viewingPartner ? peopleSnap.partnerAvatarKey : peopleSnap.myAvatarKey;
+    final activeAvatarB64 =
+        viewingPartner ? peopleSnap.partnerAvatarB64 : peopleSnap.myAvatarB64;
+    final activeMoodId =
+        viewingPartner ? peopleSnap.partnerMoodId : peopleSnap.myMoodId;
 
     final waitingForCloudReport = viewingPartner &&
-        !app.session.isDemoMode &&
-        !app.hasReceivedPartnerReport;
+        !sessionSnap.isDemoMode &&
+        !sessionSnap.hasReceivedPartnerReport;
+
+    final hasWeeklyActivity = weeklyTrend.any(
+          (p) => p.screenTimeMinutes > 0 || p.unlockCount > 0,
+        ) ||
+        topPlaces.isNotEmpty;
+    final showLocalEmptyOnly = !waitingForCloudReport &&
+        !viewingPartner &&
+        report.isEmpty &&
+        !hasWeeklyActivity;
 
     final screenProgress = report.screenTimeMinutes <= 0
         ? 0.04
         : (report.screenTimeMinutes / (12 * 60)).clamp(0.08, 1.0);
+    final maxAppDuration = report.appUsages.fold<int>(
+      1,
+      (maxV, e) => math.max(maxV, e.durationMinutes),
+    );
 
     return Scaffold(
-      backgroundColor: LvColors.surfaceBg,
+      backgroundColor: adaptive.surfaceBg,
       appBar: AppBar(
         centerTitle: false,
         titleSpacing: 16,
         title: Row(
           children: [
             LvAvatarView(
-              imageBase64: activePerson.avatarImageB64,
-              avatarKey: activePerson.avatarKey,
+              imageBase64: activeAvatarB64,
+              avatarKey: activeAvatarKey,
               size: 34,
               borderColor:
                   viewingPartner ? LvColors.limePrimary : LvColors.coral,
@@ -99,14 +189,14 @@ class _PhoneReportScreenState extends ConsumerState<PhoneReportScreen> {
             Flexible(
               child: Text(
                 viewingPartner
-                    ? '${app.partnerState.nickname} 的手机报告'
+                    ? '${peopleSnap.partnerNickname} 的手机报告'
                     : '我的手机报告',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
+                style: TextStyle(
                   fontSize: 17,
                   fontWeight: FontWeight.w800,
-                  color: LvColors.textPrimary,
+                  color: adaptive.textPrimary,
                 ),
               ),
             ),
@@ -122,6 +212,7 @@ class _PhoneReportScreenState extends ConsumerState<PhoneReportScreen> {
                           context,
                           days: activeDays,
                           selected: report.dayKey,
+                          todayKey: todayKey,
                           onSelect: (k) =>
                               ref.read(lvAppProvider.notifier).selectDayKey(k),
                         )
@@ -131,8 +222,10 @@ class _PhoneReportScreenState extends ConsumerState<PhoneReportScreen> {
                   icon: activeDays.length > 1
                       ? Icons.calendar_today_rounded
                       : null,
-                  backgroundColor: LvColors.charcoal,
+                  backgroundColor:
+                      isDark ? LvColors.darkCardElevated : LvColors.charcoal,
                   foregroundColor: LvColors.limePrimary,
+                  borderColor: isDark ? adaptive.hairline : null,
                   padding: const EdgeInsets.symmetric(
                     horizontal: 11,
                     vertical: 5,
@@ -151,19 +244,19 @@ class _PhoneReportScreenState extends ConsumerState<PhoneReportScreen> {
             child: Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                if (hasPartner)
+                if (sessionSnap.hasPartner)
                   Flexible(
                     child: FittedBox(
                       fit: BoxFit.scaleDown,
                       alignment: Alignment.centerLeft,
                       child: _PartnerSelfPillSwitcher(
                         viewingPartner: viewingPartner,
-                        partnerAvatarKey: app.partnerState.avatarKey,
-                        partnerAvatarB64: app.partnerState.avatarImageB64,
-                        myAvatarKey: app.myState.avatarKey,
-                        myAvatarB64: app.myState.avatarImageB64,
-                        onSelectPartner: () => _switchPerson(true, app),
-                        onSelectSelf: () => _switchPerson(false, app),
+                        partnerAvatarKey: peopleSnap.partnerAvatarKey,
+                        partnerAvatarB64: peopleSnap.partnerAvatarB64,
+                        myAvatarKey: peopleSnap.myAvatarKey,
+                        myAvatarB64: peopleSnap.myAvatarB64,
+                        onSelectPartner: () => _switchPerson(true),
+                        onSelectSelf: () => _switchPerson(false),
                       ),
                     ),
                   )
@@ -177,33 +270,34 @@ class _PhoneReportScreenState extends ConsumerState<PhoneReportScreen> {
                         Container(
                           padding: const EdgeInsets.fromLTRB(5, 4, 11, 4),
                           decoration: BoxDecoration(
-                            color: LvColors.cardWhite,
+                            color: adaptive.card,
                             borderRadius: BorderRadius.circular(999),
-                            border: Border.all(color: LvColors.cardBorder),
+                            border: Border.all(color: adaptive.hairline),
                           ),
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               LvAvatarView(
-                                imageBase64: app.myState.avatarImageB64,
-                                avatarKey: app.myState.avatarKey,
+                                imageBase64: peopleSnap.myAvatarB64,
+                                avatarKey: peopleSnap.myAvatarKey,
                                 size: 22,
                                 borderColor: LvColors.coral,
                                 borderWidth: 1.5,
                               ),
                               const SizedBox(width: 6),
-                              const Text(
+                              Text(
                                 '本机使用概览',
                                 style: TextStyle(
                                   fontSize: 12,
                                   fontWeight: FontWeight.w800,
-                                  color: LvColors.charcoal,
+                                  color: adaptive.textPrimary,
                                 ),
                               ),
                             ],
                           ),
                         ),
-                        if (!app.permissionHealth.usageStats)
+                        // Hide Android-only UsageStats prompt on iOS
+                        if (!isIos && !sessionSnap.usageStatsGranted)
                           GestureDetector(
                             onTap: () => Navigator.of(context).push(
                               MaterialPageRoute(
@@ -211,12 +305,12 @@ class _PhoneReportScreenState extends ConsumerState<PhoneReportScreen> {
                                     const PermissionWizardScreen(),
                               ),
                             ),
-                            child: const LvPillBadge(
+                            child: LvPillBadge(
                               label: '开启统计权限 ›',
                               icon: Icons.bar_chart_rounded,
-                              backgroundColor: LvColors.limeTint,
-                              foregroundColor: LvColors.charcoal,
-                              padding: EdgeInsets.symmetric(
+                              backgroundColor: adaptive.limeTint,
+                              foregroundColor: adaptive.limeText,
+                              padding: const EdgeInsets.symmetric(
                                 horizontal: 9,
                                 vertical: 5,
                               ),
@@ -225,11 +319,10 @@ class _PhoneReportScreenState extends ConsumerState<PhoneReportScreen> {
                       ],
                     ),
                   ),
-                if (activePerson.moodId != null &&
-                    activePerson.moodId!.trim().isNotEmpty) ...[
+                if (activeMoodId != null && activeMoodId.trim().isNotEmpty) ...[
                   const SizedBox(width: 8),
                   LvMoodBadge(
-                    moodId: activePerson.moodId!,
+                    moodId: activeMoodId,
                     size: 24,
                     showLabel: true,
                   ),
@@ -241,452 +334,672 @@ class _PhoneReportScreenState extends ConsumerState<PhoneReportScreen> {
             child: RefreshIndicator(
               color: LvColors.charcoal,
               backgroundColor: LvColors.limePrimary,
-              onRefresh: () => isSolo
+              onRefresh: () => sessionSnap.isSolo
                   ? ref.read(lvAppProvider.notifier).refreshMyTelemetryNow()
                   : ref.read(lvAppProvider.notifier).refreshPartnerSnapshots(),
               child: waitingForCloudReport
                   ? _WaitingPartnerReportEmptyState(
-                      partnerName: app.partnerState.nickname,
-                      onRefresh: () => ref
-                          .read(lvAppProvider.notifier)
-                          .refreshPartnerSnapshots(),
+                      partnerName: peopleSnap.partnerNickname,
+                      isRefreshing: _isRefreshingEmpty,
+                      onRefresh: () => _handleEmptyRefresh(isSolo: false),
                     )
-                  : ListView(
-                      physics: const AlwaysScrollableScrollPhysics(),
-                      padding: const EdgeInsets.fromLTRB(16, 4, 16, 32),
-                      children: [
-                        // 1. Places stayed summary header + horizontal mini-route cards
-                        LvSectionHeader(
-                          title: viewingPartner
-                              ? '对方$dayWord停留 ${stays.length} 个地方'
-                              : '我$dayWord停留 ${stays.length} 个地方',
-                          subtitle: stays.isEmpty
-                              ? '有新停留点时会自动归类到这里'
-                              : '点击卡片可直接查看当天足迹路线',
-                          badge: stays.isNotEmpty ? '$shortDayWord停留' : null,
-                        ),
-                        if (stays.isEmpty)
-                          LvSurfaceCard(
-                            elevated: false,
-                            color: LvColors.surfaceElevated,
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 16,
-                              vertical: 18,
+                  : showLocalEmptyOnly
+                      ? _LocalZeroDataEmptyState(
+                          avatarKey: peopleSnap.myAvatarKey,
+                          avatarImageB64: peopleSnap.myAvatarB64,
+                          dayLabel: dateTitleLabel,
+                          isIos: isIos,
+                          usageStatsGranted: sessionSnap.usageStatsGranted,
+                          isRefreshing: _isRefreshingEmpty,
+                          onRefresh: () => _handleEmptyRefresh(isSolo: true),
+                          onOpenPermissions: () => Navigator.of(context).push(
+                            MaterialPageRoute(
+                              builder: (_) => const PermissionWizardScreen(),
                             ),
-                            child: Row(
-                              children: [
-                                const LvPlaceCategoryIcon(
-                                  category: 'custom',
-                                  size: 38,
+                          ),
+                        )
+                      : ListView(
+                          physics: const AlwaysScrollableScrollPhysics(),
+                          padding: const EdgeInsets.fromLTRB(16, 4, 16, 32),
+                          children: [
+                            // 1–4. Daily stays, phone usage, network & sensitive summary
+                            // Show a gentle zero-data guide instead of a wall of 0时00分
+                            // when viewing self on an empty day that still has weekly data.
+                            if (!viewingPartner && report.isEmpty) ...[
+                              LvSurfaceCard(
+                                key: const ValueKey('local-zero-day-inline-card'),
+                                radius: 22,
+                                padding: const EdgeInsets.all(18),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Row(
+                                      children: [
+                                        LvAvatarView(
+                                          imageBase64: peopleSnap.myAvatarB64,
+                                          avatarKey: peopleSnap.myAvatarKey,
+                                          size: 40,
+                                          borderColor: LvColors.limePrimary,
+                                          borderWidth: 2,
+                                        ),
+                                        const SizedBox(width: 12),
+                                        Expanded(
+                                          child: Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
+                                            children: [
+                                              Text(
+                                                '$dateTitleLabel还没有采集到本机使用数据',
+                                                style: TextStyle(
+                                                  fontSize: 15,
+                                                  fontWeight: FontWeight.w800,
+                                                  color: adaptive.textPrimary,
+                                                ),
+                                              ),
+                                              const SizedBox(height: 3),
+                                              Text(
+                                                isIos
+                                                    ? 'iOS 系统沙盒限制不开放跨应用时长，已为你保留网络、足迹与步态守护'
+                                                    : '稍后刷新或开启使用统计权限，即可查看当日亮屏与网络节律',
+                                                style: TextStyle(
+                                                  fontSize: 12,
+                                                  height: 1.4,
+                                                  color: adaptive.textSecondary,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 14),
+                                    Wrap(
+                                      spacing: 8,
+                                      runSpacing: 8,
+                                      children: [
+                                        LvTactileButton(
+                                          height: 44,
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 16,
+                                          ),
+                                          icon: Icons.refresh_rounded,
+                                          label: '刷新看看',
+                                          backgroundColor: LvColors.limePrimary,
+                                          foregroundColor: LvColors.charcoal,
+                                          loading: _isRefreshingEmpty,
+                                          onPressed: () =>
+                                              _handleEmptyRefresh(isSolo: true),
+                                        ),
+                                        if (!isIos &&
+                                            !sessionSnap.usageStatsGranted)
+                                          LvTactileButton(
+                                            height: 44,
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 14,
+                                            ),
+                                            icon: Icons
+                                                .health_and_safety_outlined,
+                                            label: '权限守护体检',
+                                            backgroundColor:
+                                                adaptive.cardElevated,
+                                            foregroundColor:
+                                                adaptive.textPrimary,
+                                            borderColor: adaptive.hairline,
+                                            onPressed: () =>
+                                                Navigator.of(context).push(
+                                              MaterialPageRoute(
+                                                builder: (_) =>
+                                                    const PermissionWizardScreen(),
+                                              ),
+                                            ),
+                                          ),
+                                      ],
+                                    ),
+                                  ],
                                 ),
-                                const SizedBox(width: 12),
-                                Expanded(
-                                  child: Text(
-                                    '$dayWord还没有检测到超过 5 分钟的停留点。',
-                                    style: const TextStyle(
-                                      fontSize: 13,
-                                      color: LvColors.textSecondary,
-                                      fontWeight: FontWeight.w600,
+                              ),
+                              const SizedBox(height: 20),
+                            ] else ...[
+                              // 1. Places stayed summary header + adaptive horizontal mini-route cards
+                              LvSectionHeader(
+                                title: viewingPartner
+                                    ? '对方$dayWord停留 ${stays.length} 个地方'
+                                    : '我$dayWord停留 ${stays.length} 个地方',
+                                subtitle: stays.isEmpty
+                                    ? '有新停留点时会自动归类到这里'
+                                    : '点击卡片可直接查看当天足迹路线',
+                                badge:
+                                    stays.isNotEmpty ? '$shortDayWord停留' : null,
+                              ),
+                              if (stays.isEmpty)
+                                LvSurfaceCard(
+                                  elevated: false,
+                                  color: adaptive.cardElevated,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 16,
+                                    vertical: 18,
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      const LvPlaceCategoryIcon(
+                                        category: 'custom',
+                                        size: 38,
+                                      ),
+                                      const SizedBox(width: 12),
+                                      Expanded(
+                                        child: Text(
+                                          '$dateTitleLabel还没有检测到超过 5 分钟的停留点。',
+                                          style: TextStyle(
+                                            fontSize: 13,
+                                            color: adaptive.textSecondary,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                )
+                              else
+                                SingleChildScrollView(
+                                  scrollDirection: Axis.horizontal,
+                                  physics: const BouncingScrollPhysics(),
+                                  child: IntrinsicHeight(
+                                    child: Row(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.stretch,
+                                      children: [
+                                        for (int idx = 0;
+                                            idx < stays.length;
+                                            idx++) ...[
+                                          if (idx > 0)
+                                            const SizedBox(width: 12),
+                                          _StayMiniRouteCard(
+                                            stay: stays[idx],
+                                            variantIndex: idx,
+                                            startTimeLabel: _timeFmt.format(
+                                              stays[idx].startTime.toLocal(),
+                                            ),
+                                            onTap: () => ref
+                                                .read(lvAppProvider.notifier)
+                                                .requestTabNavigation(
+                                                  2,
+                                                  focusPlace:
+                                                      stays[idx].placeLabel,
+                                                  focusIsPartner:
+                                                      viewingPartner,
+                                                ),
+                                          ),
+                                        ],
+                                      ],
                                     ),
                                   ),
                                 ),
-                              ],
-                            ),
-                          )
-                        else
-                          SizedBox(
-                            height: 158,
-                            child: ListView.separated(
-                              scrollDirection: Axis.horizontal,
-                              itemCount: stays.length,
-                              separatorBuilder: (_, _) =>
-                                  const SizedBox(width: 12),
-                              itemBuilder: (ctx, idx) {
-                                final s = stays[idx];
-                                return _StayMiniRouteCard(
-                                  stay: s,
-                                  variantIndex: idx,
-                                  startTimeLabel: timeFmt.format(s.startTime),
-                                  onTap: () => ref
-                                      .read(lvAppProvider.notifier)
-                                      .requestTabNavigation(
-                                        2,
-                                        focusPlace: s.placeLabel,
-                                        focusIsPartner: viewingPartner,
+
+                              const SizedBox(height: 18),
+
+                              // 2. Signature asymmetric phone usage grid (adaptive height, zero clipping!)
+                              const LvSectionHeader(
+                                title: '手机使用记录',
+                                subtitle: '亮屏总时长与解锁节奏一览',
+                              ),
+                              IntrinsicHeight(
+                                child: Row(
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.stretch,
+                                  children: [
+                                    // Left crisp Screen Time Donut card
+                                    Expanded(
+                                      flex: 11,
+                                      child: ConstrainedBox(
+                                        constraints: const BoxConstraints(
+                                          minHeight: 196,
+                                        ),
+                                        child: LvSurfaceCard(
+                                          color: adaptive.card,
+                                          radius: 20,
+                                          padding: const EdgeInsets.all(15),
+                                          child: Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
+                                            mainAxisAlignment:
+                                                MainAxisAlignment.spaceBetween,
+                                            children: [
+                                              Row(
+                                                children: [
+                                                  _GreenDot(
+                                                    color: isDark
+                                                        ? LvColors.limePrimary
+                                                        : LvColors.limeDeep,
+                                                  ),
+                                                  const SizedBox(width: 6),
+                                                  Expanded(
+                                                    child: Text(
+                                                      '屏幕使用时间',
+                                                      maxLines: 1,
+                                                      overflow:
+                                                          TextOverflow.ellipsis,
+                                                      style: TextStyle(
+                                                        fontSize: 12.5,
+                                                        fontWeight:
+                                                            FontWeight.w600,
+                                                        color: adaptive
+                                                            .textSecondary,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                              const SizedBox(height: 12),
+                                              Center(
+                                                child: TweenAnimationBuilder<
+                                                    double>(
+                                                  tween: Tween<double>(
+                                                    begin: 0.0,
+                                                    end: screenProgress,
+                                                  ),
+                                                  duration: const Duration(
+                                                    milliseconds: 620,
+                                                  ),
+                                                  curve: Curves.easeOutCubic,
+                                                  builder:
+                                                      (context, animVal, _) {
+                                                    return SizedBox(
+                                                      width: 116,
+                                                      height: 116,
+                                                      child: CustomPaint(
+                                                        painter:
+                                                            _DonutRingPainter(
+                                                          progress: animVal,
+                                                          trackColor:
+                                                              adaptive.divider,
+                                                          arcColor: isDark
+                                                              ? LvColors
+                                                                  .limePrimary
+                                                              : LvColors
+                                                                  .limeDeep,
+                                                        ),
+                                                        child: Center(
+                                                          child: Padding(
+                                                            padding:
+                                                                const EdgeInsets
+                                                                    .symmetric(
+                                                              horizontal: 12,
+                                                            ),
+                                                            child: FittedBox(
+                                                              fit: BoxFit
+                                                                  .scaleDown,
+                                                              child: Column(
+                                                                mainAxisSize:
+                                                                    MainAxisSize
+                                                                        .min,
+                                                                children: [
+                                                                  Text(
+                                                                    report
+                                                                        .formattedScreenTime,
+                                                                    textAlign:
+                                                                        TextAlign
+                                                                            .center,
+                                                                    style:
+                                                                        TextStyle(
+                                                                      fontSize:
+                                                                          16,
+                                                                      fontWeight:
+                                                                          FontWeight
+                                                                              .w800,
+                                                                      color: adaptive
+                                                                          .textPrimary,
+                                                                    ),
+                                                                  ),
+                                                                  const SizedBox(
+                                                                    height: 2,
+                                                                  ),
+                                                                  Text(
+                                                                    '$shortDayWord亮屏',
+                                                                    style:
+                                                                        TextStyle(
+                                                                      fontSize:
+                                                                          10,
+                                                                      fontWeight:
+                                                                          FontWeight
+                                                                              .w500,
+                                                                      color: adaptive
+                                                                          .textMuted,
+                                                                    ),
+                                                                  ),
+                                                                ],
+                                                              ),
+                                                            ),
+                                                          ),
+                                                        ),
+                                                      ),
+                                                    );
+                                                  },
+                                                ),
+                                              ),
+                                              const SizedBox(height: 6),
+                                            ],
+                                          ),
+                                        ),
                                       ),
-                                );
-                              },
-                            ),
-                          ),
+                                    ),
+                                    const SizedBox(width: 12),
 
-                        const SizedBox(height: 18),
-
-                        // 2. Signature asymmetric phone usage grid
-                        const LvSectionHeader(
-                          title: '手机使用记录',
-                          subtitle: '亮屏总时长与解锁节奏一览',
-                        ),
-                        SizedBox(
-                          height: 196,
-                          child: Row(
-                            children: [
-                              // Left crisp Screen Time Donut card
-                              Expanded(
-                                flex: 11,
-                                child: LvSurfaceCard(
-                                  color: LvColors.cardWhite,
-                                  radius: 20,
-                                  padding: const EdgeInsets.all(15),
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      const Row(
+                                    // Right stacked metric cards with editorial watermarks
+                                    Expanded(
+                                      flex: 10,
+                                      child: Column(
                                         children: [
-                                          _GreenDot(color: LvColors.limeDeep),
-                                          SizedBox(width: 6),
-                                          Text(
-                                            '屏幕使用时间',
-                                            style: TextStyle(
-                                              fontSize: 12.5,
-                                              fontWeight: FontWeight.w600,
-                                              color: LvColors.textSecondary,
+                                          Expanded(
+                                            child: _WatermarkMetricCard(
+                                              label: '解锁手机次数',
+                                              watermark:
+                                                  LvWatermarkType.padlock,
+                                              minHeight: 92,
+                                              valueChild: Wrap(
+                                                crossAxisAlignment:
+                                                    WrapCrossAlignment.end,
+                                                spacing: 4,
+                                                children: [
+                                                  Text(
+                                                    '${report.unlockCount}',
+                                                    style: TextStyle(
+                                                      fontSize: 28,
+                                                      fontWeight:
+                                                          FontWeight.w900,
+                                                      color:
+                                                          adaptive.textPrimary,
+                                                      height: 1.0,
+                                                    ),
+                                                  ),
+                                                  Padding(
+                                                    padding:
+                                                        const EdgeInsets.only(
+                                                      bottom: 2,
+                                                    ),
+                                                    child: Text(
+                                                      '次',
+                                                      style: TextStyle(
+                                                        fontSize: 13,
+                                                        fontWeight:
+                                                            FontWeight.w700,
+                                                        color: adaptive
+                                                            .textSecondary,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                          ),
+                                          const SizedBox(height: 12),
+                                          Expanded(
+                                            child: _WatermarkMetricCard(
+                                              label: '最近解锁手机',
+                                              watermark: LvWatermarkType.clock,
+                                              minHeight: 92,
+                                              valueChild: Text(
+                                                report.formattedLastUnlockAgo,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: TextStyle(
+                                                  fontSize: 21,
+                                                  fontWeight: FontWeight.w900,
+                                                  color: adaptive.textPrimary,
+                                                  height: 1.1,
+                                                ),
+                                              ),
                                             ),
                                           ),
                                         ],
                                       ),
-                                      const Spacer(),
-                                      Center(
-                                        child: TweenAnimationBuilder<double>(
-                                          tween: Tween<double>(
-                                            begin: 0.0,
-                                            end: screenProgress,
-                                          ),
-                                          duration:
-                                              const Duration(milliseconds: 620),
-                                          curve: Curves.easeOutCubic,
-                                          builder: (context, animVal, _) {
-                                            return SizedBox(
-                                              width: 116,
-                                              height: 116,
-                                              child: CustomPaint(
-                                                painter: _DonutRingPainter(
-                                                  progress: animVal,
-                                                ),
-                                                child: Center(
-                                                  child: Column(
-                                                    mainAxisSize:
-                                                        MainAxisSize.min,
-                                                    children: [
-                                                      Text(
-                                                        report
-                                                            .formattedScreenTime,
-                                                        textAlign:
-                                                            TextAlign.center,
-                                                        style: const TextStyle(
-                                                          fontSize: 16,
-                                                          fontWeight:
-                                                              FontWeight.w800,
-                                                          color:
-                                                              LvColors.charcoal,
-                                                        ),
-                                                      ),
-                                                      const SizedBox(height: 2),
-                                                      Text(
-                                                        '$shortDayWord亮屏',
-                                                        style: const TextStyle(
-                                                          fontSize: 10,
-                                                          fontWeight:
-                                                              FontWeight.w500,
-                                                          color: LvColors
-                                                              .textMuted,
-                                                        ),
-                                                      ),
-                                                    ],
-                                                  ),
-                                                ),
-                                              ),
-                                            );
-                                          },
-                                        ),
-                                      ),
-                                      const Spacer(),
-                                    ],
-                                  ),
+                                    ),
+                                  ],
                                 ),
                               ),
-                              const SizedBox(width: 12),
 
-                              // Right stacked metric cards with editorial watermarks
-                              Expanded(
-                                flex: 10,
-                                child: Column(
+                              const SizedBox(height: 14),
+
+                              // 3. Network switch intervals card with date-aware heading & copy
+                              _NetworkTimelineCard(
+                                intervals: report.networkIntervals,
+                                timeFmt: _timeFmt,
+                                dayLabel: dateTitleLabel,
+                                isToday: isToday,
+                              ),
+
+                              const SizedBox(height: 14),
+
+                              // 4. Bottom 2-column summary: App Opens & Sensitive Records (adaptive minHeight)
+                              IntrinsicHeight(
+                                child: Row(
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.stretch,
                                   children: [
                                     Expanded(
                                       child: _WatermarkMetricCard(
-                                        label: '解锁手机次数',
-                                        watermark: LvWatermarkType.padlock,
-                                        valueChild: Row(
+                                        label: '打开绿了么',
+                                        watermark: LvWatermarkType.eye,
+                                        minHeight: 98,
+                                        valueChild: Wrap(
                                           crossAxisAlignment:
-                                              CrossAxisAlignment.baseline,
-                                          textBaseline: TextBaseline.alphabetic,
+                                              WrapCrossAlignment.end,
+                                          spacing: 4,
                                           children: [
                                             Text(
-                                              '${report.unlockCount}',
-                                              style: const TextStyle(
-                                                fontSize: 28,
+                                              '${report.appOpenCount}',
+                                              style: TextStyle(
+                                                fontSize: 24,
                                                 fontWeight: FontWeight.w900,
-                                                color: LvColors.textPrimary,
-                                                height: 1.0,
+                                                color: adaptive.textPrimary,
                                               ),
                                             ),
-                                            const SizedBox(width: 4),
-                                            const Text(
-                                              '次',
-                                              style: TextStyle(
-                                                fontSize: 13,
-                                                fontWeight: FontWeight.w700,
-                                                color: LvColors.textSecondary,
+                                            Padding(
+                                              padding: const EdgeInsets.only(
+                                                bottom: 2,
+                                              ),
+                                              child: Text(
+                                                '次',
+                                                style: TextStyle(
+                                                  fontSize: 13,
+                                                  fontWeight: FontWeight.w700,
+                                                  color: adaptive.textSecondary,
+                                                ),
                                               ),
                                             ),
                                           ],
                                         ),
                                       ),
                                     ),
-                                    const SizedBox(height: 12),
+                                    const SizedBox(width: 12),
                                     Expanded(
                                       child: _WatermarkMetricCard(
-                                        label: '最近解锁手机',
-                                        watermark: LvWatermarkType.clock,
-                                        valueChild: Text(
-                                          report.formattedLastUnlockAgo,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: const TextStyle(
-                                            fontSize: 21,
-                                            fontWeight: FontWeight.w900,
-                                            color: LvColors.textPrimary,
-                                            height: 1.1,
-                                          ),
+                                        label: '敏感记录',
+                                        watermark: LvWatermarkType.shield,
+                                        minHeight: 98,
+                                        backgroundColor:
+                                            report.sensitiveCount > 0
+                                                ? adaptive.dangerSoft
+                                                : adaptive.card,
+                                        borderColor: report.sensitiveCount > 0
+                                            ? adaptive.dangerText
+                                                .withValues(alpha: 0.28)
+                                            : adaptive.hairline,
+                                        labelColor: report.sensitiveCount > 0
+                                            ? adaptive.dangerText
+                                            : adaptive.textSecondary,
+                                        watermarkColor:
+                                            report.sensitiveCount > 0
+                                                ? adaptive.dangerText
+                                                : adaptive.textPrimary,
+                                        showChevron: true,
+                                        onTap: () => _showSensitiveSheet(
+                                          context,
+                                          report.sensitiveEvents,
+                                          dayLabel: dateTitleLabel,
+                                          isToday: isToday,
+                                        ),
+                                        valueChild: Wrap(
+                                          crossAxisAlignment:
+                                              WrapCrossAlignment.end,
+                                          spacing: 4,
+                                          children: [
+                                            Text(
+                                              '${report.sensitiveCount}',
+                                              style: TextStyle(
+                                                fontSize: 24,
+                                                fontWeight: FontWeight.w900,
+                                                color: report.sensitiveCount > 0
+                                                    ? adaptive.dangerText
+                                                    : adaptive.textPrimary,
+                                              ),
+                                            ),
+                                            Padding(
+                                              padding: const EdgeInsets.only(
+                                                bottom: 2,
+                                              ),
+                                              child: Text(
+                                                '次',
+                                                style: TextStyle(
+                                                  fontSize: 13,
+                                                  fontWeight: FontWeight.w700,
+                                                  color:
+                                                      report.sensitiveCount > 0
+                                                          ? adaptive.dangerText
+                                                          : adaptive
+                                                              .textSecondary,
+                                                ),
+                                              ),
+                                            ),
+                                          ],
                                         ),
                                       ),
                                     ),
                                   ],
                                 ),
                               ),
+
+                              const SizedBox(height: 22),
                             ],
-                          ),
-                        ),
 
-                        const SizedBox(height: 14),
-
-                        // 3. Network switch intervals card with color-coded timeline bar
-                        _NetworkTimelineCard(
-                          intervals: report.networkIntervals,
-                          timeFmt: timeFmt,
-                        ),
-
-                        const SizedBox(height: 14),
-
-                        // 4. Bottom 2-column summary: App Opens & Sensitive Records
-                        Row(
-                          children: [
-                            Expanded(
-                              child: _WatermarkMetricCard(
-                                label: '打开绿了么',
-                                watermark: LvWatermarkType.eye,
-                                height: 98,
-                                valueChild: Row(
-                                  crossAxisAlignment:
-                                      CrossAxisAlignment.baseline,
-                                  textBaseline: TextBaseline.alphabetic,
-                                  children: [
-                                    Text(
-                                      '${report.appOpenCount}',
-                                      style: const TextStyle(
-                                        fontSize: 24,
-                                        fontWeight: FontWeight.w900,
-                                        color: LvColors.textPrimary,
-                                      ),
-                                    ),
-                                    const SizedBox(width: 4),
-                                    const Text(
-                                      '次',
-                                      style: TextStyle(
-                                        fontSize: 13,
-                                        fontWeight: FontWeight.w700,
-                                        color: LvColors.textSecondary,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
+                            // 5. Weekly Insights & Sleep Rhythm editorial section
+                            LvSectionHeader(
+                              title: '作息与周度洞察',
+                              subtitle: viewingPartner
+                                  ? '昨晚休息节奏、近 7 天趋势与本周常去地点'
+                                  : '我的昨晚作息节奏、近 7 天趋势与常去地点',
+                              badge: '周度统计',
                             ),
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: _WatermarkMetricCard(
-                                label: '敏感记录',
-                                watermark: LvWatermarkType.shield,
-                                height: 98,
-                                backgroundColor: report.sensitiveCount > 0
-                                    ? LvColors.dangerSoft
-                                    : LvColors.cardWhite,
-                                borderColor: report.sensitiveCount > 0
-                                    ? LvColors.dangerRed
-                                        .withValues(alpha: 0.22)
-                                    : LvColors.cardBorder,
-                                labelColor: report.sensitiveCount > 0
-                                    ? LvColors.dangerRed
-                                    : LvColors.textSecondary,
-                                watermarkColor: report.sensitiveCount > 0
-                                    ? LvColors.dangerRed
-                                    : LvColors.charcoal,
-                                showChevron: true,
-                                onTap: () => _showSensitiveSheet(
-                                  context,
-                                  report.sensitiveEvents,
-                                ),
-                                valueChild: Row(
-                                  crossAxisAlignment:
-                                      CrossAxisAlignment.baseline,
-                                  textBaseline: TextBaseline.alphabetic,
-                                  children: [
-                                    Text(
-                                      '${report.sensitiveCount}',
-                                      style: TextStyle(
-                                        fontSize: 24,
-                                        fontWeight: FontWeight.w900,
-                                        color: report.sensitiveCount > 0
-                                            ? LvColors.dangerRed
-                                            : LvColors.textPrimary,
+
+                            // 5a. Sleep Rhythm Card ("昨夜作息节奏")
+                            _SleepRhythmCard(rhythm: sleepRhythm),
+
+                            const SizedBox(height: 14),
+
+                            // 5b. 7-Day Editorial Bar Chart ("近 7 天用机趋势")
+                            _WeeklyTrendCard(
+                              points: weeklyTrend,
+                              showUnlocks: _chartShowUnlocks,
+                              selectedIndex: _selectedTrendIndex,
+                              onToggleMetric: (showUnlocks) {
+                                setState(() => _chartShowUnlocks = showUnlocks);
+                              },
+                              onSelectIndex: (idx) {
+                                setState(() => _selectedTrendIndex = idx);
+                              },
+                            ),
+
+                            const SizedBox(height: 14),
+
+                            // 5c. Weekly Top-3 Frequent Places ("本周常去 Top 3")
+                            _WeeklyTopPlacesCard(
+                              places: topPlaces,
+                              onTapPlace: (placeLabel) => ref
+                                  .read(lvAppProvider.notifier)
+                                  .requestTabNavigation(
+                                    2,
+                                    focusPlace: placeLabel,
+                                    focusIsPartner: viewingPartner,
+                                  ),
+                            ),
+
+                            const SizedBox(height: 14),
+
+                            // 6. OS-level App Usage distribution (with iOS privacy branching)
+                            LvSurfaceCard(
+                              radius: 22,
+                              padding: const EdgeInsets.all(16),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(
+                                    children: [
+                                      Icon(
+                                        Icons.apps_rounded,
+                                        color: adaptive.textPrimary,
+                                        size: 19,
                                       ),
-                                    ),
-                                    const SizedBox(width: 4),
-                                    Text(
-                                      '次',
-                                      style: TextStyle(
-                                        fontSize: 13,
-                                        fontWeight: FontWeight.w700,
-                                        color: report.sensitiveCount > 0
-                                            ? LvColors.dangerRed
-                                            : LvColors.textSecondary,
+                                      const SizedBox(width: 8),
+                                      Expanded(
+                                        child: Text(
+                                          '$shortDayWord应用使用时长',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 15,
+                                            fontWeight: FontWeight.w800,
+                                            color: adaptive.textPrimary,
+                                          ),
+                                        ),
                                       ),
-                                    ),
-                                  ],
-                                ),
+                                      const SizedBox(width: 8),
+                                      Text(
+                                        isIos &&
+                                                !viewingPartner &&
+                                                report.appUsages.isEmpty
+                                            ? 'iOS 隐私沙盒'
+                                            : '本机系统统计',
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w600,
+                                          color: adaptive.textMuted,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 14),
+                                  if (report.appUsages.isEmpty)
+                                    isIos && !viewingPartner
+                                        ? _IosSandboxPrivacyNotice()
+                                        : Padding(
+                                            padding: const EdgeInsets.symmetric(
+                                              vertical: 6,
+                                            ),
+                                            child: Text(
+                                              isIos
+                                                  ? 'iOS 系统沙盒限制不开放跨应用时长，已为你保留网络、足迹与步态守护。'
+                                                  : '$dateTitleLabel还没有采集到应用时长明细，开启「屏幕与 App 使用时长」权限后即可看到分布。',
+                                              style: TextStyle(
+                                                fontSize: 12.5,
+                                                height: 1.48,
+                                                color: adaptive.textSecondary,
+                                              ),
+                                            ),
+                                          )
+                                  else
+                                    for (int i = 0;
+                                        i < report.appUsages.length;
+                                        i++)
+                                      _AppUsageBarRow(
+                                        entry: report.appUsages[i],
+                                        maxDurationMinutes: maxAppDuration,
+                                        isLast:
+                                            i == report.appUsages.length - 1,
+                                      ),
+                                ],
                               ),
                             ),
                           ],
                         ),
-
-                        const SizedBox(height: 22),
-
-                        // 5. Weekly Insights & Sleep Rhythm editorial section
-                        LvSectionHeader(
-                          title: '作息与周度洞察',
-                          subtitle: viewingPartner
-                              ? '昨晚休息节奏、近 7 天趋势与本周常去地点'
-                              : '我的昨晚作息节奏、近 7 天趋势与常去地点',
-                          badge: '周度统计',
-                        ),
-
-                        // 5a. Sleep Rhythm Card ("昨夜作息节奏")
-                        _SleepRhythmCard(rhythm: sleepRhythm),
-
-                        const SizedBox(height: 14),
-
-                        // 5b. 7-Day Editorial Bar Chart ("近 7 天用机趋势")
-                        _WeeklyTrendCard(
-                          points: weeklyTrend,
-                          showUnlocks: _chartShowUnlocks,
-                          selectedIndex: _selectedTrendIndex,
-                          onToggleMetric: (showUnlocks) {
-                            setState(() => _chartShowUnlocks = showUnlocks);
-                          },
-                          onSelectIndex: (idx) {
-                            setState(() => _selectedTrendIndex = idx);
-                          },
-                        ),
-
-                        const SizedBox(height: 14),
-
-                        // 5c. Weekly Top-3 Frequent Places ("本周常去 Top 3")
-                        _WeeklyTopPlacesCard(
-                          places: topPlaces,
-                          onTapPlace: (placeLabel) => ref
-                              .read(lvAppProvider.notifier)
-                              .requestTabNavigation(
-                                2,
-                                focusPlace: placeLabel,
-                                focusIsPartner: viewingPartner,
-                              ),
-                        ),
-
-                        const SizedBox(height: 14),
-
-                        // 6. Android OS-level App Usage distribution
-                        LvSurfaceCard(
-                          radius: 22,
-                          padding: const EdgeInsets.all(16),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Row(
-                                children: [
-                                  const Icon(
-                                    Icons.apps_rounded,
-                                    color: LvColors.charcoal,
-                                    size: 19,
-                                  ),
-                                  const SizedBox(width: 8),
-                                  Expanded(
-                                    child: Text(
-                                      '$shortDayWord应用使用时长',
-                                      style: const TextStyle(
-                                        fontSize: 15,
-                                        fontWeight: FontWeight.w800,
-                                        color: LvColors.textPrimary,
-                                      ),
-                                    ),
-                                  ),
-                                  const Text(
-                                    '本机系统统计',
-                                    style: TextStyle(
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.w600,
-                                      color: LvColors.textMuted,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                              const SizedBox(height: 14),
-                              if (report.appUsages.isEmpty)
-                                Padding(
-                                  padding: const EdgeInsets.symmetric(
-                                    vertical: 8,
-                                  ),
-                                  child: Text(
-                                    '$dayWord还没有采集到应用时长明细，开启「屏幕与 App 使用时长」权限后即可看到分布。',
-                                    style: const TextStyle(
-                                      fontSize: 12.5,
-                                      height: 1.45,
-                                      color: LvColors.textSecondary,
-                                    ),
-                                  ),
-                                )
-                              else
-                                for (int i = 0;
-                                    i < report.appUsages.length;
-                                    i++)
-                                  _AppUsageBarRow(
-                                    entry: report.appUsages[i],
-                                    isLast: i == report.appUsages.length - 1,
-                                  ),
-                            ],
-                          ),
-                        ),
-                      ],
-                    ),
             ),
           ),
         ],
@@ -698,123 +1011,217 @@ class _PhoneReportScreenState extends ConsumerState<PhoneReportScreen> {
     BuildContext context, {
     required List<String> days,
     required String selected,
+    required String todayKey,
     required ValueChanged<String> onSelect,
   }) {
     showModalBottomSheet<void>(
       context: context,
-      backgroundColor: LvColors.cardWhite,
+      isScrollControlled: true,
+      backgroundColor: context.lvCard,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(26)),
       ),
-      builder: (ctx) => Padding(
-        padding: const EdgeInsets.fromLTRB(20, 14, 20, 24),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Center(
-              child: Container(
-                width: 38,
-                height: 4,
-                decoration: BoxDecoration(
-                  color: LvColors.divider,
-                  borderRadius: BorderRadius.circular(99),
-                ),
+      builder: (ctx) {
+        final adaptive = ctx.lvColors;
+        final maxSheetHeight = MediaQuery.sizeOf(ctx).height * 0.65;
+        return SafeArea(
+          top: false,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: maxSheetHeight),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(20, 14, 20, 20),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Center(
+                    child: Container(
+                      width: 38,
+                      height: 4,
+                      decoration: BoxDecoration(
+                        color: adaptive.divider,
+                        borderRadius: BorderRadius.circular(99),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  Text(
+                    '选择查看日期',
+                    style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w800,
+                      color: adaptive.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Flexible(
+                    child: SingleChildScrollView(
+                      child: Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          for (final day in days.reversed)
+                            ChoiceChip(
+                              label: Text(
+                                day == todayKey ? '$day · 今天' : day,
+                              ),
+                              selected: day == selected,
+                              selectedColor: LvColors.limePrimary,
+                              backgroundColor: adaptive.surfaceBg,
+                              side: BorderSide(color: adaptive.hairline),
+                              labelStyle: TextStyle(
+                                fontWeight: FontWeight.w700,
+                                color: day == selected
+                                    ? LvColors.charcoal
+                                    : adaptive.textSecondary,
+                              ),
+                              onSelected: (_) {
+                                onSelect(day);
+                                Navigator.pop(ctx);
+                              },
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ),
-            const SizedBox(height: 14),
-            const Text(
-              '选择查看日期',
-              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
-            ),
-            const SizedBox(height: 10),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                for (final day in days.reversed)
-                  ChoiceChip(
-                    label: Text(day),
-                    selected: day == selected,
-                    selectedColor: LvColors.limePrimary,
-                    backgroundColor: LvColors.surfaceBg,
-                    labelStyle: TextStyle(
-                      fontWeight: FontWeight.w700,
-                      color: day == selected
-                          ? LvColors.charcoal
-                          : LvColors.textSecondary,
-                    ),
-                    onSelected: (_) {
-                      onSelect(day);
-                      Navigator.pop(ctx);
-                    },
-                  ),
-              ],
-            ),
-          ],
-        ),
-      ),
+          ),
+        );
+      },
     );
   }
 
-  void _showSensitiveSheet(BuildContext context, List<String> events) {
+  void _showSensitiveSheet(
+    BuildContext context,
+    List<String> events, {
+    required String dayLabel,
+    required bool isToday,
+  }) {
     showModalBottomSheet<void>(
       context: context,
-      backgroundColor: LvColors.cardWhite,
+      isScrollControlled: true,
+      backgroundColor: context.lvCard,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(26)),
       ),
-      builder: (ctx) => Padding(
-        padding: const EdgeInsets.fromLTRB(20, 14, 20, 24),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Center(
-              child: Container(
-                width: 38,
-                height: 4,
-                decoration: BoxDecoration(
-                  color: LvColors.divider,
-                  borderRadius: BorderRadius.circular(99),
-                ),
-              ),
-            ),
-            const SizedBox(height: 14),
-            const Text(
-              '敏感记录明细',
-              style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
-            ),
-            const SizedBox(height: 10),
-            if (events.isEmpty)
-              const Padding(
-                padding: EdgeInsets.symmetric(vertical: 14),
-                child: Text(
-                  '今天一切安好，没有检测到关闭共享、模拟定位或异常离线记录。',
-                  style: TextStyle(
-                    fontSize: 13.5,
-                    color: LvColors.textSecondary,
-                  ),
-                ),
-              )
-            else
-              for (final e in events)
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: const Icon(
-                    Icons.shield_outlined,
-                    color: LvColors.dangerRed,
-                  ),
-                  title: Text(
-                    e,
-                    style: const TextStyle(
-                      fontSize: 13.5,
-                      fontWeight: FontWeight.w600,
+      builder: (ctx) {
+        final adaptive = ctx.lvColors;
+        final maxSheetHeight = MediaQuery.sizeOf(ctx).height * 0.72;
+        return SafeArea(
+          top: false,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: maxSheetHeight),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(20, 14, 20, 20),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Center(
+                    child: Container(
+                      width: 38,
+                      height: 4,
+                      decoration: BoxDecoration(
+                        color: adaptive.divider,
+                        borderRadius: BorderRadius.circular(99),
+                      ),
                     ),
                   ),
-                ),
-          ],
-        ),
+                  const SizedBox(height: 14),
+                  Text(
+                    isToday ? '今天敏感记录明细' : '$dayLabel 敏感记录明细',
+                    style: TextStyle(
+                      fontSize: 17,
+                      fontWeight: FontWeight.w800,
+                      color: adaptive.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  if (events.isEmpty)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 14),
+                      child: Text(
+                        '$dayLabel一切安好，没有检测到关闭共享、模拟定位或异常离线记录。',
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          color: adaptive.textSecondary,
+                          height: 1.48,
+                        ),
+                      ),
+                    )
+                  else
+                    Flexible(
+                      child: ListView.separated(
+                        shrinkWrap: true,
+                        itemCount: events.length,
+                        separatorBuilder: (_, _) =>
+                            Divider(height: 1, color: adaptive.divider),
+                        itemBuilder: (_, idx) => ListTile(
+                          contentPadding: EdgeInsets.zero,
+                          leading: Icon(
+                            Icons.shield_outlined,
+                            color: adaptive.dangerText,
+                          ),
+                          title: Text(
+                            events[idx],
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w600,
+                              color: adaptive.textPrimary,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _IosSandboxPrivacyNotice extends StatelessWidget {
+  @override
+  Widget build(BuildContext context) {
+    final adaptive = context.lvColors;
+    return Container(
+      key: const ValueKey('ios-usage-privacy-notice'),
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+      decoration: BoxDecoration(
+        color: adaptive.surfaceBg,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: adaptive.hairline),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(top: 1.5),
+            child: Icon(
+              Icons.privacy_tip_outlined,
+              size: 16,
+              color: adaptive.limeText,
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              'iOS 系统沙盒限制不开放跨应用时长，已为你保留网络、足迹与步态守护',
+              style: TextStyle(
+                fontSize: 12.5,
+                height: 1.48,
+                fontWeight: FontWeight.w500,
+                color: adaptive.textSecondary,
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -823,14 +1230,17 @@ class _PhoneReportScreenState extends ConsumerState<PhoneReportScreen> {
 class _WaitingPartnerReportEmptyState extends StatelessWidget {
   const _WaitingPartnerReportEmptyState({
     required this.partnerName,
+    required this.isRefreshing,
     required this.onRefresh,
   });
 
   final String partnerName;
-  final Future<void> Function() onRefresh;
+  final bool isRefreshing;
+  final VoidCallback onRefresh;
 
   @override
   Widget build(BuildContext context) {
+    final adaptive = context.lvColors;
     return LayoutBuilder(
       builder: (context, constraints) => SingleChildScrollView(
         physics: const AlwaysScrollableScrollPhysics(),
@@ -848,23 +1258,23 @@ class _WaitingPartnerReportEmptyState extends StatelessWidget {
                 children: [
                   const LvCoupleHeartsDoodle(size: 76),
                   const SizedBox(height: 16),
-                  const Text(
+                  Text(
                     '正在等待 Ta 的今日手机报告同步...',
                     textAlign: TextAlign.center,
                     style: TextStyle(
                       fontSize: 17,
                       fontWeight: FontWeight.w900,
-                      color: LvColors.textPrimary,
+                      color: adaptive.textPrimary,
                     ),
                   ),
                   const SizedBox(height: 8),
                   Text(
                     '等 $partnerName 打开绿了么并授权使用时长权限后，今天的亮屏时长、停留地点和网络记录就会悄悄汇总到这里。',
                     textAlign: TextAlign.center,
-                    style: const TextStyle(
+                    style: TextStyle(
                       fontSize: 13,
                       height: 1.5,
-                      color: LvColors.textSecondary,
+                      color: adaptive.textSecondary,
                     ),
                   ),
                   const SizedBox(height: 20),
@@ -873,7 +1283,127 @@ class _WaitingPartnerReportEmptyState extends StatelessWidget {
                     icon: Icons.refresh_rounded,
                     backgroundColor: LvColors.limePrimary,
                     foregroundColor: LvColors.charcoal,
-                    onPressed: () => onRefresh(),
+                    loading: isRefreshing,
+                    onPressed: onRefresh,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _LocalZeroDataEmptyState extends StatelessWidget {
+  const _LocalZeroDataEmptyState({
+    required this.avatarKey,
+    required this.avatarImageB64,
+    required this.dayLabel,
+    required this.isIos,
+    required this.usageStatsGranted,
+    required this.isRefreshing,
+    required this.onRefresh,
+    required this.onOpenPermissions,
+  });
+
+  final String avatarKey;
+  final String? avatarImageB64;
+  final String dayLabel;
+  final bool isIos;
+  final bool usageStatsGranted;
+  final bool isRefreshing;
+  final VoidCallback onRefresh;
+  final VoidCallback onOpenPermissions;
+
+  @override
+  Widget build(BuildContext context) {
+    final adaptive = context.lvColors;
+    return LayoutBuilder(
+      builder: (context, constraints) => SingleChildScrollView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.all(20),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            minHeight: math.max(0.0, constraints.maxHeight - 40),
+          ),
+          child: Center(
+            child: LvSurfaceCard(
+              key: const ValueKey('local-zero-report-empty-card'),
+              radius: 26,
+              padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 26),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Stack(
+                    clipBehavior: Clip.none,
+                    children: [
+                      LvAvatarView(
+                        imageBase64: avatarImageB64,
+                        avatarKey: avatarKey,
+                        size: 62,
+                        borderColor: LvColors.limePrimary,
+                        borderWidth: 2.5,
+                        showShadow: true,
+                      ),
+                      const Positioned(
+                        top: -4,
+                        right: -10,
+                        child: LvSparkleDoodle(size: 18, color: LvColors.coral),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 16),
+                  Text(
+                    '$dayLabel还没有采集到本机使用数据',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 16.5,
+                      fontWeight: FontWeight.w800,
+                      color: adaptive.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    isIos
+                        ? '开启实时定位与网络守护后，你的停留足迹、网络切换和作息节律会自动沉淀在这里。'
+                        : '开启使用统计与定位守护权限后，你的亮屏时长、解锁节奏、网络与足迹都会自动整理保存在本机。',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 13,
+                      height: 1.5,
+                      color: adaptive.textSecondary,
+                    ),
+                  ),
+                  if (isIos) ...[
+                    const SizedBox(height: 14),
+                    _IosSandboxPrivacyNotice(),
+                  ],
+                  const SizedBox(height: 18),
+                  Wrap(
+                    spacing: 10,
+                    runSpacing: 10,
+                    alignment: WrapAlignment.center,
+                    children: [
+                      LvTactileButton(
+                        label: '刷新看看',
+                        icon: Icons.refresh_rounded,
+                        backgroundColor: LvColors.limePrimary,
+                        foregroundColor: LvColors.charcoal,
+                        loading: isRefreshing,
+                        onPressed: onRefresh,
+                      ),
+                      if (!isIos && !usageStatsGranted)
+                        LvTactileButton(
+                          label: '权限守护体检',
+                          icon: Icons.health_and_safety_outlined,
+                          backgroundColor: adaptive.cardElevated,
+                          foregroundColor: adaptive.textPrimary,
+                          borderColor: adaptive.hairline,
+                          onPressed: onOpenPermissions,
+                        ),
+                    ],
                   ),
                 ],
               ),
@@ -900,113 +1430,116 @@ class _StayMiniRouteCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final adaptive = context.lvColors;
     return SizedBox(
       width: 218,
-      child: LvSurfaceCard(
-        padding: EdgeInsets.zero,
-        radius: 22,
-        onTap: onTap,
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(21),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              // Stylized vector mini-route preview header
-              SizedBox(
-                height: 68,
-                width: double.infinity,
-                child: Stack(
-                  children: [
-                    Positioned.fill(
-                      child: CustomPaint(
-                        painter: _MiniRoutePreviewPainter(
-                          variant: variantIndex,
-                        ),
-                      ),
-                    ),
-                    Positioned(
-                      left: 10,
-                      top: 9,
-                      child: LvPillBadge(
-                        label: '停留 ${stay.formattedDuration}',
-                        backgroundColor: LvColors.cardWhite.withValues(
-                          alpha: 0.94,
-                        ),
-                        foregroundColor: LvColors.coral,
-                        borderColor: LvColors.coral.withValues(alpha: 0.25),
-                        fontSize: 10.5,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 8,
-                          vertical: 3,
-                        ),
-                      ),
-                    ),
-                    Positioned(
-                      right: 10,
-                      top: 10,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 7,
-                          vertical: 3,
-                        ),
-                        decoration: BoxDecoration(
-                          color: LvColors.charcoal.withValues(alpha: 0.72),
-                          borderRadius: BorderRadius.circular(999),
-                        ),
-                        child: Text(
-                          startTimeLabel,
-                          style: const TextStyle(
-                            fontSize: 10,
-                            fontWeight: FontWeight.w700,
-                            color: Colors.white,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 158),
+        child: LvSurfaceCard(
+          padding: EdgeInsets.zero,
+          radius: 22,
+          onTap: onTap,
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(21),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                // Stylized vector mini-route preview header
+                SizedBox(
+                  height: 68,
+                  width: double.infinity,
+                  child: Stack(
+                    children: [
+                      Positioned.fill(
+                        child: CustomPaint(
+                          painter: _MiniRoutePreviewPainter(
+                            variant: variantIndex,
+                            isDark: adaptive.isDark,
                           ),
                         ),
                       ),
-                    ),
-                  ],
+                      Positioned(
+                        left: 10,
+                        top: 9,
+                        child: LvPillBadge(
+                          label: '停留 ${stay.formattedDuration}',
+                          backgroundColor: adaptive.card.withValues(alpha: 0.94),
+                          foregroundColor: adaptive.coralText,
+                          borderColor:
+                              adaptive.coralText.withValues(alpha: 0.25),
+                          fontSize: 10.5,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 3,
+                          ),
+                        ),
+                      ),
+                      Positioned(
+                        right: 10,
+                        top: 10,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 7,
+                            vertical: 3,
+                          ),
+                          decoration: BoxDecoration(
+                            color: LvColors.charcoal.withValues(alpha: 0.78),
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Text(
+                            startTimeLabel,
+                            style: const TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.w700,
+                              color: Colors.white,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
-              ),
-              Expanded(
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    mainAxisSize: MainAxisSize.min,
                     children: [
                       Text(
                         stay.placeLabel,
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 13.5,
                           height: 1.28,
                           fontWeight: FontWeight.w800,
-                          color: LvColors.textPrimary,
+                          color: adaptive.textPrimary,
                         ),
                       ),
-                      const Row(
+                      const SizedBox(height: 8),
+                      Row(
                         children: [
                           Text(
                             '查看足迹',
                             style: TextStyle(
                               fontSize: 11,
                               fontWeight: FontWeight.w700,
-                              color: LvColors.limeDeep,
+                              color: adaptive.limeText,
                             ),
                           ),
-                          SizedBox(width: 2),
+                          const SizedBox(width: 2),
                           Icon(
                             Icons.chevron_right_rounded,
                             size: 14,
-                            color: LvColors.limeDeep,
+                            color: adaptive.limeText,
                           ),
                         ],
                       ),
                     ],
                   ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
@@ -1015,23 +1548,27 @@ class _StayMiniRouteCard extends StatelessWidget {
 }
 
 class _MiniRoutePreviewPainter extends CustomPainter {
-  const _MiniRoutePreviewPainter({required this.variant});
+  const _MiniRoutePreviewPainter({
+    required this.variant,
+    required this.isDark,
+  });
 
   final int variant;
+  final bool isDark;
 
   @override
   void paint(Canvas canvas, Size size) {
     final w = size.width;
     final h = size.height;
 
-    // Clean soft warm-paper map base
     canvas.drawRect(
       Offset.zero & size,
-      Paint()..color = const Color(0xFFF1F4EC),
+      Paint()
+        ..color = isDark ? const Color(0xFF1F2722) : const Color(0xFFF1F4EC),
     );
 
-    // Subtle park block & crisp street grid
-    final blockPaint = Paint()..color = const Color(0xFFE4EEDB);
+    final blockPaint = Paint()
+      ..color = isDark ? const Color(0xFF28342A) : const Color(0xFFE4EEDB);
     canvas.drawRRect(
       RRect.fromRectAndRadius(
         Rect.fromLTWH(w * 0.56, h * 0.14, w * 0.34, h * 0.44),
@@ -1041,7 +1578,8 @@ class _MiniRoutePreviewPainter extends CustomPainter {
     );
 
     final gridPaint = Paint()
-      ..color = Colors.white.withValues(alpha: 0.85)
+      ..color = (isDark ? Colors.white : Colors.white)
+          .withValues(alpha: isDark ? 0.10 : 0.85)
       ..style = PaintingStyle.stroke
       ..strokeWidth = 1.6;
 
@@ -1052,7 +1590,6 @@ class _MiniRoutePreviewPainter extends CustomPainter {
       canvas.drawLine(Offset(w * xFrac, 0), Offset(w * xFrac, h), gridPaint);
     }
 
-    // Crisp curved route approaching the stay pin
     final pinX = w * (0.64 + (variant % 3) * 0.06);
     final pinY = h * (0.56 - (variant % 2) * 0.10);
 
@@ -1067,24 +1604,21 @@ class _MiniRoutePreviewPainter extends CustomPainter {
         pinY,
       );
 
-    // Crisp lime route line
     canvas.drawPath(
       routePath,
       Paint()
-        ..color = LvColors.limeDeep
+        ..color = isDark ? LvColors.limePrimary : LvColors.limeDeep
         ..style = PaintingStyle.stroke
         ..strokeWidth = 2.4
         ..strokeCap = StrokeCap.round,
     );
 
-    // Start dot
     canvas.drawCircle(
       Offset(w * 0.08, h * 0.82),
       3.0,
-      Paint()..color = LvColors.charcoal,
+      Paint()..color = isDark ? LvColors.darkTextPrimary : LvColors.charcoal,
     );
 
-    // Coral marker pin
     final pinPos = Offset(pinX, pinY);
     canvas.drawCircle(
       pinPos,
@@ -1095,7 +1629,7 @@ class _MiniRoutePreviewPainter extends CustomPainter {
       pinPos,
       5.5,
       Paint()
-        ..color = Colors.white
+        ..color = isDark ? LvColors.darkCard : Colors.white
         ..style = PaintingStyle.stroke
         ..strokeWidth = 1.8,
     );
@@ -1103,7 +1637,7 @@ class _MiniRoutePreviewPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _MiniRoutePreviewPainter oldDelegate) =>
-      oldDelegate.variant != variant;
+      oldDelegate.variant != variant || oldDelegate.isDark != isDark;
 }
 
 class _WatermarkMetricCard extends StatelessWidget {
@@ -1111,10 +1645,10 @@ class _WatermarkMetricCard extends StatelessWidget {
     required this.label,
     required this.watermark,
     required this.valueChild,
-    this.height,
-    this.backgroundColor = LvColors.cardWhite,
+    this.minHeight,
+    this.backgroundColor,
     this.borderColor,
-    this.labelColor = LvColors.textSecondary,
+    this.labelColor,
     this.watermarkColor,
     this.showChevron = false,
     this.onTap,
@@ -1123,16 +1657,21 @@ class _WatermarkMetricCard extends StatelessWidget {
   final String label;
   final LvWatermarkType watermark;
   final Widget valueChild;
-  final double? height;
-  final Color backgroundColor;
+  final double? minHeight;
+  final Color? backgroundColor;
   final Color? borderColor;
-  final Color labelColor;
+  final Color? labelColor;
   final Color? watermarkColor;
   final bool showChevron;
   final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
+    final adaptive = context.lvColors;
+    final resolvedLabelColor = labelColor ?? adaptive.textSecondary;
+    final isDanger = resolvedLabelColor == adaptive.dangerText ||
+        resolvedLabelColor == LvColors.dangerRed;
+
     final inner = ClipRRect(
       borderRadius: BorderRadius.circular(21),
       child: Stack(
@@ -1143,8 +1682,8 @@ class _WatermarkMetricCard extends StatelessWidget {
             child: LvWatermarkIcon(
               type: watermark,
               size: 62,
-              color: watermarkColor ?? LvColors.charcoal,
-              opacity: 0.045,
+              color: watermarkColor ?? adaptive.textPrimary,
+              opacity: adaptive.isDark ? 0.06 : 0.045,
             ),
           ),
           Padding(
@@ -1156,9 +1695,11 @@ class _WatermarkMetricCard extends StatelessWidget {
                 Row(
                   children: [
                     _GreenDot(
-                      color: labelColor == LvColors.dangerRed
-                          ? LvColors.dangerRed
-                          : LvColors.limeDeep,
+                      color: isDanger
+                          ? adaptive.dangerText
+                          : (adaptive.isDark
+                              ? LvColors.limePrimary
+                              : LvColors.limeDeep),
                     ),
                     const SizedBox(width: 6),
                     Expanded(
@@ -1168,19 +1709,20 @@ class _WatermarkMetricCard extends StatelessWidget {
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
                           fontSize: 12,
-                          color: labelColor,
+                          color: resolvedLabelColor,
                           fontWeight: FontWeight.w700,
                         ),
                       ),
                     ),
                     if (showChevron)
-                      const Icon(
+                      Icon(
                         Icons.chevron_right_rounded,
                         size: 16,
-                        color: LvColors.textMuted,
+                        color: adaptive.textMuted,
                       ),
                   ],
                 ),
+                const SizedBox(height: 8),
                 valueChild,
               ],
             ),
@@ -1189,15 +1731,19 @@ class _WatermarkMetricCard extends StatelessWidget {
       ),
     );
 
-    final card = LvSurfaceCard(
+    return LvSurfaceCard(
       padding: EdgeInsets.zero,
       radius: 22,
-      color: backgroundColor,
-      borderColor: borderColor,
+      color: backgroundColor ?? adaptive.card,
+      borderColor: borderColor ?? adaptive.hairline,
       onTap: onTap,
-      child: height != null ? SizedBox(height: height, child: inner) : inner,
+      child: minHeight != null
+          ? ConstrainedBox(
+              constraints: BoxConstraints(minHeight: minHeight!),
+              child: inner,
+            )
+          : inner,
     );
-    return card;
   }
 }
 
@@ -1205,13 +1751,21 @@ class _NetworkTimelineCard extends StatelessWidget {
   const _NetworkTimelineCard({
     required this.intervals,
     required this.timeFmt,
+    required this.dayLabel,
+    required this.isToday,
   });
 
   final List<NetworkInterval> intervals;
   final DateFormat timeFmt;
+  final String dayLabel;
+  final bool isToday;
 
   @override
   Widget build(BuildContext context) {
+    final adaptive = context.lvColors;
+    final wifiColor =
+        adaptive.isDark ? LvColors.limePrimary : LvColors.limeDeep;
+
     return LvSurfaceCard(
       padding: EdgeInsets.zero,
       radius: 22,
@@ -1219,13 +1773,14 @@ class _NetworkTimelineCard extends StatelessWidget {
         borderRadius: BorderRadius.circular(21),
         child: Stack(
           children: [
-            const Positioned(
+            Positioned(
               right: -12,
               top: -12,
               child: LvWatermarkIcon(
                 type: LvWatermarkType.wifi,
                 size: 68,
-                opacity: 0.04,
+                color: adaptive.textPrimary,
+                opacity: adaptive.isDark ? 0.055 : 0.04,
               ),
             ),
             Padding(
@@ -1233,35 +1788,39 @@ class _NetworkTimelineCard extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Row(
+                  Row(
                     children: [
                       Icon(
                         Icons.wifi_rounded,
-                        color: LvColors.limeDeep,
+                        color: wifiColor,
                         size: 19,
                       ),
-                      SizedBox(width: 8),
-                      Text(
-                        '网络记录',
-                        style: TextStyle(
-                          fontSize: 15,
-                          fontWeight: FontWeight.w800,
-                          color: LvColors.textPrimary,
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          isToday ? '网络记录' : '网络记录 · $dayLabel',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w800,
+                            color: adaptive.textPrimary,
+                          ),
                         ),
                       ),
-                      Spacer(),
-                      _LegendDot(color: LvColors.limeDeep, label: 'Wi-Fi'),
-                      SizedBox(width: 10),
-                      _LegendDot(color: LvColors.coral, label: '5G/4G'),
+                      const SizedBox(width: 6),
+                      _LegendDot(color: wifiColor, label: 'Wi-Fi'),
+                      const SizedBox(width: 10),
+                      const _LegendDot(color: LvColors.coral, label: '5G/4G'),
                     ],
                   ),
                   const SizedBox(height: 12),
                   if (intervals.isEmpty)
-                    const Text(
-                      '今天还没有记录到网络切换。',
+                    Text(
+                      '$dayLabel还没有记录到网络切换。',
                       style: TextStyle(
                         fontSize: 12.5,
-                        color: LvColors.textSecondary,
+                        color: adaptive.textSecondary,
                       ),
                     )
                   else ...[
@@ -1283,7 +1842,7 @@ class _NetworkTimelineCard extends StatelessWidget {
                                 ),
                                 child: Container(
                                   color: intervals[i].isWifi
-                                      ? LvColors.limeDeep
+                                      ? wifiColor
                                       : LvColors.coral,
                                 ),
                               ),
@@ -1299,25 +1858,25 @@ class _NetworkTimelineCard extends StatelessWidget {
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
                         Text(
-                          timeFmt.format(intervals.first.startTime),
-                          style: const TextStyle(
+                          timeFmt.format(intervals.first.startTime.toLocal()),
+                          style: TextStyle(
                             fontSize: 10.5,
-                            color: LvColors.textMuted,
+                            color: adaptive.textMuted,
                             fontWeight: FontWeight.w600,
                           ),
                         ),
                         Text(
-                          timeFmt.format(intervals.last.endTime),
-                          style: const TextStyle(
+                          timeFmt.format(intervals.last.endTime.toLocal()),
+                          style: TextStyle(
                             fontSize: 10.5,
-                            color: LvColors.textMuted,
+                            color: adaptive.textMuted,
                             fontWeight: FontWeight.w600,
                           ),
                         ),
                       ],
                     ),
                     const SizedBox(height: 10),
-                    const Divider(height: 1),
+                    Divider(height: 1, color: adaptive.divider),
                     const SizedBox(height: 8),
                     for (final net in intervals)
                       Padding(
@@ -1329,8 +1888,8 @@ class _NetworkTimelineCard extends StatelessWidget {
                               height: 26,
                               decoration: BoxDecoration(
                                 color: net.isWifi
-                                    ? LvColors.limeTint
-                                    : LvColors.coralSoft,
+                                    ? adaptive.limeTint
+                                    : adaptive.coralSoft,
                                 borderRadius: BorderRadius.circular(8),
                               ),
                               child: Icon(
@@ -1339,8 +1898,8 @@ class _NetworkTimelineCard extends StatelessWidget {
                                     : Icons.signal_cellular_alt_rounded,
                                 size: 15,
                                 color: net.isWifi
-                                    ? LvColors.limeDeep
-                                    : LvColors.coral,
+                                    ? adaptive.limeText
+                                    : adaptive.coralText,
                               ),
                             ),
                             const SizedBox(width: 10),
@@ -1349,19 +1908,19 @@ class _NetworkTimelineCard extends StatelessWidget {
                                 net.label,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
+                                style: TextStyle(
                                   fontSize: 13.5,
                                   fontWeight: FontWeight.w700,
-                                  color: LvColors.textPrimary,
+                                  color: adaptive.textPrimary,
                                 ),
                               ),
                             ),
                             const SizedBox(width: 8),
                             Text(
-                              '${timeFmt.format(net.startTime)} - ${timeFmt.format(net.endTime)}',
-                              style: const TextStyle(
+                              '${timeFmt.format(net.startTime.toLocal())} - ${timeFmt.format(net.endTime.toLocal())}',
+                              style: TextStyle(
                                 fontSize: 12,
-                                color: LvColors.textMuted,
+                                color: adaptive.textMuted,
                                 fontWeight: FontWeight.w600,
                               ),
                             ),
@@ -1387,6 +1946,7 @@ class _LegendDot extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final adaptive = context.lvColors;
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -1398,10 +1958,10 @@ class _LegendDot extends StatelessWidget {
         const SizedBox(width: 4),
         Text(
           label,
-          style: const TextStyle(
+          style: TextStyle(
             fontSize: 11,
             fontWeight: FontWeight.w700,
-            color: LvColors.textSecondary,
+            color: adaptive.textSecondary,
           ),
         ),
       ],
@@ -1412,15 +1972,19 @@ class _LegendDot extends StatelessWidget {
 class _AppUsageBarRow extends StatelessWidget {
   const _AppUsageBarRow({
     required this.entry,
+    required this.maxDurationMinutes,
     required this.isLast,
   });
 
   final AppUsageEntry entry;
+  final int maxDurationMinutes;
   final bool isLast;
 
   @override
   Widget build(BuildContext context) {
-    final targetRatio = (entry.durationMinutes / 180).clamp(0.08, 1.0);
+    final adaptive = context.lvColors;
+    final denominator = math.max(1, maxDurationMinutes);
+    final targetRatio = (entry.durationMinutes / denominator).clamp(0.08, 1.0);
     return Padding(
       padding: EdgeInsets.only(bottom: isLast ? 0 : 12),
       child: Column(
@@ -1428,30 +1992,46 @@ class _AppUsageBarRow extends StatelessWidget {
         children: [
           Row(
             children: [
-              Text(
-                entry.appName,
-                style: const TextStyle(
-                  fontSize: 13.5,
-                  fontWeight: FontWeight.w700,
-                  color: LvColors.textPrimary,
+              Expanded(
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Flexible(
+                      child: Text(
+                        entry.appName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w700,
+                          color: adaptive.textPrimary,
+                        ),
+                      ),
+                    ),
+                    if (entry.isVideoOrSocial) ...[
+                      const SizedBox(width: 6),
+                      LvPillBadge(
+                        label: '视频娱乐',
+                        backgroundColor: adaptive.coralSoft,
+                        foregroundColor: adaptive.coralText,
+                        fontSize: 9.5,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
+                      ),
+                    ],
+                  ],
                 ),
               ),
-              if (entry.isVideoOrSocial) ...[
-                const SizedBox(width: 6),
-                const LvPillBadge(
-                  label: '视频娱乐',
-                  backgroundColor: LvColors.coralSoft,
-                  foregroundColor: LvColors.coral,
-                  fontSize: 9.5,
-                  padding: EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                ),
-              ],
-              const Spacer(),
+              const SizedBox(width: 8),
               Text(
                 '${entry.durationMinutes} 分钟 · 打开 ${entry.openCount} 次',
-                style: const TextStyle(
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
                   fontSize: 12,
-                  color: LvColors.textSecondary,
+                  color: adaptive.textSecondary,
                   fontWeight: FontWeight.w600,
                 ),
               ),
@@ -1468,10 +2048,12 @@ class _AppUsageBarRow extends StatelessWidget {
                 child: LinearProgressIndicator(
                   value: value,
                   minHeight: 7,
-                  backgroundColor: LvColors.surfaceBg,
+                  backgroundColor: adaptive.surfaceBg,
                   color: entry.isVideoOrSocial
                       ? LvColors.coral
-                      : LvColors.limeDeep,
+                      : (adaptive.isDark
+                          ? LvColors.limePrimary
+                          : LvColors.limeDeep),
                 ),
               );
             },
@@ -1501,9 +2083,15 @@ class _GreenDot extends StatelessWidget {
 }
 
 class _DonutRingPainter extends CustomPainter {
-  const _DonutRingPainter({required this.progress});
+  const _DonutRingPainter({
+    required this.progress,
+    required this.trackColor,
+    required this.arcColor,
+  });
 
   final double progress;
+  final Color trackColor;
+  final Color arcColor;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -1511,13 +2099,13 @@ class _DonutRingPainter extends CustomPainter {
     final radius = math.min(size.width, size.height) / 2 - 8;
 
     final trackPaint = Paint()
-      ..color = LvColors.divider
+      ..color = trackColor
       ..style = PaintingStyle.stroke
       ..strokeWidth = 9.5
       ..strokeCap = StrokeCap.round;
 
     final arcPaint = Paint()
-      ..color = LvColors.limeDeep
+      ..color = arcColor
       ..style = PaintingStyle.stroke
       ..strokeWidth = 9.5
       ..strokeCap = StrokeCap.round;
@@ -1534,7 +2122,9 @@ class _DonutRingPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _DonutRingPainter oldDelegate) =>
-      oldDelegate.progress != progress;
+      oldDelegate.progress != progress ||
+      oldDelegate.trackColor != trackColor ||
+      oldDelegate.arcColor != arcColor;
 }
 
 class _PartnerSelfPillSwitcher extends StatelessWidget {
@@ -1558,12 +2148,13 @@ class _PartnerSelfPillSwitcher extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final adaptive = context.lvColors;
     return Container(
       padding: const EdgeInsets.all(3),
       decoration: BoxDecoration(
-        color: LvColors.cardWhite,
+        color: adaptive.card,
         borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: LvColors.cardBorder),
+        border: Border.all(color: adaptive.hairline),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -1573,7 +2164,6 @@ class _PartnerSelfPillSwitcher extends StatelessWidget {
             label: 'Ta 的报告',
             avatarKey: partnerAvatarKey,
             avatarB64: partnerAvatarB64,
-            activeAccent: LvColors.limePrimary,
             onTap: onSelectPartner,
           ),
           const SizedBox(width: 2),
@@ -1582,7 +2172,6 @@ class _PartnerSelfPillSwitcher extends StatelessWidget {
             label: '我的报告',
             avatarKey: myAvatarKey,
             avatarB64: myAvatarB64,
-            activeAccent: LvColors.limePrimary,
             onTap: onSelectSelf,
           ),
         ],
@@ -1597,7 +2186,6 @@ class _SwitcherChip extends StatelessWidget {
     required this.label,
     required this.avatarKey,
     required this.avatarB64,
-    required this.activeAccent,
     required this.onTap,
   });
 
@@ -1605,11 +2193,16 @@ class _SwitcherChip extends StatelessWidget {
   final String label;
   final String avatarKey;
   final String? avatarB64;
-  final Color activeAccent;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
+    final adaptive = context.lvColors;
+    final activeBg =
+        adaptive.isDark ? LvColors.limePrimary : LvColors.charcoal;
+    final activeFg =
+        adaptive.isDark ? LvColors.charcoal : LvColors.limePrimary;
+
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: onTap,
@@ -1618,7 +2211,7 @@ class _SwitcherChip extends StatelessWidget {
         curve: Curves.easeOutCubic,
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
         decoration: BoxDecoration(
-          color: selected ? LvColors.charcoal : Colors.transparent,
+          color: selected ? activeBg : Colors.transparent,
           borderRadius: BorderRadius.circular(999),
         ),
         child: Row(
@@ -1628,7 +2221,7 @@ class _SwitcherChip extends StatelessWidget {
               imageBase64: avatarB64,
               avatarKey: avatarKey,
               size: 18,
-              borderColor: selected ? activeAccent : LvColors.cardBorder,
+              borderColor: selected ? activeFg : adaptive.hairline,
               borderWidth: 1.2,
             ),
             const SizedBox(width: 5),
@@ -1637,7 +2230,7 @@ class _SwitcherChip extends StatelessWidget {
               style: TextStyle(
                 fontSize: 12,
                 fontWeight: FontWeight.w800,
-                color: selected ? activeAccent : LvColors.textSecondary,
+                color: selected ? activeFg : adaptive.textSecondary,
               ),
             ),
           ],
@@ -1648,8 +2241,8 @@ class _SwitcherChip extends StatelessWidget {
 }
 
 /// Editorial Sleep Rhythm Card ("昨夜作息节奏") showing last-night active time,
-/// morning first unlock time, vector moon/sun badges, and a soft coral/lime
-/// sleep quality summary pill.
+/// morning first unlock time, neutral empty-data badge when no data exists,
+/// and WCAG AA high-contrast status chips.
 class _SleepRhythmCard extends StatelessWidget {
   const _SleepRhythmCard({required this.rhythm});
 
@@ -1657,11 +2250,40 @@ class _SleepRhythmCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final isLate = rhythm.isLateNight;
-    final statusBg = isLate ? LvColors.coralSoft : LvColors.limeTint;
-    final statusFg = isLate ? LvColors.coral : LvColors.limeDeep;
-    final statusBorder = (isLate ? LvColors.coral : LvColors.limeDeep)
-        .withValues(alpha: 0.24);
+    final adaptive = context.lvColors;
+    final hasNoData = rhythm.lastNightActiveLabel == '暂无记录' &&
+        rhythm.morningFirstUnlockLabel == '暂无记录';
+    final isLate = !hasNoData && rhythm.isLateNight;
+
+    final Color statusBg;
+    final Color statusFg;
+    final Color statusBorder;
+    final String statusLabel;
+    final IconData statusIcon;
+    final IconData noteIcon;
+
+    if (hasNoData) {
+      statusBg = adaptive.surfaceBg;
+      statusFg = adaptive.textMuted;
+      statusBorder = adaptive.hairline;
+      statusLabel = '暂无作息数据';
+      statusIcon = Icons.schedule_rounded;
+      noteIcon = Icons.info_outline_rounded;
+    } else if (isLate) {
+      statusBg = adaptive.coralSoft;
+      statusFg = adaptive.coralText;
+      statusBorder = adaptive.coralText.withValues(alpha: 0.24);
+      statusLabel = '偏晚休息';
+      statusIcon = Icons.bedtime_rounded;
+      noteIcon = Icons.favorite_rounded;
+    } else {
+      statusBg = adaptive.limeTint;
+      statusFg = adaptive.limeText;
+      statusBorder = adaptive.limeText.withValues(alpha: 0.24);
+      statusLabel = '作息规律';
+      statusIcon = Icons.wb_sunny_rounded;
+      noteIcon = Icons.check_circle_rounded;
+    }
 
     return LvSurfaceCard(
       radius: 22,
@@ -1675,7 +2297,7 @@ class _SleepRhythmCard extends StatelessWidget {
                 width: 30,
                 height: 30,
                 decoration: BoxDecoration(
-                  color: isLate ? LvColors.coralSoft : LvColors.limeTint,
+                  color: statusBg,
                   borderRadius: BorderRadius.circular(10),
                 ),
                 alignment: Alignment.center,
@@ -1686,26 +2308,28 @@ class _SleepRhythmCard extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 9),
-              const Expanded(
+              Expanded(
                 child: Text(
                   '昨夜作息节奏',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     fontSize: 15,
                     fontWeight: FontWeight.w800,
-                    color: LvColors.textPrimary,
+                    color: adaptive.textPrimary,
                   ),
                 ),
               ),
+              const SizedBox(width: 6),
               LvPillBadge(
-                label: isLate ? '偏晚休息' : '作息规律',
-                icon: isLate
-                    ? Icons.bedtime_rounded
-                    : Icons.wb_sunny_rounded,
+                label: statusLabel,
+                icon: statusIcon,
                 backgroundColor: statusBg,
                 foregroundColor: statusFg,
                 borderColor: statusBorder,
                 fontSize: 10.5,
-                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
               ),
             ],
           ),
@@ -1718,12 +2342,12 @@ class _SleepRhythmCard extends StatelessWidget {
                   child: Container(
                     padding: const EdgeInsets.all(13),
                     decoration: BoxDecoration(
-                      color: LvColors.surfaceBg,
+                      color: adaptive.surfaceBg,
                       borderRadius: BorderRadius.circular(14),
                       border: Border.all(
                         color: isLate
-                            ? LvColors.coral.withValues(alpha: 0.28)
-                            : LvColors.cardBorder,
+                            ? adaptive.coralText.withValues(alpha: 0.28)
+                            : adaptive.hairline,
                       ),
                     ),
                     child: Column(
@@ -1735,21 +2359,21 @@ class _SleepRhythmCard extends StatelessWidget {
                               width: 24,
                               height: 24,
                               decoration: BoxDecoration(
-                                color: LvColors.cardWhite,
+                                color: adaptive.card,
                                 borderRadius: BorderRadius.circular(8),
-                                border: Border.all(color: LvColors.cardBorder),
+                                border: Border.all(color: adaptive.hairline),
                               ),
                               alignment: Alignment.center,
                               child: Icon(
                                 Icons.nightlight_round,
                                 size: 13,
                                 color: isLate
-                                    ? LvColors.coral
-                                    : LvColors.charcoal,
+                                    ? adaptive.coralText
+                                    : adaptive.textPrimary,
                               ),
                             ),
                             const SizedBox(width: 6),
-                            const Flexible(
+                            Flexible(
                               child: Text(
                                 '最晚亮屏',
                                 maxLines: 1,
@@ -1757,7 +2381,7 @@ class _SleepRhythmCard extends StatelessWidget {
                                 style: TextStyle(
                                   fontSize: 12,
                                   fontWeight: FontWeight.w600,
-                                  color: LvColors.textSecondary,
+                                  color: adaptive.textSecondary,
                                 ),
                               ),
                             ),
@@ -1772,8 +2396,8 @@ class _SleepRhythmCard extends StatelessWidget {
                             fontSize: 20,
                             fontWeight: FontWeight.w800,
                             color: isLate
-                                ? LvColors.coral
-                                : LvColors.textPrimary,
+                                ? adaptive.coralText
+                                : adaptive.textPrimary,
                           ),
                         ),
                       ],
@@ -1788,9 +2412,9 @@ class _SleepRhythmCard extends StatelessWidget {
                   child: Container(
                     padding: const EdgeInsets.all(13),
                     decoration: BoxDecoration(
-                      color: LvColors.surfaceBg,
+                      color: adaptive.surfaceBg,
                       borderRadius: BorderRadius.circular(14),
-                      border: Border.all(color: LvColors.cardBorder),
+                      border: Border.all(color: adaptive.hairline),
                     ),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1801,9 +2425,9 @@ class _SleepRhythmCard extends StatelessWidget {
                               width: 24,
                               height: 24,
                               decoration: BoxDecoration(
-                                color: LvColors.cardWhite,
+                                color: adaptive.card,
                                 borderRadius: BorderRadius.circular(8),
-                                border: Border.all(color: LvColors.cardBorder),
+                                border: Border.all(color: adaptive.hairline),
                               ),
                               alignment: Alignment.center,
                               child: const Icon(
@@ -1813,7 +2437,7 @@ class _SleepRhythmCard extends StatelessWidget {
                               ),
                             ),
                             const SizedBox(width: 6),
-                            const Flexible(
+                            Flexible(
                               child: Text(
                                 '首次解锁',
                                 maxLines: 1,
@@ -1821,7 +2445,7 @@ class _SleepRhythmCard extends StatelessWidget {
                                 style: TextStyle(
                                   fontSize: 12,
                                   fontWeight: FontWeight.w600,
-                                  color: LvColors.textSecondary,
+                                  color: adaptive.textSecondary,
                                 ),
                               ),
                             ),
@@ -1832,10 +2456,10 @@ class _SleepRhythmCard extends StatelessWidget {
                           rhythm.morningFirstUnlockLabel,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontSize: 20,
                             fontWeight: FontWeight.w800,
-                            color: LvColors.textPrimary,
+                            color: adaptive.textPrimary,
                           ),
                         ),
                       ],
@@ -1850,9 +2474,9 @@ class _SleepRhythmCard extends StatelessWidget {
             width: double.infinity,
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
             decoration: BoxDecoration(
-              color: LvColors.surfaceBg,
+              color: adaptive.surfaceBg,
               borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: LvColors.cardBorder),
+              border: Border.all(color: adaptive.hairline),
             ),
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -1860,9 +2484,7 @@ class _SleepRhythmCard extends StatelessWidget {
                 Padding(
                   padding: const EdgeInsets.only(top: 2),
                   child: Icon(
-                    isLate
-                        ? Icons.favorite_rounded
-                        : Icons.check_circle_rounded,
+                    noteIcon,
                     size: 14,
                     color: statusFg,
                   ),
@@ -1871,11 +2493,11 @@ class _SleepRhythmCard extends StatelessWidget {
                 Expanded(
                   child: Text(
                     rhythm.sleepQualityNote,
-                    style: const TextStyle(
+                    style: TextStyle(
                       fontSize: 12.5,
                       height: 1.4,
                       fontWeight: FontWeight.w500,
-                      color: LvColors.textPrimary,
+                      color: adaptive.textPrimary,
                     ),
                   ),
                 ),
@@ -1888,9 +2510,9 @@ class _SleepRhythmCard extends StatelessWidget {
   }
 }
 
-/// Editorial 7-Day Usage Trend Bar Chart Card ("近 7 天用机趋势") with a custom
-/// painted bar chart, dashed average line, interactive day selection, and
-/// segmented toggle between screen time and unlock count.
+/// Editorial 7-Day Usage Trend Bar Chart Card ("近 7 天用机趋势") with a cached
+/// custom painter, collision-free dashed average line, interactive day
+/// selection, and segmented toggle between screen time and unlock count.
 class _WeeklyTrendCard extends StatelessWidget {
   const _WeeklyTrendCard({
     required this.points,
@@ -1916,6 +2538,7 @@ class _WeeklyTrendCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final adaptive = context.lvColors;
     final highlightedIdx = points.isEmpty
         ? 0
         : (selectedIndex != null &&
@@ -1930,7 +2553,7 @@ class _WeeklyTrendCard extends StatelessWidget {
               ? p.unlockCount.toDouble()
               : p.screenTimeMinutes.toDouble(),
         )
-        .toList();
+        .toList(growable: false);
 
     final avgVal = rawValues.isEmpty
         ? 0.0
@@ -1946,9 +2569,13 @@ class _WeeklyTrendCard extends StatelessWidget {
         children: [
           Row(
             children: [
-              const _GreenDot(color: LvColors.limeDeep),
+              _GreenDot(
+                color: adaptive.isDark
+                    ? LvColors.limePrimary
+                    : LvColors.limeDeep,
+              ),
               const SizedBox(width: 7),
-              const Expanded(
+              Expanded(
                 child: Text(
                   '近 7 天用机趋势',
                   maxLines: 1,
@@ -1956,7 +2583,7 @@ class _WeeklyTrendCard extends StatelessWidget {
                   style: TextStyle(
                     fontSize: 15,
                     fontWeight: FontWeight.w800,
-                    color: LvColors.textPrimary,
+                    color: adaptive.textPrimary,
                   ),
                 ),
               ),
@@ -1965,9 +2592,9 @@ class _WeeklyTrendCard extends StatelessWidget {
               Container(
                 padding: const EdgeInsets.all(2.5),
                 decoration: BoxDecoration(
-                  color: LvColors.surfaceBg,
+                  color: adaptive.surfaceBg,
                   borderRadius: BorderRadius.circular(999),
-                  border: Border.all(color: LvColors.cardBorder),
+                  border: Border.all(color: adaptive.hairline),
                 ),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
@@ -1989,14 +2616,14 @@ class _WeeklyTrendCard extends StatelessWidget {
           ),
           const SizedBox(height: 10),
           if (points.isEmpty)
-            const Padding(
-              padding: EdgeInsets.symmetric(vertical: 16),
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 16),
               child: Text(
                 '近 7 天还没有足够的同步记录，保持使用后会自动生成用机趋势柱状图。',
                 style: TextStyle(
                   fontSize: 12.5,
                   height: 1.45,
-                  color: LvColors.textSecondary,
+                  color: adaptive.textSecondary,
                 ),
               ),
             )
@@ -2013,9 +2640,9 @@ class _WeeklyTrendCard extends StatelessWidget {
                         label: showUnlocks
                             ? '${activePoint.shortLabel} · ${activePoint.unlockCount} 次解锁'
                             : '${activePoint.shortLabel} · ${_formatMinutesCompact(activePoint.screenTimeMinutes)}',
-                        backgroundColor: LvColors.limeTint,
-                        foregroundColor: LvColors.charcoal,
-                        borderColor: LvColors.limeDeep.withValues(alpha: 0.22),
+                        backgroundColor: adaptive.limeTint,
+                        foregroundColor: adaptive.limeText,
+                        borderColor: adaptive.limeText.withValues(alpha: 0.22),
                         fontSize: 11,
                         padding: const EdgeInsets.symmetric(
                           horizontal: 9,
@@ -2029,10 +2656,10 @@ class _WeeklyTrendCard extends StatelessWidget {
                   showUnlocks
                       ? '7日均值 ${avgVal.round()} 次'
                       : '7日均值 ${_formatMinutesCompact(avgVal.round())}',
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontSize: 11.5,
                     fontWeight: FontWeight.w700,
-                    color: LvColors.textSecondary,
+                    color: adaptive.textSecondary,
                   ),
                 ),
               ],
@@ -2058,7 +2685,7 @@ class _WeeklyTrendCard extends StatelessWidget {
                         onSelectIndex(idx);
                       },
                       child: SizedBox(
-                        height: 138,
+                        height: 142,
                         width: double.infinity,
                         child: CustomPaint(
                           painter: _WeeklyTrendBarChartPainter(
@@ -2067,6 +2694,7 @@ class _WeeklyTrendCard extends StatelessWidget {
                             showUnlocks: showUnlocks,
                             averageValue: avgVal,
                             animProgress: animVal,
+                            isDark: adaptive.isDark,
                           ),
                         ),
                       ),
@@ -2097,8 +2725,8 @@ class _WeeklyTrendCard extends StatelessWidget {
                                 ? FontWeight.w900
                                 : FontWeight.w600,
                             color: i == highlightedIdx
-                                ? LvColors.charcoal
-                                : LvColors.textMuted,
+                                ? adaptive.textPrimary
+                                : adaptive.textMuted,
                           ),
                         ),
                       ),
@@ -2126,6 +2754,12 @@ class _TrendSegmentTab extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final adaptive = context.lvColors;
+    final activeBg =
+        adaptive.isDark ? LvColors.limePrimary : LvColors.charcoal;
+    final activeFg =
+        adaptive.isDark ? LvColors.charcoal : LvColors.limePrimary;
+
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: onTap,
@@ -2133,7 +2767,7 @@ class _TrendSegmentTab extends StatelessWidget {
         duration: const Duration(milliseconds: 160),
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
         decoration: BoxDecoration(
-          color: selected ? LvColors.charcoal : Colors.transparent,
+          color: selected ? activeBg : Colors.transparent,
           borderRadius: BorderRadius.circular(999),
         ),
         child: Text(
@@ -2141,7 +2775,7 @@ class _TrendSegmentTab extends StatelessWidget {
           style: TextStyle(
             fontSize: 11,
             fontWeight: FontWeight.w800,
-            color: selected ? LvColors.limePrimary : LvColors.textSecondary,
+            color: selected ? activeFg : adaptive.textSecondary,
           ),
         ),
       ),
@@ -2150,12 +2784,13 @@ class _TrendSegmentTab extends StatelessWidget {
 }
 
 class _WeeklyTrendBarChartPainter extends CustomPainter {
-  const _WeeklyTrendBarChartPainter({
+  _WeeklyTrendBarChartPainter({
     required this.values,
     required this.highlightedIndex,
     required this.showUnlocks,
     required this.averageValue,
     required this.animProgress,
+    required this.isDark,
   });
 
   final List<double> values;
@@ -2163,12 +2798,97 @@ class _WeeklyTrendBarChartPainter extends CustomPainter {
   final bool showUnlocks;
   final double averageValue;
   final double animProgress;
+  final bool isDark;
+
+  // Static reusable Paints & TextPainter caches so 60fps bar animation frames
+  // perform zero Paint allocations and zero redundant TextPainter layouts!
+  static final Paint _lightBaselinePaint = Paint()
+    ..color = LvColors.divider
+    ..strokeWidth = 1.0;
+  static final Paint _darkBaselinePaint = Paint()
+    ..color = LvColors.darkDivider
+    ..strokeWidth = 1.0;
+
+  static final Paint _lightDashPaint = Paint()
+    ..color = LvColors.limeDeep.withValues(alpha: 0.45)
+    ..strokeWidth = 1.2
+    ..strokeCap = StrokeCap.round;
+  static final Paint _darkDashPaint = Paint()
+    ..color = LvColors.limePrimary.withValues(alpha: 0.48)
+    ..strokeWidth = 1.2
+    ..strokeCap = StrokeCap.round;
+
+  static final Paint _lightAvgPillPaint = Paint()
+    ..color = LvColors.limeTint.withValues(alpha: 0.94);
+  static final Paint _darkAvgPillPaint = Paint()
+    ..color = LvColors.darkLimeTint.withValues(alpha: 0.94);
+
+  static final Paint _lightHighlightBarPaint = Paint()
+    ..color = LvColors.charcoal;
+  static final Paint _darkHighlightBarPaint = Paint()
+    ..color = LvColors.limePrimary;
+
+  static final Paint _lightNormalBarPaint = Paint()
+    ..color = const Color(0xFFD6E4CA);
+  static final Paint _darkNormalBarPaint = Paint()
+    ..color = const Color(0xFF33442A);
+
+  static final Paint _lightEmptyBarPaint = Paint()..color = LvColors.divider;
+  static final Paint _darkEmptyBarPaint = Paint()..color = LvColors.darkDivider;
+
+  static final TextPainter _lightAvgLabelPainter = TextPainter(
+    text: const TextSpan(
+      text: '均值',
+      style: TextStyle(
+        fontSize: 9.5,
+        fontWeight: FontWeight.w800,
+        color: LvColors.limeText,
+      ),
+    ),
+    textDirection: TextDirection.ltr,
+  )..layout();
+
+  static final TextPainter _darkAvgLabelPainter = TextPainter(
+    text: const TextSpan(
+      text: '均值',
+      style: TextStyle(
+        fontSize: 9.5,
+        fontWeight: FontWeight.w800,
+        color: LvColors.darkLimeText,
+      ),
+    ),
+    textDirection: TextDirection.ltr,
+  )..layout();
+
+  static final Map<String, TextPainter> _valuePainterCache = {};
+
+  static TextPainter _cachedValuePainter(String label, {required bool isDark}) {
+    final key = '${isDark ? 'd' : 'l'}:$label';
+    final cached = _valuePainterCache[key];
+    if (cached != null) return cached;
+    if (_valuePainterCache.length > 64) {
+      _valuePainterCache.clear();
+    }
+    final painter = TextPainter(
+      text: TextSpan(
+        text: label,
+        style: TextStyle(
+          fontSize: 10.5,
+          fontWeight: FontWeight.w700,
+          color: isDark ? LvColors.darkTextPrimary : LvColors.charcoal,
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    _valuePainterCache[key] = painter;
+    return painter;
+  }
 
   @override
   void paint(Canvas canvas, Size size) {
     if (values.isEmpty || size.width <= 0 || size.height <= 0) return;
 
-    const topPadding = 22.0;
+    const topPadding = 24.0;
     const bottomPadding = 6.0;
     final chartTop = topPadding;
     final chartBottom = size.height - bottomPadding;
@@ -2176,66 +2896,56 @@ class _WeeklyTrendBarChartPainter extends CustomPainter {
 
     final rawMax = values.fold<double>(0.0, math.max);
     final minCeiling = showUnlocks ? 10.0 : 60.0;
-    final maxScale = math.max(minCeiling, rawMax * 1.16);
+    final maxScale = math.max(minCeiling, rawMax * 1.18);
 
     // Subtle baseline rule
     canvas.drawLine(
       Offset(0, chartBottom),
       Offset(size.width, chartBottom),
-      Paint()
-        ..color = LvColors.divider
-        ..strokeWidth = 1.0,
+      isDark ? _darkBaselinePaint : _lightBaselinePaint,
     );
 
-    // Dashed horizontal average line
+    // Compute average pill geometry FIRST on the side OPPOSITE the highlighted
+    // bar so "均值" NEVER collides with the rightmost "今天" bar's value label!
+    final placeAvgOnLeft =
+        values.length >= 2 && highlightedIndex >= values.length / 2;
+    RRect? avgPillRRect;
+
     if (averageValue > 0) {
       final avgRatio = (averageValue / maxScale).clamp(0.0, 1.0);
       final avgY = chartBottom - chartHeight * avgRatio;
-      final dashPaint = Paint()
-        ..color = LvColors.limeDeep.withValues(alpha: 0.42)
-        ..strokeWidth = 1.2
-        ..strokeCap = StrokeCap.round;
+      final avgPainter =
+          isDark ? _darkAvgLabelPainter : _lightAvgLabelPainter;
+      final pillW = avgPainter.width + 8;
+      final pillH = avgPainter.height + 3;
+      final pillTop = (avgY - pillH / 2).clamp(2.0, chartBottom - pillH);
+      final pillLeft = placeAvgOnLeft ? 0.0 : size.width - pillW;
 
+      final dashPaint = isDark ? _darkDashPaint : _lightDashPaint;
       const dashWidth = 5.0;
       const dashGap = 4.0;
-      double x = 2.0;
-      while (x < size.width - 30) {
-        final endX = math.min(x + dashWidth, size.width - 30);
+      final double lineStart = placeAvgOnLeft ? pillW + 4.0 : 2.0;
+      final double lineEnd =
+          placeAvgOnLeft ? size.width - 2.0 : size.width - pillW - 4.0;
+
+      double x = lineStart;
+      while (x < lineEnd) {
+        final endX = math.min(x + dashWidth, lineEnd);
         canvas.drawLine(Offset(x, avgY), Offset(endX, avgY), dashPaint);
         x += dashWidth + dashGap;
       }
 
-      // Micro "均值" pill label at right edge of dashed line
-      final avgPainter = TextPainter(
-        text: const TextSpan(
-          text: '均值',
-          style: TextStyle(
-            fontSize: 9.5,
-            fontWeight: FontWeight.w800,
-            color: LvColors.limeDeep,
-          ),
-        ),
-        textDirection: TextDirection.ltr,
-      )..layout();
-
-      final pillW = avgPainter.width + 8;
-      final pillH = avgPainter.height + 3;
-      final pillRect = RRect.fromRectAndRadius(
-        Rect.fromLTWH(
-          size.width - pillW,
-          (avgY - pillH / 2).clamp(0.0, chartBottom - pillH),
-          pillW,
-          pillH,
-        ),
+      avgPillRRect = RRect.fromRectAndRadius(
+        Rect.fromLTWH(pillLeft, pillTop, pillW, pillH),
         const Radius.circular(6),
       );
       canvas.drawRRect(
-        pillRect,
-        Paint()..color = LvColors.limeTint.withValues(alpha: 0.92),
+        avgPillRRect,
+        isDark ? _darkAvgPillPaint : _lightAvgPillPaint,
       );
       avgPainter.paint(
         canvas,
-        Offset(pillRect.left + 4, pillRect.top + 1.5),
+        Offset(avgPillRRect.left + 4, avgPillRRect.top + 1.5),
       );
     }
 
@@ -2243,6 +2953,10 @@ class _WeeklyTrendBarChartPainter extends CustomPainter {
     final colW = size.width / values.length;
     final barW = (colW * 0.48).clamp(16.0, 28.0);
     final cornerRadius = Radius.circular(math.min(9.0, barW * 0.45));
+    final highlightPaint =
+        isDark ? _darkHighlightBarPaint : _lightHighlightBarPaint;
+    final normalPaint = isDark ? _darkNormalBarPaint : _lightNormalBarPaint;
+    final emptyPaint = isDark ? _darkEmptyBarPaint : _lightEmptyBarPaint;
 
     for (int i = 0; i < values.length; i++) {
       final val = values[i];
@@ -2262,41 +2976,35 @@ class _WeeklyTrendBarChartPainter extends CustomPainter {
 
       final isHighlighted = i == highlightedIndex;
       if (isHighlighted) {
-        canvas.drawRRect(
-          rrect,
-          Paint()..color = LvColors.charcoal,
-        );
+        canvas.drawRRect(rrect, highlightPaint);
 
-        // Crisp value label centered right above highlighted bar
         final String valueLabel = showUnlocks
             ? '${val.round()}次'
             : (val >= 60
                 ? '${(val / 60.0).toStringAsFixed(1)}h'
                 : '${val.round()}m');
-        final valPainter = TextPainter(
-          text: TextSpan(
-            text: valueLabel,
-            style: const TextStyle(
-              fontSize: 10.5,
-              fontWeight: FontWeight.w700,
-              color: LvColors.charcoal,
-            ),
-          ),
-          textDirection: TextDirection.ltr,
-        )..layout();
+        final valPainter = _cachedValuePainter(valueLabel, isDark: isDark);
 
         final double labelX = (cx - valPainter.width / 2)
             .clamp(0.0, math.max(0.0, size.width - valPainter.width))
             .toDouble();
-        final double labelY = math.max(0.0, top - valPainter.height - 5);
+        double labelY = math.max(0.0, top - valPainter.height - 5);
+
+        // Final collision safeguard for tiny 1–2 bar charts.
+        if (avgPillRRect != null) {
+          final labelRect = Rect.fromLTWH(
+            labelX,
+            labelY,
+            valPainter.width,
+            valPainter.height,
+          );
+          if (labelRect.overlaps(avgPillRRect.outerRect.inflate(2))) {
+            labelY = math.max(0.0, avgPillRRect.top - valPainter.height - 3);
+          }
+        }
         valPainter.paint(canvas, Offset(labelX, labelY));
       } else {
-        // Calm sage bar for prior days
-        canvas.drawRRect(
-          rrect,
-          Paint()
-            ..color = val <= 0 ? LvColors.divider : const Color(0xFFD6E4CA),
-        );
+        canvas.drawRRect(rrect, val <= 0 ? emptyPaint : normalPaint);
       }
     }
   }
@@ -2307,6 +3015,7 @@ class _WeeklyTrendBarChartPainter extends CustomPainter {
         oldDelegate.showUnlocks != showUnlocks ||
         oldDelegate.averageValue != averageValue ||
         oldDelegate.animProgress != animProgress ||
+        oldDelegate.isDark != isDark ||
         oldDelegate.values.length != values.length) {
       return true;
     }
@@ -2318,7 +3027,7 @@ class _WeeklyTrendBarChartPainter extends CustomPainter {
 }
 
 /// Weekly Top-3 Frequent Places Card ("本周常去 Top 3") showing category icon,
-/// place name, visit count, proportional stay bar, and formatted total duration.
+/// place name, visit count, high-contrast proportional stay bar, and total time.
 class _WeeklyTopPlacesCard extends StatelessWidget {
   const _WeeklyTopPlacesCard({
     required this.places,
@@ -2330,9 +3039,9 @@ class _WeeklyTopPlacesCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final topMinutes = places.isEmpty
-        ? 1
-        : math.max(1, places.first.totalMinutes);
+    final adaptive = context.lvColors;
+    final topMinutes =
+        places.isEmpty ? 1 : math.max(1, places.first.totalMinutes);
 
     return LvSurfaceCard(
       radius: 22,
@@ -2340,47 +3049,50 @@ class _WeeklyTopPlacesCard extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Row(
+          Row(
             children: [
               Icon(
                 Icons.explore_rounded,
-                color: LvColors.limeDeep,
+                color: adaptive.isDark ? LvColors.limePrimary : LvColors.limeDeep,
                 size: 19,
               ),
-              SizedBox(width: 8),
+              const SizedBox(width: 8),
               Expanded(
                 child: Text(
                   '本周常去 Top 3',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     fontSize: 15,
                     fontWeight: FontWeight.w800,
-                    color: LvColors.textPrimary,
+                    color: adaptive.textPrimary,
                   ),
                 ),
               ),
+              const SizedBox(width: 8),
               Text(
                 '近 7 天停留统计',
                 style: TextStyle(
                   fontSize: 11,
                   fontWeight: FontWeight.w600,
-                  color: LvColors.textMuted,
+                  color: adaptive.textMuted,
                 ),
               ),
             ],
           ),
           const SizedBox(height: 12),
           if (places.isEmpty)
-            const Row(
+            Row(
               children: [
-                LvPlaceCategoryIcon(category: 'custom', size: 38),
-                SizedBox(width: 12),
+                const LvPlaceCategoryIcon(category: 'custom', size: 38),
+                const SizedBox(width: 12),
                 Expanded(
                   child: Text(
                     '本周还没有统计到常去地点，足迹同步后会自动归类排行。',
                     style: TextStyle(
                       fontSize: 12.5,
                       height: 1.45,
-                      color: LvColors.textSecondary,
+                      color: adaptive.textSecondary,
                       fontWeight: FontWeight.w600,
                     ),
                   ),
@@ -2396,9 +3108,9 @@ class _WeeklyTopPlacesCard extends StatelessWidget {
                 onTap: () => onTapPlace(places[i].placeLabel),
               ),
               if (i < places.length - 1)
-                const Padding(
-                  padding: EdgeInsets.symmetric(vertical: 10),
-                  child: Divider(height: 1),
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 10),
+                  child: Divider(height: 1, color: adaptive.divider),
                 ),
             ],
         ],
@@ -2422,15 +3134,23 @@ class _TopPlaceRankRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final adaptive = context.lvColors;
     final Color rankBg = switch (rank) {
-      1 => LvColors.charcoal,
-      2 => LvColors.coralSoft,
-      _ => LvColors.limeTint,
+      1 => adaptive.isDark ? LvColors.limePrimary : LvColors.charcoal,
+      2 => adaptive.coralSoft,
+      _ => adaptive.limeTint,
     };
     final Color rankFg = switch (rank) {
-      1 => LvColors.limePrimary,
+      1 => adaptive.isDark ? LvColors.charcoal : LvColors.limePrimary,
+      2 => adaptive.coralText,
+      _ => adaptive.limeText,
+    };
+    // High-contrast progress bar colors (Rank 3 upgraded from faint neon-lime
+    // to crisp botanical green for effortless readability on light & dark!).
+    final Color barColor = switch (rank) {
+      1 => adaptive.isDark ? LvColors.limePrimary : LvColors.limeDeep,
       2 => LvColors.coral,
-      _ => LvColors.limeDeep,
+      _ => adaptive.isDark ? LvColors.darkLimeText : LvColors.limeText,
     };
 
     return GestureDetector(
@@ -2466,10 +3186,10 @@ class _TopPlaceRankRow extends StatelessWidget {
                   stat.placeLabel,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontSize: 14,
                     fontWeight: FontWeight.w800,
-                    color: LvColors.textPrimary,
+                    color: adaptive.textPrimary,
                   ),
                 ),
                 const SizedBox(height: 5),
@@ -2477,10 +3197,10 @@ class _TopPlaceRankRow extends StatelessWidget {
                   children: [
                     Text(
                       '到访 ${stat.visitCount} 次',
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 11.5,
                         fontWeight: FontWeight.w700,
-                        color: LvColors.textSecondary,
+                        color: adaptive.textSecondary,
                       ),
                     ),
                     const SizedBox(width: 8),
@@ -2489,13 +3209,9 @@ class _TopPlaceRankRow extends StatelessWidget {
                         borderRadius: BorderRadius.circular(99),
                         child: LinearProgressIndicator(
                           value: ratio,
-                          minHeight: 5,
-                          backgroundColor: LvColors.surfaceBg,
-                          color: rank == 1
-                              ? LvColors.limeDeep
-                              : (rank == 2
-                                  ? LvColors.coral
-                                  : LvColors.limePrimary),
+                          minHeight: 5.5,
+                          backgroundColor: adaptive.surfaceBg,
+                          color: barColor,
                         ),
                       ),
                     ),
@@ -2510,19 +3226,19 @@ class _TopPlaceRankRow extends StatelessWidget {
             children: [
               Text(
                 stat.formattedTotalDuration,
-                style: const TextStyle(
+                style: TextStyle(
                   fontSize: 13.5,
                   fontWeight: FontWeight.w900,
-                  color: LvColors.charcoal,
+                  color: adaptive.textPrimary,
                 ),
               ),
               const SizedBox(height: 2),
-              const Text(
+              Text(
                 '累计停留',
                 style: TextStyle(
                   fontSize: 10,
                   fontWeight: FontWeight.w600,
-                  color: LvColors.textMuted,
+                  color: adaptive.textMuted,
                 ),
               ),
             ],

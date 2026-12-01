@@ -140,48 +140,142 @@ flowchart TD
 
 ## 完整部署与运行指南
 
-项目对后端完全解耦，提供了三种运行方式，新手推荐直接从 **方式一（0 元免费 Supabase）** 开始：
+项目对后端完全解耦，提供了三种运行方式。**如果你不会写代码、也不想花钱买服务器，直接跟着下面的「方式一」看图点 5 分钟就能和另一半用上！**
 
-> **小提示**：如果你只想快速体验界面，直接下载开源版 APK 或执行 `flutter run` 即可进入内置的「本地 E2EE 演示模式」或切换为「单人真实守护模式」；准备好自己的后端后，既可以在 App 的 **设置 → 高级与安全验证 → 云端 / 自托管同步服务** 中直接填入 URL 和 Key（无需重新编译），也可以按方式三编译出绑定好后端的双机开箱即用安装包。
+<p align="center">
+  <img src="./docs/guide/00-deploy-overview.png" alt="绿了么小白 5 分钟零费用部署总览" width="98%" />
+</p>
+
+> **先搞懂 3 个最常见疑问**：
+> - **要花钱或绑信用卡吗？** 完全不用！单对情侣每天产生的加密数据极少，远低于 [Supabase](https://supabase.com) 永久免费额度（500 MB 数据库 + Realtime 实时推送），不需要绑卡。
+> - **要两个人都去注册后台吗？** **不需要！** 只需要其中 **1 个人** 注册并建 **1 个** Supabase 项目，最后把两串连接配置发给另一半，**两台手机填同一套配置**即可。
+> - **只想先自己体验界面怎么办？** 直接下载安装包打开就能进内置的「本地演示模式」或「单人真实守护模式」，想和另一半联机时随时在 App 里填入配置即可。
 
 ---
 
 ### 方式一：0 元免费云端部署（Supabase，推荐）
 
-单对情侣每天产生的加密事件与快照体量极小，完全落在 [Supabase](https://supabase.com) 永久免费额度内（500 MB 数据库 + Realtime 实时通道），全程只需在网页后台点几下，约 5 分钟即可搞定：
+#### 第 1 步：两台手机下载并安装 App（约 1 分钟）
 
-1. **新建项目**
-   - 登录 [Supabase Dashboard](https://supabase.com/dashboard)，点击 **New project**。
-   - 填写项目名称和数据库密码，区域（Region）建议选择 **Southeast Asia (Singapore)**，国内直连延迟和稳定性较好。等待 1–2 分钟初始化完成。
+1. 打开本仓库的 [**GitHub Releases 发布页**](https://github.com/Amakurai/lvleme/releases)，找到最新版本底部 **Assets** 里的 **`lvleme-vX.Y.Z-android.apk`** 下载。
+2. 发给你和另一半的两台 Android 手机直接安装（系统如提示「未知来源应用」点允许即可，全部代码开源可查）。
 
-2. **开启匿名登录（Anonymous Sign-Ins）**
-   - 进入左侧菜单 **Authentication → Sign In / Providers**。
-   - 找到 **Anonymous Sign-Ins** 开关并将其打开（Save）。
-   - *说明：绿了么不需要收集手机号或邮箱，采用匿名会话结合本机 X25519 密钥完成零隐私身份识别。*
+---
 
-3. **依次执行三条数据库迁移脚本（严格按顺序）**
-   - 进入左侧菜单 **SQL Editor**，点击 **New query**。
-   - **第一步**：完整复制 [`supabase/migrations/0001_init_schema.sql`](./supabase/migrations/0001_init_schema.sql) 粘贴并点击 **Run**，创建 `profiles`、`couples`、`encrypted_events`、`encrypted_daily_snapshots` 四张基础表、索引与时间戳触发器。
-   - **第二步**：新建 Query，完整复制 [`supabase/migrations/0002_rls_and_ttl.sql`](./supabase/migrations/0002_rls_and_ttl.sql) 粘贴并点击 **Run**，为上述 4 张表开启 Row-Level Security（RLS）、配置 `authenticated` 最小必要 `GRANT` 并注册基础 Realtime 发布集。
-   - **第三步（必执行 · 安全加固与实时态分表）**：新建 Query，完整复制 [`supabase/migrations/0003_security_hardening_and_live_state.sql`](./supabase/migrations/0003_security_hardening_and_live_state.sql) 粘贴并点击 **Run**。该迁移带来四项关键加固：
-     - **封堵 RLS 越权**：撤销 `couples` 表直接 `UPDATE`/`DELETE` 权限，所有配对核销、撤销旧邀请码、暂停/恢复、写入指纹与解绑销毁全部收敛至窄权限 `SECURITY DEFINER` RPC（并加部分唯一索引防止同一账号多活跃配对）；
-     - **独立实时态表（`encrypted_live_state`）**：将高频定位（`location_live`）与加密资料/头像同步（`profile_sync`）从 `encrypted_events` 彻底分离，**避免聊天与自动报备记录被高频定位流水冲掉**；
-     - **定时暂停与安全载荷约束**：为 `couples` 补齐 `paused_until` 定时恢复字段与 `pause_couple` / `resume_couple` RPC，并为三张密文表增加 512KB 上限与过期事件不可见过滤；
-     - **14 天每日快照 TTL**：为 `encrypted_daily_snapshots` 增加 `expires_at` 14 天过期清理机制，限制 `purge_expired_encrypted_events()` 仅 `service_role` 可调用，并在启用 `pg_cron` 的环境中自动注册每日定时清理任务。
+#### 第 2 步：注册 Supabase 并新建 1 个免费项目（约 2 分钟）
 
-4. **核对 Realtime 实时发布已开启**
-   - 进入左侧菜单 **Database → Publications**，点击 `supabase_realtime`。
-   - 确认 **`couples`**、**`encrypted_events`** 与 **`encrypted_live_state`** 三张表的开关均处于开启状态（第 3 步的 SQL 通常已自动开启，这里核对一眼最稳妥，否则配对回执、聊天或实时定位无法即时推送）。
+1. 用电脑或手机浏览器打开 [Supabase Dashboard](https://supabase.com/dashboard)，推荐使用 **GitHub 账号一键登录**（或邮箱免费注册）。
+2. 登录后点击绿色按钮 **New project**，按下面 4 项填写：
+   - **Organization**：默认即可（首次登录会自动建一个免费的个人组织）
+   - **Project name**：随便起个英文名，例如 `lvleme`
+   - **Database Password**：随便设一个强密码（点 `Generate a password` 自动生成也可以，不需要天天用）
+   - **Region（区域，很重要）**：推荐选择 **`Southeast Asia (Singapore)`（新加坡）**，国内直连延迟最低、最稳定
+3. 点击 **Create new project**，耐心等待 **1–2 分钟**直到进度条初始化完成进入项目首页。
 
-5. **复制连接凭证**
-   - 进入 **Project Settings → API**（新版控制台为 **Project Settings → API Keys / Data API**），复制两项配置：
-     - **Project URL**（形如 `https://your-project.supabase.co`）→ 填入 `SUPABASE_URL`
-     - **Publishable Key**（或旧版 **anon / public** Key）→ 填入 `SUPABASE_ANON_KEY`
-   - *安全提醒：客户端只需且只能使用 Publishable / Anon Key，**千万不要**把 `service_role` / `secret` Key 写入 App 或发给他人。*
+---
 
-6. **（可选）配置中文精准街道名称**
-   - 即使不配置任何地图 Key，高德中文底图、坐标纠偏和自定义地理围栏也能直接使用。
-   - 如果希望停留点自动解析出更细致的国内街道与门牌号，可在高德开放平台申请一个免费的 **Web 服务 Key**，填入 `AMAP_WEB_KEY`。
+#### 第 3 步：打开「匿名登录」开关（约 20 秒）
+
+绿了么不收集手机号和邮箱，需要打开匿名登录让两台手机自动建立零隐私加密身份：
+
+1. 在网页最左侧边栏点击 **锁形图标（`Authentication`）** → 点击二级菜单里的 **`Sign In / Providers`**。
+2. 在右侧页面找到 **`Allow anonymous sign-ins`**，把右边的开关拨成 **绿色开启**。
+3. **千万别漏**：滚动到卡片右下角，点击绿色的 **`Save changes`** 保存！
+
+> **页面中间的黄色提示框要管吗？** 不用管，也不需要打开 Captcha，下一步跑完 SQL 脚本会自动配好全部安全隔离规则。
+
+<p align="center">
+  <img src="./docs/guide/01-supabase-auth.png" alt="Step 3 开启 Supabase 匿名登录开关图解" width="98%" />
+</p>
+
+---
+
+#### 第 4 步：依次执行 3 条数据库脚本 & 核对 3 个 Realtime 绿灯（约 1 分钟）
+
+这一步只需要把仓库里准备好的 **3 个 `.sql` 文件** 按顺序贴进网页点 `Run`，**不用懂任何 SQL 代码**：
+
+> **怎么一键复制不会漏行？** 直接点击下方 3 个文件链接打开 GitHub 页面，点击代码框右上角的 **复制图标（`Copy raw file`）** 即可完整复制！
+
+1. 点击左侧边栏第 3 个图标 **`SQL Editor`**（终端图标），点击顶部 **`+ New`** 新建空白查询页：
+   - **第 1 条**：复制 [`supabase/migrations/0001_init_schema.sql`](./supabase/migrations/0001_init_schema.sql) 粘贴进去 → 点绿色 **`Run`**，等下方 `Results` 显示 `Success. No rows returned`。（创建核心 4 张数据表与索引）
+   - **第 2 条**：再点一次 **`+ New`** 新建空白页，复制 [`supabase/migrations/0002_rls_and_ttl.sql`](./supabase/migrations/0002_rls_and_ttl.sql) 粘贴 → 点 **`Run`**。（开启 RLS 行级权限隔离、原子配对与一键销毁函数）
+   - **第 3 条（必跑 · 安全加固与实时态分表）**：再点一次 **`+ New`** 新建空白页，复制 [`supabase/migrations/0003_security_hardening_and_live_state.sql`](./supabase/migrations/0003_security_hardening_and_live_state.sql) 粘贴 → 点 **`Run`**。
+     - **⚠️ 跑第 3 条时如果弹出黄色警告框 `Potential issue detected` 别慌！** 这是因为 `0003` 脚本主动撤销了旧的宽泛修改权限以封堵安全漏洞，直接点弹窗里的 **`Run query`** 继续，看到 **`Success. No rows returned`** 就代表 100% 成功！（该脚本还会拆分独立实时态表 `encrypted_live_state` 避免高频定位冲掉聊天记录，并开启 14 天每日快照 TTL 清理。）
+2. **核对 3 个 Realtime 实时推送绿灯**：
+   - 点左侧边栏 **`Database`**（圆柱图标）→ 二级菜单 **`Publications`** → 点击列表里的 **`supabase_realtime`**。
+   - 核对以下 **3 张表** 右侧的开关全部处于 **绿色 ON** 状态（其余两张表保持关闭即可）：
+     - `couples`：🟢 **ON**
+     - `encrypted_events`：🟢 **ON**
+     - `encrypted_live_state`：🟢 **ON**
+
+<p align="center">
+  <img src="./docs/guide/02-supabase-sql-realtime.png" alt="Step 4 执行三条 SQL 迁移与核对 Realtime 三个绿灯图解" width="98%" />
+</p>
+
+---
+
+#### 第 5 步：复制这 2 串连接凭证（约 30 秒）
+
+新版 Supabase 把「项目地址」和「公开密钥」分放在两个地方，请严格对照下图复制：
+
+1. **复制凭证 ①（项目地址 / Project URL）**：
+   - 点左侧边栏最下方的 **齿轮图标（`Project Settings`）** → 点 **`Data API`**（或在左侧 `Integrations → Data API`）。
+   - 找到 **`API URL`** 点 **`Copy`** 复制。
+   - **⚠️ 小白最容易踩的坑**：这里复制出来的地址末尾自带 `/rest/v1/`（例如 `https://your-project-id.supabase.co/rest/v1/`）。**填入绿了么 App 时，请务必把末尾的 `/rest/v1/` 删掉**，只保留前面这段：
+     ```text
+     https://your-project-id.supabase.co
+     ```
+2. **复制凭证 ②（公开密钥 / Publishable key）**：
+   - 点左侧 **`Project Settings → API Keys`**。
+   - 复制页面中部 **`Publishable key`** 一行的 `default` 密钥（以 `sb_publishable_` 开头）。*（如果是老版本 Supabase 项目，点 `View legacy API keys` 复制 `anon / public` 密钥也完全通用。）*
+   - **🚫 安全红线**：页面最下方的 **`Secret keys`**（`sb_secret_` 或旧版 `service_role`）是数据库最高管理员私钥，**绝对不要复制、不要填进 App、也不要发给任何人！**
+
+<p align="center">
+  <img src="./docs/guide/03-supabase-keys.png" alt="Step 5 复制 Project URL（去掉 /rest/v1/）与 Publishable key 图解" width="98%" />
+</p>
+
+---
+
+#### 第 6 步：在两台手机上填入配置并配对（约 30 秒）
+
+把第 5 步复制好的 **2 串配置** 通过微信/QQ 发给另一半，然后**你和另一半两台手机都按下面 4 步操作一遍**：
+
+1. 打开「绿了么」App，点击地图右上角的 **齿轮图标** 进入 **设置**（如果是首次打开处于引导页，也可直接点底部的云端配置入口）。
+2. 在设置页滑到最底部，点击 **「高级与安全验证」** → 找到 **「云端 / 自托管同步服务」** 卡片。
+3. 依次粘贴：
+   - **同步服务器地址**：填入刚才去掉 `/rest/v1/` 后的 `https://你的项目ID.supabase.co`
+   - **公开访问密钥**：填入刚才复制的 `sb_publishable_...`（或旧版 `anon` Key）
+   - **高德 Web Key（选填）**：直接留空即可！不填也能正常用高德中文地图和自定义电子围栏；只有想要更细致的国内街道门牌号解析时，才需要去高德开放平台申请免费的 Web 服务 Key 填入。
+   - 点击青柠色按钮 **「保存并立即重连」**。
+4. **双人配对与权限体检**：
+   - **手机 A**：进入配对页点击 **「生成 6 位邀请码」**，把 6 位码或配对链接发给另一半（15 分钟内有效）。
+   - **手机 B**：点输入框旁的 **「粘贴」** 一键识别邀请码，点击 **「确认加密绑定」**。
+   - 配对成功后，两人核对一下页面顶部的 **6 位安全码（`XXX-XXX`）** 是否一致（完全一致说明零中间人篡改），再跟着 App 自动弹出的 **权限守护体检向导** 开启始终定位与国产手机后台防杀白名单，就能安心开启全天候守护啦！
+
+<p align="center">
+  <img src="./docs/guide/04-app-setup-pairing.png" alt="Step 6 两台手机填入后端配置与 6 位邀请码配对图解" width="98%" />
+</p>
+
+---
+
+<details>
+<summary><b>小白常见问题排雷（连不上 / 搜不到伴侣 / 会不会休眠？点此展开）</b></summary>
+
+1. **填完 URL 和 Key 点保存后提示连接失败？**
+   - 90% 的原因是忘记删掉 URL 末尾的 `/rest/v1/`，或开头/末尾多粘了空格；请确认格式严格为 `https://一串字母.supabase.co`（无多余路径和斜杠）。
+   - 确认粘贴的是中部的 `Publishable key`（或 `anon`），不是底部的 `Secret key`。
+2. **输入 6 位邀请码提示无效或报错？**
+   - 检查 **两台手机** 在「高级与安全验证」里填的是不是**同一个** Supabase 项目地址（最常见错误是两人各自建了一个 Supabase 项目）。
+   - 确认第 3 步打开 `Allow anonymous sign-ins` 后真的点过右下角 **`Save changes`**。
+   - 确认第 4 步的 `0001`、`0002`、`0003` 三条 SQL 全部显示 `Success`，没有漏跑。
+3. **配对成功了，但对方位置或聊天消息不会自动刷新？**
+   - 回到 Supabase 的 **Database → Publications → `supabase_realtime`**，确认 **`couples`**、**`encrypted_events`**、**`encrypted_live_state`** 这 3 个绿灯全部处于 ON 状态。
+4. **听说 Supabase 免费项目 7 天不用会自动暂停？**
+   - Supabase 免费版仅在**连续 7 天完全零网络请求**时才会休眠；只要你和另一半手机日常开着绿了么，每天都有加密心跳同步，基本不会触发休眠。哪怕真的长时间没用暂停了，去 Supabase 控制台点一下 `Restore project` 即可秒恢复。
+5. **Android 手机锁屏后不更新位置 / 紧急提醒没声音？**
+   - 请在 App 内打开 **设置 → 守护与权限 → 权限守护体检**，把「后台始终定位」「电池后台防杀白名单」以及 Android 14+ 的「全屏提醒权限」全部点亮，并按向导底部对应手机品牌（小米 / 华为 / OPPO / vivo）的保活步骤锁定后台。
+
+</details>
 
 ---
 
@@ -329,6 +423,7 @@ flutter test test/live_cloud_e2ee_test.dart \
 ├── docs/
 │   ├── app-icon.png                  # 应用图标
 │   ├── brand-showcase.png            # 品牌视觉与插画资产预览
+│   ├── guide/                        # 小白 5 分钟部署保姆级脱敏图解（总览 / Auth / SQL / Keys / 手机配对）
 │   ├── PLUGIN_ARCHITECTURE.md        # Phase 2 社交活动插件接入规范
 │   └── ci.workflow.yml.example       # GitHub Actions 自动校验与多端构建模板
 ├── .github/                          # Issue 与 Pull Request 中文协作模板

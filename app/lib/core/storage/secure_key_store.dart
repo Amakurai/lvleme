@@ -288,9 +288,9 @@ class SecureKeyStore {
       final anon = _decodeConfigValue(_memoryFallback[_kSupabaseAnonKey]);
       final amap = _decodeConfigValue(_memoryFallback[_kAmapWebKey]);
       return config.copyWith(
-        supabaseUrl: url,
-        supabaseAnonKey: anon,
-        amapWebKey: amap,
+        supabaseUrl: url != null ? AppConfig.normalizeSupabaseUrl(url) : null,
+        supabaseAnonKey: anon != null ? AppConfig.normalizeKey(anon) : null,
+        amapWebKey: amap != null ? AppConfig.normalizeKey(amap) : null,
       );
     }
 
@@ -304,14 +304,18 @@ class SecureKeyStore {
       try {
         final prefs = await SharedPreferences.getInstance();
         if (url == null && prefs.containsKey(_kSupabaseUrl)) {
-          final legacy = prefs.getString(_kSupabaseUrl)?.trim() ?? '';
+          final legacy = AppConfig.normalizeSupabaseUrl(
+            prefs.getString(_kSupabaseUrl) ?? '',
+          );
           url = legacy;
           if (await _writeConfigRaw(_kSupabaseUrl, _encodeConfigValue(legacy))) {
             await prefs.remove(_kSupabaseUrl);
           }
         }
         if (anon == null && prefs.containsKey(_kSupabaseAnonKey)) {
-          final legacy = prefs.getString(_kSupabaseAnonKey)?.trim() ?? '';
+          final legacy = AppConfig.normalizeKey(
+            prefs.getString(_kSupabaseAnonKey) ?? '',
+          );
           anon = legacy;
           if (await _writeConfigRaw(
             _kSupabaseAnonKey,
@@ -321,7 +325,9 @@ class SecureKeyStore {
           }
         }
         if (amap == null && prefs.containsKey(_kAmapWebKey)) {
-          final legacy = prefs.getString(_kAmapWebKey)?.trim() ?? '';
+          final legacy = AppConfig.normalizeKey(
+            prefs.getString(_kAmapWebKey) ?? '',
+          );
           amap = legacy;
           if (await _writeConfigRaw(_kAmapWebKey, _encodeConfigValue(legacy))) {
             await prefs.remove(_kAmapWebKey);
@@ -333,9 +339,9 @@ class SecureKeyStore {
     }
 
     config = config.copyWith(
-      supabaseUrl: url,
-      supabaseAnonKey: anon,
-      amapWebKey: amap,
+      supabaseUrl: url != null ? AppConfig.normalizeSupabaseUrl(url) : null,
+      supabaseAnonKey: anon != null ? AppConfig.normalizeKey(anon) : null,
+      amapWebKey: amap != null ? AppConfig.normalizeKey(amap) : null,
     );
     return config;
   }
@@ -345,9 +351,9 @@ class SecureKeyStore {
     required String supabaseAnonKey,
     required String amapWebKey,
   }) async {
-    final cleanUrl = supabaseUrl.trim();
-    final cleanAnon = supabaseAnonKey.trim();
-    final cleanAmap = amapWebKey.trim();
+    final cleanUrl = AppConfig.normalizeSupabaseUrl(supabaseUrl);
+    final cleanAnon = AppConfig.normalizeKey(supabaseAnonKey);
+    final cleanAmap = AppConfig.normalizeKey(amapWebKey);
 
     final encodedUrl = _encodeConfigValue(cleanUrl);
     final encodedAnon = _encodeConfigValue(cleanAnon);

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -344,6 +345,128 @@ void main() {
 
       await reloadedStore.clearPrivacyPreferences();
       expect(await reloadedStore.loadPrivacyPreferences(), isNull);
+    });
+
+    test(
+        'transient SharedPreferences timeout during saveDailyReport does not poison day index cache or shadow historical shards',
+        () async {
+      final historicalDays = [
+        '2026-11-24',
+        '2026-11-25',
+        '2026-11-26',
+        '2026-11-27',
+        '2026-11-28',
+        '2026-11-29',
+      ];
+      final initialValues = <String, Object>{
+        'lv_local_daily_report_index_v2_me': jsonEncode(historicalDays),
+        for (var i = 0; i < historicalDays.length; i++)
+          'lv_local_daily_report_v2_me_${historicalDays[i]}': jsonEncode(
+            DailyPhoneReport.empty(historicalDays[i])
+                .copyWith(unlockCount: 10 + i)
+                .toJson(),
+          ),
+      };
+      SharedPreferences.setMockInitialValues(initialValues);
+
+      var now = DateTime(2026, 11, 30, 9, 0, 0);
+      var shouldFailPrefs = true;
+
+      final store = LvLocalStore(
+        inMemoryOnly: false,
+        prefsRetryBackoff: const Duration(seconds: 30),
+        clock: () => now,
+        prefsProvider: () async {
+          if (shouldFailPrefs) {
+            throw StateError('Simulated SharedPreferences startup timeout');
+          }
+          return SharedPreferences.getInstance();
+        },
+      );
+
+      // Write today's report and read while SharedPreferences is transiently down
+      await store.saveDailyReport(
+        DailyPhoneReport.empty('2026-11-30').copyWith(unlockCount: 77),
+      );
+      final duringOutage = await store.loadDailyReports(maxDays: 7);
+      expect(duringOutage.keys, equals(['2026-11-30']));
+
+      // Disk index must remain untouched during outage
+      final prefs = await SharedPreferences.getInstance();
+      expect(
+        jsonDecode(prefs.getString('lv_local_daily_report_index_v2_me')!),
+        equals(historicalDays),
+      );
+
+      // Once backoff expires and SharedPreferences recovers, all 6 historical
+      // shards MUST be visible alongside today's in-memory report.
+      now = now.add(const Duration(seconds: 35));
+      shouldFailPrefs = false;
+
+      final recovered = await store.loadDailyReports(maxDays: 7);
+      expect(
+        recovered.keys.toList()..sort(),
+        equals([...historicalDays, '2026-11-30']),
+      );
+      expect(recovered['2026-11-24']!.unlockCount, equals(10));
+      expect(recovered['2026-11-29']!.unlockCount, equals(15));
+      expect(recovered['2026-11-30']!.unlockCount, equals(77));
+    });
+
+    test(
+        'deduplicates concurrent legacy daily report migrations so parallel readers see complete data',
+        () async {
+      final legacyPayload = {
+        '2026-11-27': DailyPhoneReport.empty('2026-11-27')
+            .copyWith(unlockCount: 17)
+            .toJson(),
+        '2026-11-28': DailyPhoneReport.empty('2026-11-28')
+            .copyWith(unlockCount: 28)
+            .toJson(),
+        '2026-11-29': DailyPhoneReport.empty('2026-11-29')
+            .copyWith(unlockCount: 39)
+            .toJson(),
+      };
+      SharedPreferences.setMockInitialValues({
+        'lv_local_daily_reports_v1': jsonEncode(legacyPayload),
+      });
+
+      final gate = Completer<SharedPreferences>();
+      var providerCalls = 0;
+
+      final store = LvLocalStore(
+        inMemoryOnly: false,
+        prefsProvider: () {
+          providerCalls++;
+          return gate.future;
+        },
+      );
+
+      // Launch 3 concurrent readers before migration completes
+      final fAll = store.loadDailyReports(maxDays: 7);
+      final f28 = store.loadDailyReport('2026-11-28');
+      final f29 = store.loadDailyReport('2026-11-29');
+
+      // Release SharedPreferences so the single shared migration completes
+      gate.complete(await SharedPreferences.getInstance());
+
+      final all = await fAll;
+      final r28 = await f28;
+      final r29 = await f29;
+
+      expect(providerCalls, equals(1));
+      expect(
+        all.keys.toList()..sort(),
+        equals(['2026-11-27', '2026-11-28', '2026-11-29']),
+      );
+      expect(r28?.unlockCount, equals(28));
+      expect(r29?.unlockCount, equals(39));
+
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.containsKey('lv_local_daily_reports_v1'), isFalse);
+      expect(prefs.containsKey('lv_local_daily_report_v2_me_2026-11-27'), isTrue);
+      expect(prefs.containsKey('lv_local_daily_report_v2_me_2026-11-28'), isTrue);
+      expect(prefs.containsKey('lv_local_daily_report_v2_me_2026-11-29'), isTrue);
     });
   });
 }

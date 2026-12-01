@@ -874,6 +874,7 @@ void main() {
               phoneState: false,
               usageStats: false,
               batteryOptimizationIgnored: true,
+              activityRecognition: true,
             ),
           );
           addTearDown(telemetry.close);

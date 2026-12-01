@@ -35,6 +35,7 @@ class LvLocalStore {
   final Map<String, Set<String>> _dailyIndexCache = {};
   final Set<String> _dailyCacheHydratedScopes = {};
   bool _legacyDailyReportsMigrated = false;
+  Future<void>? _legacyMigrationFuture;
 
   static const _kUserProfile = 'lv_local_user_profile_v1';
   static const _kPartnerProfileCache = 'lv_local_partner_profile_v1';
@@ -314,15 +315,39 @@ class LvLocalStore {
 
   Future<void> _ensureLegacyDailyReportsMigrated() async {
     if (_legacyDailyReportsMigrated) return;
-    final raw = await _readString(_kDailyReports);
-    if (inMemoryOnly || _cachedPrefs != null || (raw != null && raw.isNotEmpty)) {
-      _legacyDailyReportsMigrated = true;
+    final inFlight = _legacyMigrationFuture;
+    if (inFlight != null) {
+      await inFlight;
+      return;
     }
-    if (raw == null || raw.isEmpty) return;
+
+    final future = _runLegacyDailyReportsMigration();
+    _legacyMigrationFuture = future;
+    try {
+      await future;
+    } finally {
+      if (identical(_legacyMigrationFuture, future)) {
+        _legacyMigrationFuture = null;
+      }
+    }
+  }
+
+  Future<void> _runLegacyDailyReportsMigration() async {
+    if (_legacyDailyReportsMigrated) return;
+    final raw = await _readString(_kDailyReports);
+    if (raw == null || raw.isEmpty) {
+      if (inMemoryOnly || _cachedPrefs != null) {
+        _legacyDailyReportsMigrated = true;
+      }
+      return;
+    }
 
     try {
       final decoded = jsonDecode(raw);
       if (decoded is! Map) {
+        if (inMemoryOnly || _cachedPrefs != null) {
+          _legacyDailyReportsMigrated = true;
+        }
         return;
       }
       final existingKeys = await _loadDayIndex(isPartner: false);
@@ -355,8 +380,14 @@ class LvLocalStore {
         await _writeDayIndex(updatedKeys, isPartner: false);
       }
       await _remove(_kDailyReports);
+      if (inMemoryOnly || _cachedPrefs != null) {
+        _legacyDailyReportsMigrated = true;
+      }
     } catch (_) {
       // Ignore corrupt legacy JSON cleanly without crashing startup.
+      if (inMemoryOnly || _cachedPrefs != null) {
+        _legacyDailyReportsMigrated = true;
+      }
     }
   }
 
@@ -383,7 +414,7 @@ class LvLocalStore {
       } catch (_) {}
     }
 
-    if (inMemoryOnly || _cachedPrefs != null || keys.isNotEmpty) {
+    if (inMemoryOnly || _cachedPrefs != null) {
       _dailyIndexCache[scope] = Set<String>.of(keys);
     }
     return keys;
@@ -395,13 +426,24 @@ class LvLocalStore {
   }) async {
     final scope = _scope(isPartner);
     final sorted = keys.toList()..sort();
-    _dailyIndexCache[scope] = Set<String>.of(sorted);
     final indexKey = _dailyReportIndexKey(isPartner: isPartner);
-    if (sorted.isEmpty) {
-      await _remove(indexKey);
+    if (inMemoryOnly || _cachedPrefs != null) {
+      _dailyIndexCache[scope] = Set<String>.of(sorted);
+      if (sorted.isEmpty) {
+        await _remove(indexKey);
+        return;
+      }
+      await _writeString(indexKey, jsonEncode(sorted));
       return;
     }
-    await _writeString(indexKey, jsonEncode(sorted));
+
+    // SharedPreferences is transiently unavailable: keep partial keys in
+    // memory fallback without poisoning `_dailyIndexCache` or overwriting disk.
+    if (sorted.isEmpty) {
+      _memory.remove(indexKey);
+    } else {
+      _memory[indexKey] = jsonEncode(sorted);
+    }
   }
 
   Future<DailyPhoneReport?> _readSingleDailyReportFromDisk(
@@ -554,7 +596,9 @@ class LvLocalStore {
 
     await _writeDayIndex(pruned.keys.toSet(), isPartner: isPartner);
     _dailyCache[scope] = Map<String, DailyPhoneReport>.of(pruned);
-    _dailyCacheHydratedScopes.add(scope);
+    if (inMemoryOnly || _cachedPrefs != null) {
+      _dailyCacheHydratedScopes.add(scope);
+    }
   }
 
   Future<List<TrackPoint>> loadTodayTrackPoints(

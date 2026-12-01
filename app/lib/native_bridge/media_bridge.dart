@@ -293,6 +293,52 @@ class MediaBridge {
     }
   }
 
+  /// Compresses raw image bytes to a standard JPEG within [maxDimension] and
+  /// [maxBytes] on a native background thread via `top.lvleme/media`.
+  ///
+  /// - In mock/test mode (`enablePlatformChannels == false`), returns [rawBytes]
+  ///   as-is when already `<= maxBytes`, or truncates safely to [maxBytes].
+  /// - On real devices, returns `null` if the native channel is unavailable
+  ///   (`MissingPluginException`) or fails so callers can gracefully fall back
+  ///   without uncaught exceptions.
+  Future<Uint8List?> compressImageToJpeg(
+    Uint8List rawBytes, {
+    int maxDimension = 1280,
+    int initialQuality = 78,
+    int maxBytes = 155 * 1024,
+  }) async {
+    if (rawBytes.isEmpty || maxDimension <= 0 || maxBytes <= 0) {
+      return null;
+    }
+    if (!enablePlatformChannels) {
+      if (rawBytes.length <= maxBytes) {
+        return rawBytes;
+      }
+      return Uint8List.sublistView(rawBytes, 0, maxBytes);
+    }
+    try {
+      final compressed = await _channel.invokeMethod<Uint8List>(
+        'compressImage',
+        {
+          'bytes': rawBytes,
+          'max_dimension': maxDimension,
+          'quality': initialQuality.clamp(1, 100),
+          'max_bytes': maxBytes,
+        },
+      );
+      if (compressed == null || compressed.isEmpty) {
+        return null;
+      }
+      return compressed;
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   VoiceRecordStartStatus _parseStartStatus(dynamic raw) {
     if (raw is bool) {
       return raw ? VoiceRecordStartStatus.started : VoiceRecordStartStatus.error;

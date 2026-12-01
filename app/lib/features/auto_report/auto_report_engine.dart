@@ -396,11 +396,15 @@ class AutoReportEngine {
   }
 
   bool _isLateNight(DateTime ts) {
-    final mins = ts.hour * 60 + ts.minute;
+    final local = ts.isUtc ? ts.toLocal() : ts;
+    final mins = local.hour * 60 + local.minute;
     return mins >= 23 * 60 + 30 || mins < 5 * 60;
   }
 
-  bool _isDaytime(DateTime ts) => ts.hour >= 8 && ts.hour < 23;
+  bool _isDaytime(DateTime ts) {
+    final local = ts.isUtc ? ts.toLocal() : ts;
+    return local.hour >= 8 && local.hour < 23;
+  }
 
   static String _localDayKey(DateTime ts) {
     final local = ts.isUtc ? ts.toLocal() : ts;

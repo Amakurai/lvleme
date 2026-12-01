@@ -154,6 +154,233 @@ class SyncSecurityWarning {
   String toString() => message;
 }
 
+/// High-level category for Supabase cloud bootstrap / configuration failures.
+enum CloudBootstrapErrorKind {
+  /// Anonymous sign-in provider is disabled in Supabase Auth settings.
+  anonymousSignInDisabled,
+
+  /// Invalid, revoked, malformed, or unauthorized API key (HTTP 401).
+  invalidApiKey,
+
+  /// Required LvLeMe tables / RPCs from 0001–0003 SQL migrations are missing.
+  schemaNotInitialized,
+
+  /// Network, DNS, TLS, timeout, or invalid/unreachable host error.
+  networkUnreachable,
+
+  /// Unclassified bootstrap failure.
+  unknown,
+}
+
+/// Structured diagnostic describing why cloud sync bootstrap failed.
+class CloudBootstrapDiagnostic {
+  const CloudBootstrapDiagnostic({
+    required this.kind,
+    required this.message,
+    this.technicalDetail,
+  });
+
+  final CloudBootstrapErrorKind kind;
+
+  /// Friendly, actionable Chinese diagnostic copy suitable for UI banners/dialogs.
+  final String message;
+
+  /// Optional raw technical error string for debugging / diagnostics.
+  final String? technicalDetail;
+
+  @override
+  String toString() => message;
+}
+
+/// Structured exception carrying a classified [CloudBootstrapDiagnostic].
+class CloudBootstrapException implements Exception {
+  const CloudBootstrapException(this.diagnostic, {this.cause});
+
+  final CloudBootstrapDiagnostic diagnostic;
+  final Object? cause;
+
+  CloudBootstrapErrorKind get kind => diagnostic.kind;
+  String get message => diagnostic.message;
+
+  @override
+  String toString() => diagnostic.message;
+}
+
+/// Classifies a Supabase cloud connection / bootstrap error into a structured
+/// [CloudBootstrapDiagnostic] with actionable Chinese guidance.
+CloudBootstrapDiagnostic diagnoseCloudBootstrapError(Object error) {
+  if (error is CloudBootstrapException) {
+    return error.diagnostic;
+  }
+
+  final rawText = error.toString();
+  final lower = rawText.toLowerCase();
+
+  // 1. GoTrue / Supabase Auth errors (anonymous login disabled, 401, retryable network)
+  if (error is AuthException) {
+    final code = (error.code ?? '').trim().toLowerCase();
+    final msg = error.message.toLowerCase();
+    final status = (error.statusCode ?? '').trim();
+
+    if (code == 'anonymous_provider_disabled' ||
+        msg.contains('anonymous sign-ins are disabled') ||
+        msg.contains('anonymous_provider_disabled') ||
+        (msg.contains('anonymous') && msg.contains('disabled'))) {
+      return CloudBootstrapDiagnostic(
+        kind: CloudBootstrapErrorKind.anonymousSignInDisabled,
+        message:
+            '匿名登录未开启：请前往 Supabase 后台 Authentication → Providers 开启 Anonymous Sign-Ins 后重试。',
+        technicalDetail: rawText,
+      );
+    }
+
+    if (status == '401' ||
+        code == 'invalid_credentials' ||
+        msg.contains('invalid api key') ||
+        msg.contains('no api key found') ||
+        msg.contains('invalid jwt') ||
+        msg.contains('apikey')) {
+      return CloudBootstrapDiagnostic(
+        kind: CloudBootstrapErrorKind.invalidApiKey,
+        message:
+            'API Key 无效（401）：请核对填写的是项目 Publishable / Anon Public Key（切勿填写 Secret Key），且未漏字或多粘字符。',
+        technicalDetail: rawText,
+      );
+    }
+
+    if (error is AuthRetryableFetchException ||
+        status == '502' ||
+        status == '503' ||
+        status == '504') {
+      return CloudBootstrapDiagnostic(
+        kind: CloudBootstrapErrorKind.networkUnreachable,
+        message:
+            '网络或云端地址不可达：请检查 Project URL 是否正确、网络连接是否通畅，或自托管服务是否已启动。',
+        technicalDetail: rawText,
+      );
+    }
+  }
+
+  // 2. PostgREST / PostgreSQL errors (missing 0001–0003 schema or 401 JWT/key)
+  if (error is PostgrestException) {
+    final code = (error.code ?? '').trim().toUpperCase();
+    final msg = error.message.toLowerCase();
+
+    if (code == '42P01' ||
+        code == 'PGRST205' ||
+        code == 'PGRST202' ||
+        code == '42883' ||
+        code == '42703' ||
+        code == 'PGRST204' ||
+        msg.contains('does not exist') ||
+        msg.contains('could not find the table') ||
+        msg.contains('could not find the function') ||
+        msg.contains('schema cache')) {
+      return CloudBootstrapDiagnostic(
+        kind: CloudBootstrapErrorKind.schemaNotInitialized,
+        message:
+            '云端数据库尚未执行建表迁移：请在 Supabase SQL Editor 按顺序执行 0001 → 0002 → 0003 SQL 脚本后重试。',
+        technicalDetail: rawText,
+      );
+    }
+
+    if (code == '401' ||
+        code == 'PGRST301' ||
+        code == 'PGRST302' ||
+        msg.contains('invalid api key') ||
+        msg.contains('no api key found') ||
+        msg.contains('jwt') ||
+        msg.contains('unauthorized')) {
+      return CloudBootstrapDiagnostic(
+        kind: CloudBootstrapErrorKind.invalidApiKey,
+        message:
+            'API Key 无效（401）：请核对填写的是项目 Publishable / Anon Public Key（切勿填写 Secret Key），且未漏字或多粘字符。',
+        technicalDetail: rawText,
+      );
+    }
+  }
+
+  // 3. Fallback heuristics for wrapped / platform / HTTP client exceptions
+  if (lower.contains('anonymous_provider_disabled') ||
+      lower.contains('anonymous sign-ins are disabled') ||
+      (lower.contains('anonymous') && lower.contains('disabled'))) {
+    return CloudBootstrapDiagnostic(
+      kind: CloudBootstrapErrorKind.anonymousSignInDisabled,
+      message:
+          '匿名登录未开启：请前往 Supabase 后台 Authentication → Providers 开启 Anonymous Sign-Ins 后重试。',
+      technicalDetail: rawText,
+    );
+  }
+
+  if (lower.contains('42p01') ||
+      lower.contains('pgrst205') ||
+      lower.contains('pgrst202') ||
+      lower.contains('could not find the table') ||
+      (lower.contains('relation') && lower.contains('does not exist')) ||
+      (lower.contains('schema cache') &&
+          (lower.contains('profiles') ||
+              lower.contains('couples') ||
+              lower.contains('encrypted_')))) {
+    return CloudBootstrapDiagnostic(
+      kind: CloudBootstrapErrorKind.schemaNotInitialized,
+      message:
+          '云端数据库尚未执行建表迁移：请在 Supabase SQL Editor 按顺序执行 0001 → 0002 → 0003 SQL 脚本后重试。',
+      technicalDetail: rawText,
+    );
+  }
+
+  if (lower.contains('invalid api key') ||
+      lower.contains('no api key found') ||
+      lower.contains('pgrst301') ||
+      lower.contains('jwt malformed') ||
+      lower.contains('invalid jwt') ||
+      lower.contains('statuscode: 401') ||
+      lower.contains('status code 401') ||
+      lower.contains('http 401') ||
+      lower.contains('401 unauthorized')) {
+    return CloudBootstrapDiagnostic(
+      kind: CloudBootstrapErrorKind.invalidApiKey,
+      message:
+          'API Key 无效（401）：请核对填写的是项目 Publishable / Anon Public Key（切勿填写 Secret Key），且未漏字或多粘字符。',
+      technicalDetail: rawText,
+    );
+  }
+
+  if (error is TimeoutException ||
+      lower.contains('socketexception') ||
+      lower.contains('failed host lookup') ||
+      lower.contains('connection refused') ||
+      lower.contains('connection reset') ||
+      lower.contains('connection timed out') ||
+      lower.contains('network is unreachable') ||
+      lower.contains('no route to host') ||
+      lower.contains('clientexception') ||
+      lower.contains('handshakeexception') ||
+      lower.contains('tlsexception') ||
+      lower.contains('certificate_verify_failed') ||
+      lower.contains('timed out') ||
+      lower.contains('no host specified') ||
+      lower.contains('unsupported scheme')) {
+    return CloudBootstrapDiagnostic(
+      kind: CloudBootstrapErrorKind.networkUnreachable,
+      message:
+          '网络或云端地址不可达：请检查 Project URL 是否正确、网络连接是否通畅，或自托管服务是否已启动。',
+      technicalDetail: rawText,
+    );
+  }
+
+  return CloudBootstrapDiagnostic(
+    kind: CloudBootstrapErrorKind.unknown,
+    message: '云端连接失败：请检查 Project URL、API Key 及 Supabase 后台配置后重试。',
+    technicalDetail: rawText,
+  );
+}
+
+/// Returns a concise, user-friendly Chinese diagnostic message for a Supabase
+/// cloud bootstrap / configuration failure.
+String classifyCloudBootstrapError(Object error) =>
+    diagnoseCloudBootstrapError(error).message;
+
 /// Abstract zero-trust sync transport so LvLeMe can switch seamlessly between:
 /// 1. Supabase free cloud / self-hosted Docker (`SupabaseE2eeSyncTransport`)
 /// 2. Zero-config local E2EE demo loopback (`DemoE2eeSyncTransport`)
@@ -747,6 +974,7 @@ class SupabaseE2eeSyncTransport
 
   StreamSubscription<AuthState>? _authSub;
   RealtimeChannel? _channel;
+  RealtimeChannel? _liveStateChannel;
   RealtimeChannel? _pendingCoupleChannel;
   Timer? _pendingPairPollTimer;
 
@@ -788,6 +1016,10 @@ class SupabaseE2eeSyncTransport
 
   @override
   bool get hasPartnerKeyMismatch => _hasPartnerKeyMismatch;
+
+  /// True when the remote backend has been detected as missing the 0003
+  /// `encrypted_live_state` table (or its Realtime publication entry).
+  bool get isLiveStateTableUnavailable => _liveStateTableUnavailable;
 
   @override
   EncryptedEnvelope? get lastSentEnvelope => _lastSentEnvelope;
@@ -940,8 +1172,9 @@ class SupabaseE2eeSyncTransport
         (coupleRow['key_fingerprint'] as String? ?? '').trim();
 
     final hasPinConflict = pinnedPub != null && pinnedPub != remotePubB64;
-    final hasServerFpConflict =
-        serverFingerprint.isNotEmpty && serverFingerprint != candidateFingerprint;
+    final hasServerFpConflict = pinnedPub == null &&
+        serverFingerprint.isNotEmpty &&
+        serverFingerprint != candidateFingerprint;
 
     if (hasPinConflict || hasServerFpConflict) {
       _coupleId = candidateCoupleId;
@@ -1049,10 +1282,23 @@ class SupabaseE2eeSyncTransport
     await _removeChannelSafely(pendingCh);
   }
 
+  void _markLiveStateTableUnavailable() {
+    _liveStateTableUnavailable = true;
+    final liveCh = _liveStateChannel;
+    _liveStateChannel = null;
+    if (liveCh != null) {
+      unawaited(_removeChannelSafely(liveCh));
+    }
+  }
+
   Future<void> _subscribeRealtime() async {
     final existingChannel = _channel;
     _channel = null;
     await _removeChannelSafely(existingChannel);
+
+    final existingLiveChannel = _liveStateChannel;
+    _liveStateChannel = null;
+    await _removeChannelSafely(existingLiveChannel);
 
     final key = _coupleKey;
     final coupleId = _coupleId;
@@ -1084,29 +1330,6 @@ class SupabaseE2eeSyncTransport
             senderId: senderId,
             key: key,
             fromLiveStateTable: false,
-          );
-        },
-      )
-      ..onPostgresChanges(
-        event: PostgresChangeEvent.all,
-        schema: 'public',
-        table: 'encrypted_live_state',
-        filter: PostgresChangeFilter(
-          type: PostgresChangeFilterType.eq,
-          column: 'couple_id',
-          value: coupleId,
-        ),
-        callback: (payload) async {
-          if (payload.eventType == PostgresChangeEvent.delete) return;
-          final row = payload.newRecord;
-          final senderId = row['user_id'] as String?;
-          if (senderId == null || senderId == currentUserId) return;
-          await _handleRealtimeEncryptedEventRow(
-            row: row,
-            coupleId: coupleId,
-            senderId: senderId,
-            key: key,
-            fromLiveStateTable: true,
           );
         },
       )
@@ -1161,10 +1384,66 @@ class SupabaseE2eeSyncTransport
 
     _channel = nextChannel;
 
+    // Subscribe to optional 0003 `encrypted_live_state` table on an isolated
+    // channel so pre-0003 backends NEVER drag down the primary couple channel.
+    _subscribeOptionalLiveStateChannel(coupleId: coupleId, key: key);
+
     await subscribed.future.timeout(
       const Duration(seconds: 5),
       onTimeout: () {},
     );
+  }
+
+  void _subscribeOptionalLiveStateChannel({
+    required String coupleId,
+    required SecretKey key,
+  }) {
+    if (_disposed ||
+        _liveStateTableUnavailable ||
+        _coupleId != coupleId ||
+        coupleId.isEmpty) {
+      return;
+    }
+
+    try {
+      late final RealtimeChannel liveChannel;
+      liveChannel = client.channel('couple_live:$coupleId')
+        ..onPostgresChanges(
+          event: PostgresChangeEvent.all,
+          schema: 'public',
+          table: 'encrypted_live_state',
+          filter: PostgresChangeFilter(
+            type: PostgresChangeFilterType.eq,
+            column: 'couple_id',
+            value: coupleId,
+          ),
+          callback: (payload) async {
+            if (payload.eventType == PostgresChangeEvent.delete) return;
+            final row = payload.newRecord;
+            final senderId = row['user_id'] as String?;
+            if (senderId == null || senderId == currentUserId) return;
+            await _handleRealtimeEncryptedEventRow(
+              row: row,
+              coupleId: coupleId,
+              senderId: senderId,
+              key: key,
+              fromLiveStateTable: true,
+            );
+          },
+        );
+
+      _liveStateChannel = liveChannel;
+      liveChannel.subscribe((status, error) {
+        if (_disposed || !identical(_liveStateChannel, liveChannel)) {
+          return;
+        }
+        if (status == RealtimeSubscribeStatus.channelError) {
+          _markLiveStateTableUnavailable();
+        }
+      });
+    } catch (_) {
+      _markLiveStateTableUnavailable();
+    }
   }
 
   Future<void> _handleRealtimeEncryptedEventRow({
@@ -1651,7 +1930,7 @@ class SupabaseE2eeSyncTransport
         }
       } catch (e) {
         if (_isMissingLiveStateTableError(e)) {
-          _liveStateTableUnavailable = true;
+          _markLiveStateTableUnavailable();
         }
       }
     }
@@ -1894,7 +2173,7 @@ class SupabaseE2eeSyncTransport
         if (!_isMissingLiveStateTableError(e)) {
           rethrow;
         }
-        _liveStateTableUnavailable = true;
+        _markLiveStateTableUnavailable();
       }
     }
 
@@ -2012,6 +2291,9 @@ class SupabaseE2eeSyncTransport
     final activeCh = _channel;
     _channel = null;
     await _removeChannelSafely(activeCh);
+    final activeLiveCh = _liveStateChannel;
+    _liveStateChannel = null;
+    await _removeChannelSafely(activeLiveCh);
     _setRealtimeConnected(false);
 
     _coupleKey = null;
@@ -2069,6 +2351,9 @@ class SupabaseE2eeSyncTransport
     final activeCh = _channel;
     _channel = null;
     await _removeChannelSafely(activeCh);
+    final activeLiveCh = _liveStateChannel;
+    _liveStateChannel = null;
+    await _removeChannelSafely(activeLiveCh);
     _realtimeConnected = false;
     await _eventCtrl.close();
     await _typingCtrl.close();

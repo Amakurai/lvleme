@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lvleme/core/config/app_config.dart';
@@ -44,50 +46,78 @@ void main() {
       expect(roundTripped.toMap(), equals(full.toMap()));
     });
 
-    test('computes iOS 4-item permission totals and completion accurately', () {
-      // Typical fully-granted iOS device: phoneState & usageStats are always false
+    test('computes iOS 4-item permission totals using activityRecognition', () {
+      // Typical fully-granted iOS device: phoneState & usageStats are false,
+      // and activityRecognition (NOT batteryOptimizationIgnored) is the 4th item.
       const iosFull = PermissionHealthSnapshot(
         fineLocation: true,
         backgroundLocation: true,
         notifications: true,
         phoneState: false,
         usageStats: false,
-        batteryOptimizationIgnored: true,
+        batteryOptimizationIgnored: false,
+        activityRecognition: true,
       );
 
-      // Android getters remain backward-compatible (4/6)
+      // Android getters remain backward-compatible (3/6 here because battery opt is false)
       expect(iosFull.totalCount, equals(6));
-      expect(iosFull.grantedCount, equals(4));
+      expect(iosFull.grantedCount, equals(3));
       expect(iosFull.isAllGranted, isFalse);
 
       // Android explicit methods match getters
       expect(iosFull.totalCountFor(isIos: false), equals(6));
-      expect(iosFull.grantedCountFor(isIos: false), equals(4));
+      expect(iosFull.grantedCountFor(isIos: false), equals(3));
       expect(iosFull.isAllGrantedFor(isIos: false), isFalse);
 
-      // iOS-aware methods only count the 4 iOS-supported permissions
+      // iOS-aware methods count the 4 real iOS permissions including activityRecognition
       expect(iosFull.totalCountFor(isIos: true), equals(4));
       expect(iosFull.grantedCountFor(isIos: true), equals(4));
       expect(iosFull.completionRatioFor(isIos: true), equals(1.0));
       expect(iosFull.isAllGrantedFor(isIos: true), isTrue);
 
-      // Partial iOS permissions (3/4)
-      final iosPartial = iosFull.copyWith(backgroundLocation: false);
-      expect(iosPartial.grantedCountFor(isIos: true), equals(3));
-      expect(iosPartial.completionRatioFor(isIos: true), closeTo(0.75, 1e-6));
-      expect(iosPartial.isAllGrantedFor(isIos: true), isFalse);
+      // batteryOptimizationIgnored=true alone MUST NOT inflate iOS count when activityRecognition=false
+      const iosMissingMotion = PermissionHealthSnapshot(
+        fineLocation: true,
+        backgroundLocation: true,
+        notifications: true,
+        batteryOptimizationIgnored: true,
+        activityRecognition: false,
+      );
+      expect(iosMissingMotion.activityRecognition, isFalse);
+      expect(iosMissingMotion.grantedCountFor(isIos: true), equals(3));
+      expect(
+        iosMissingMotion.completionRatioFor(isIos: true),
+        closeTo(0.75, 1e-6),
+      );
+      expect(iosMissingMotion.isAllGrantedFor(isIos: true), isFalse);
+
+      // fromMap / toMap / copyWith round-trip activityRecognition cleanly
+      final parsed = PermissionHealthSnapshot.fromMap({
+        'fineLocation': true,
+        'backgroundLocation': true,
+        'notifications': true,
+        'activityRecognition': true,
+      });
+      expect(parsed.activityRecognition, isTrue);
+      expect(parsed.toMap()['activityRecognition'], isTrue);
+      expect(parsed.grantedCountFor(isIos: true), equals(4));
+      expect(
+        parsed.copyWith(activityRecognition: false).grantedCountFor(isIos: true),
+        equals(3),
+      );
 
       // Android-only fields do not inflate iOS count past 4
-      const allSix = PermissionHealthSnapshot(
+      const allPermissions = PermissionHealthSnapshot(
         fineLocation: true,
         backgroundLocation: true,
         notifications: true,
         phoneState: true,
         usageStats: true,
         batteryOptimizationIgnored: true,
+        activityRecognition: true,
       );
-      expect(allSix.grantedCountFor(isIos: true), equals(4));
-      expect(allSix.completionRatioFor(isIos: true), equals(1.0));
+      expect(allPermissions.grantedCountFor(isIos: true), equals(4));
+      expect(allPermissions.completionRatioFor(isIos: true), equals(1.0));
     });
   });
 
@@ -165,6 +195,121 @@ void main() {
       const withWebKey = AppConfig(amapWebKey: 'real-web-key');
       expect(withWebKey.hasAmapWebKey, isTrue);
       expect(withWebKey.hasAmapKey, isTrue);
+    });
+
+    test(
+        'AppConfig normalizes Supabase URLs, validates http(s), and blocks secret/service_role keys',
+        () {
+      expect(
+        AppConfig.normalizeSupabaseUrl('  https://abc.supabase.co/rest/v1/ \n'),
+        equals('https://abc.supabase.co'),
+      );
+      expect(
+        AppConfig.normalizeSupabaseUrl('https://abc.supabase.co/REST/V1///'),
+        equals('https://abc.supabase.co'),
+      );
+      expect(
+        AppConfig.normalizeSupabaseUrl('https://abc.supabase.co/auth/v1'),
+        equals('https://abc.supabase.co'),
+      );
+      expect(
+        AppConfig.normalizeSupabaseUrl('https://abc.supabase.co/realtime/v1/'),
+        equals('https://abc.supabase.co'),
+      );
+      expect(
+        AppConfig.normalizeSupabaseUrl(
+          ' https://selfhost.example.com:8443/supabase/rest/v1/ ',
+        ),
+        equals('https://selfhost.example.com:8443/supabase'),
+      );
+      expect(
+        AppConfig.normalizeSupabaseUrl('https://abc.supabase.co\n/rest/v1'),
+        equals('https://abc.supabase.co'),
+      );
+      expect(AppConfig.normalizeSupabaseUrl('   \n\t  '), isEmpty);
+
+      expect(AppConfig.isValidHttpUrl('https://abc.supabase.co'), isTrue);
+      expect(AppConfig.isValidHttpUrl('http://127.0.0.1:8000'), isTrue);
+      expect(AppConfig.isValidHttpUrl(''), isFalse);
+      expect(AppConfig.isValidHttpUrl('ftp://abc.supabase.co'), isFalse);
+      expect(AppConfig.isValidHttpUrl('https://'), isFalse);
+      expect(AppConfig.isValidHttpUrl('https:///rest/v1'), isFalse);
+      expect(AppConfig.isValidHttpUrl('http:abc.supabase.co'), isFalse);
+      expect(AppConfig.isValidHttpUrl('https://bad host.co'), isFalse);
+
+      // Forbidden admin keys: sb_secret_* and service_role JWTs
+      expect(AppConfig.isForbiddenSecretKey('sb_secret_123456'), isTrue);
+      expect(AppConfig.isForbiddenSecretKey('  SB_SECRET_\n98765  '), isTrue);
+
+      String makeJwt(Map<String, dynamic> payload) {
+        final header = base64Url
+            .encode(utf8.encode('{"alg":"HS256","typ":"JWT"}'))
+            .replaceAll('=', '');
+        final body = base64Url
+            .encode(utf8.encode(jsonEncode(payload)))
+            .replaceAll('=', '');
+        return '$header.$body.signature';
+      }
+
+      final serviceRoleJwt = makeJwt({
+        'iss': 'supabase',
+        'ref': 'demo',
+        'role': 'service_role',
+      });
+      final anonJwt = makeJwt({
+        'iss': 'supabase',
+        'ref': 'demo',
+        'role': 'anon',
+      });
+
+      expect(AppConfig.isForbiddenSecretKey(serviceRoleJwt), isTrue);
+      expect(
+        AppConfig.isForbiddenSecretKey('  $serviceRoleJwt\n  '),
+        isTrue,
+      );
+      expect(AppConfig.isForbiddenSecretKey(anonJwt), isFalse);
+      expect(AppConfig.isForbiddenSecretKey('sb_publishable_demo_key'), isFalse);
+      expect(AppConfig.isForbiddenSecretKey(''), isFalse);
+      expect(AppConfig.isForbiddenSecretKey('not.valid.jwt'), isFalse);
+    });
+
+    test('CoupleSession.hasPartner turns false when Demo session is unpaired',
+        () {
+      const demoActive = CoupleSession(
+        coupleId: 'demo-1',
+        myUserId: 'me',
+        partnerUserId: 'partner',
+        myNickname: '我',
+        partnerNickname: 'Doris',
+        status: PairingStatus.active,
+        safetyFingerprint: '123-456',
+        isDemoMode: true,
+      );
+      expect(demoActive.hasPartner, isTrue);
+      expect(
+        demoActive.copyWith(status: PairingStatus.paused).hasPartner,
+        isTrue,
+      );
+      expect(
+        demoActive.copyWith(status: PairingStatus.unpaired).hasPartner,
+        isFalse,
+      );
+
+      const cloudPaired = CoupleSession(
+        coupleId: 'cloud-1',
+        myUserId: 'me',
+        partnerUserId: 'partner',
+        myNickname: '我',
+        partnerNickname: '另一半',
+        status: PairingStatus.active,
+        safetyFingerprint: '123-456',
+        isDemoMode: false,
+      );
+      expect(cloudPaired.hasPartner, isTrue);
+      expect(
+        cloudPaired.copyWith(status: PairingStatus.unpaired).hasPartner,
+        isFalse,
+      );
     });
   });
 
@@ -370,6 +515,71 @@ void main() {
         equals(MediaPlaybackEventType.playbackCompleted),
       );
     });
+
+    test(
+        'MediaBridge.compressImageToJpeg handles mock mode, native channel args, and MissingPluginException',
+        () async {
+      // 1. Mock/test mode (enablePlatformChannels: false)
+      final mockBridge = MediaBridge(enablePlatformChannels: false);
+      addTearDown(mockBridge.dispose);
+
+      expect(await mockBridge.compressImageToJpeg(Uint8List(0)), isNull);
+
+      final smallBytes = Uint8List.fromList([0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3]);
+      final mockSmall = await mockBridge.compressImageToJpeg(
+        smallBytes,
+        maxBytes: 1024,
+      );
+      expect(mockSmall, equals(smallBytes));
+
+      final oversizedBytes = Uint8List(512);
+      final mockTrimmed = await mockBridge.compressImageToJpeg(
+        oversizedBytes,
+        maxBytes: 128,
+      );
+      expect(mockTrimmed, isNotNull);
+      expect(mockTrimmed!.length, equals(128));
+
+      // 2. Real platform channel: MissingPluginException returns null safely
+      final realBridge = MediaBridge(enablePlatformChannels: true);
+      expect(
+        await realBridge.compressImageToJpeg(smallBytes),
+        isNull,
+      );
+
+      // 3. Real platform channel: forwards expected contract arguments
+      MethodCall? capturedCall;
+      final fakeJpeg = Uint8List.fromList([0xFF, 0xD8, 0xFF, 0xD9]);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(mediaChannel, (call) async {
+        capturedCall = call;
+        if (call.method == 'compressImage') {
+          return fakeJpeg;
+        }
+        return null;
+      });
+
+      final compressed = await realBridge.compressImageToJpeg(
+        smallBytes,
+        maxDimension: 1280,
+        initialQuality: 78,
+        maxBytes: 155 * 1024,
+      );
+      expect(compressed, equals(fakeJpeg));
+      expect(capturedCall?.method, equals('compressImage'));
+      final args = Map<String, dynamic>.from(capturedCall!.arguments as Map);
+      expect(args['bytes'], equals(smallBytes));
+      expect(args['max_dimension'], equals(1280));
+      expect(args['quality'], equals(78));
+      expect(args['max_bytes'], equals(155 * 1024));
+
+      // 4. PlatformException returns null safely without throwing
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(mediaChannel, (call) async {
+        throw PlatformException(code: 'DECODE_ERROR', message: 'corrupt');
+      });
+      expect(await realBridge.compressImageToJpeg(smallBytes), isNull);
+    });
   });
 
   group('TimelineItem v2.0 (photo, sticker, deep-link)', () {
@@ -480,9 +690,17 @@ void main() {
       expect(empty.formattedLastUnlockAgo, equals('暂无记录'));
       expect(empty.formattedScreenTime, equals('0时00分'));
 
+      // Even when unlockCount > 0, epoch-0 lastUnlockAt MUST display '暂无记录'
+      // instead of "~20788天前".
       final nonEmpty = empty.copyWith(screenTimeMinutes: 125, unlockCount: 3);
       expect(nonEmpty.isEmpty, isFalse);
       expect(nonEmpty.formattedScreenTime, equals('2时05分'));
+      expect(nonEmpty.formattedLastUnlockAgo, equals('暂无记录'));
+
+      final withRecentUnlock = nonEmpty.copyWith(
+        lastUnlockAt: DateTime.now().subtract(const Duration(minutes: 10)),
+      );
+      expect(withRecentUnlock.formattedLastUnlockAgo, equals('10分钟前'));
     });
   });
 }

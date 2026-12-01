@@ -746,7 +746,7 @@ class DailyPhoneReport {
   }
 
   String get formattedLastUnlockAgo {
-    if (unlockCount <= 0 && lastUnlockAt.millisecondsSinceEpoch <= 0) {
+    if (lastUnlockAt.millisecondsSinceEpoch <= 0) {
       return '暂无记录';
     }
     final diff = DateTime.now().difference(lastUnlockAt);
@@ -832,6 +832,7 @@ class PermissionHealthSnapshot {
     this.phoneState = false,
     this.usageStats = false,
     this.batteryOptimizationIgnored = false,
+    this.activityRecognition = false,
     this.checkedAt,
   });
 
@@ -841,6 +842,7 @@ class PermissionHealthSnapshot {
   final bool phoneState;
   final bool usageStats;
   final bool batteryOptimizationIgnored;
+  final bool activityRecognition;
   final DateTime? checkedAt;
 
   int get totalCount => 6;
@@ -863,8 +865,8 @@ class PermissionHealthSnapshot {
   ///
   /// Android audits all 6 permissions; iOS only supports 4 system items
   /// (`fineLocation`, `backgroundLocation`, `notifications`, and
-  /// `batteryOptimizationIgnored`), excluding Android-only `phoneState` and
-  /// `usageStats`.
+  /// `activityRecognition`), excluding Android-only `phoneState`, `usageStats`,
+  /// and `batteryOptimizationIgnored`.
   int totalCountFor({bool isIos = false}) => isIos ? 4 : totalCount;
 
   /// Platform-aware granted permission count.
@@ -873,7 +875,7 @@ class PermissionHealthSnapshot {
     return (fineLocation ? 1 : 0) +
         (backgroundLocation ? 1 : 0) +
         (notifications ? 1 : 0) +
-        (batteryOptimizationIgnored ? 1 : 0);
+        (activityRecognition ? 1 : 0);
   }
 
   /// Platform-aware completion ratio in `[0.0, 1.0]`.
@@ -893,6 +895,7 @@ class PermissionHealthSnapshot {
     bool? phoneState,
     bool? usageStats,
     bool? batteryOptimizationIgnored,
+    bool? activityRecognition,
     DateTime? checkedAt,
   }) {
     return PermissionHealthSnapshot(
@@ -903,6 +906,7 @@ class PermissionHealthSnapshot {
       usageStats: usageStats ?? this.usageStats,
       batteryOptimizationIgnored:
           batteryOptimizationIgnored ?? this.batteryOptimizationIgnored,
+      activityRecognition: activityRecognition ?? this.activityRecognition,
       checkedAt: checkedAt ?? this.checkedAt,
     );
   }
@@ -914,6 +918,7 @@ class PermissionHealthSnapshot {
         'phoneState': phoneState,
         'usageStats': usageStats,
         'batteryOptimizationIgnored': batteryOptimizationIgnored,
+        'activityRecognition': activityRecognition,
       };
 
   factory PermissionHealthSnapshot.fromMap(Map<dynamic, dynamic> map) {
@@ -924,6 +929,7 @@ class PermissionHealthSnapshot {
       phoneState: map['phoneState'] == true,
       usageStats: map['usageStats'] == true,
       batteryOptimizationIgnored: map['batteryOptimizationIgnored'] == true,
+      activityRecognition: map['activityRecognition'] == true,
       checkedAt: DateTime.now(),
     );
   }
@@ -1254,8 +1260,9 @@ class CoupleSession {
       !isSoloMode &&
       (status == PairingStatus.active || status == PairingStatus.paused);
 
-  /// True whenever a partner persona is active (either real paired or demo).
-  bool get hasPartner => isDemoMode || isPaired;
+  /// True whenever a partner persona is active (either real paired or active/paused demo).
+  bool get hasPartner =>
+      (isDemoMode && status != PairingStatus.unpaired) || isPaired;
 
   CoupleSession copyWith({
     String? coupleId,

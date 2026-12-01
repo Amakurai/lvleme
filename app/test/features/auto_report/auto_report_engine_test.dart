@@ -593,6 +593,95 @@ void main() {
         isTrue,
       );
     });
+
+    test(
+        'converts UTC timestamps to local timezone before checking late-night and daytime windows',
+        () {
+      final engine = AutoReportEngine(senderId: 'partner', isMe: false);
+
+      // Local 00:30 converted to UTC (e.g. 16:30Z in UTC+8) MUST trigger lateNightUnlock
+      final utcLateNight = DateTime(2026, 11, 29, 0, 30).toUtc();
+      expect(utcLateNight.isUtc, isTrue);
+      final lateEvents = engine.processSample(
+        TelemetrySample(
+          timestamp: utcLateNight,
+          point: homeCenter,
+          speedKmh: 0,
+          motionMode: MotionMode.still,
+          batteryPct: 60,
+          isCharging: false,
+          networkKind: NetworkKind.wifi,
+          justUnlocked: true,
+        ),
+      );
+      expect(
+        lateEvents.any((e) => e.reportType == AutoReportType.lateNightUnlock),
+        isTrue,
+      );
+
+      // Local 23:35 converted to UTC MUST trigger lateNightUnlock
+      final utcBeforeMidnight = DateTime(2026, 11, 29, 23, 35).toUtc();
+      final beforeMidnightEvents = engine.processSample(
+        TelemetrySample(
+          timestamp: utcBeforeMidnight,
+          point: homeCenter,
+          speedKmh: 0,
+          motionMode: MotionMode.still,
+          batteryPct: 55,
+          isCharging: false,
+          networkKind: NetworkKind.wifi,
+          justUnlocked: true,
+        ),
+      );
+      expect(
+        beforeMidnightEvents
+            .any((e) => e.reportType == AutoReportType.lateNightUnlock),
+        isTrue,
+      );
+
+      // Local 10:00 converted to UTC (e.g. 02:00Z in UTC+8) MUST NOT trigger
+      // lateNightUnlock, AND MUST count as daytime for checkPartnerInactivity.
+      final utcDaytime = DateTime(2026, 11, 30, 10, 0).toUtc();
+      expect(utcDaytime.isUtc, isTrue);
+      final dayEvents = engine.processSample(
+        TelemetrySample(
+          timestamp: utcDaytime,
+          point: homeCenter,
+          speedKmh: 0,
+          motionMode: MotionMode.still,
+          batteryPct: 80,
+          isCharging: false,
+          networkKind: NetworkKind.wifi,
+          justUnlocked: true,
+        ),
+      );
+      expect(
+        dayEvents.any((e) => e.reportType == AutoReportType.lateNightUnlock),
+        isFalse,
+      );
+
+      final daytimeAlert = engine.checkPartnerInactivity(
+        partnerUserId: 'partner',
+        partnerNickname: '牛油果',
+        lastActivityAt: utcDaytime.subtract(const Duration(hours: 14)),
+        now: utcDaytime,
+      );
+      expect(daytimeAlert, isNotNull);
+      expect(daytimeAlert!.reportType, equals(AutoReportType.inactivityAlert));
+
+      // Local 02:00 converted to UTC (e.g. 18:00Z in UTC+8) MUST be treated as
+      // nighttime and suppress checkPartnerInactivity.
+      final utcNighttime = DateTime(2026, 12, 1, 2, 0).toUtc();
+      expect(
+        engine.checkPartnerInactivity(
+          partnerUserId: 'partner',
+          partnerNickname: '牛油果',
+          lastActivityAt: utcNighttime.subtract(const Duration(hours: 14)),
+          now: utcNighttime,
+        ),
+        isNull,
+      );
+    });
   });
 
   group('CareReminderScheduler boundary determinism', () {

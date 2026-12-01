@@ -310,6 +310,99 @@ class _MockSupabaseHttpClient extends http.BaseClient {
   }
 }
 
+class _SpyRealtimeChannel extends RealtimeChannel {
+  _SpyRealtimeChannel(
+    this.channelName,
+    RealtimeClient socket, {
+    required this.onSubscribe,
+  }) : super('realtime:$channelName', socket);
+
+  final String channelName;
+  final void Function(
+    _SpyRealtimeChannel channel,
+    void Function(RealtimeSubscribeStatus status, Object? error)? callback,
+  ) onSubscribe;
+
+  final List<String> postgresTables = [];
+  final List<String> broadcastEvents = [];
+  void Function(RealtimeSubscribeStatus status, Object? error)? lastCallback;
+
+  @override
+  RealtimeChannel onPostgresChanges({
+    required PostgresChangeEvent event,
+    String? schema,
+    String? table,
+    PostgresChangeFilter? filter,
+    List<PostgresChangeFilter>? filters,
+    List<String>? select,
+    required void Function(PostgresChangePayload payload) callback,
+  }) {
+    if (table != null) {
+      postgresTables.add(table);
+    }
+    return this;
+  }
+
+  @override
+  RealtimeChannel onBroadcast({
+    required String event,
+    required void Function(Map<String, dynamic> payload) callback,
+  }) {
+    broadcastEvents.add(event);
+    return this;
+  }
+
+  @override
+  RealtimeChannel subscribe([
+    void Function(RealtimeSubscribeStatus status, Object? error)? callback,
+    Duration? timeout,
+  ]) {
+    lastCallback = callback;
+    onSubscribe(this, callback);
+    return this;
+  }
+}
+
+class _SpySupabaseClient extends SupabaseClient {
+  _SpySupabaseClient(
+    super.supabaseUrl,
+    super.supabaseKey, {
+    required this.onChannelSubscribe,
+    super.authOptions,
+    super.httpClient,
+  });
+
+  final void Function(
+    _SpyRealtimeChannel channel,
+    void Function(RealtimeSubscribeStatus status, Object? error)? callback,
+  ) onChannelSubscribe;
+
+  final List<_SpyRealtimeChannel> createdChannels = [];
+  final List<String> removedChannelNames = [];
+
+  @override
+  RealtimeChannel channel(
+    String name, {
+    RealtimeChannelConfig opts = const RealtimeChannelConfig(),
+  }) {
+    final ch = _SpyRealtimeChannel(
+      name,
+      realtime,
+      onSubscribe: onChannelSubscribe,
+    );
+    createdChannels.add(ch);
+    return ch;
+  }
+
+  @override
+  Future<String> removeChannel(RealtimeChannel channel) async {
+    if (channel is _SpyRealtimeChannel) {
+      removedChannelNames.add(channel.channelName);
+    }
+    return 'ok';
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -439,6 +532,51 @@ void main() {
       expect(clearedSecure.supabaseUrl, equals(clearedMem.supabaseUrl));
       expect(clearedSecure.supabaseAnonKey, equals(clearedMem.supabaseAnonKey));
       expect(clearedSecure.amapWebKey, equals(clearedMem.amapWebKey));
+    });
+
+    test(
+        'normalizes pasted Supabase URLs and strips whitespace/newlines from keys on save and load',
+        () async {
+      final fakeStorage = _FakeSecureStorage();
+      final secureStore = SecureKeyStore(storage: fakeStorage);
+
+      await secureStore.saveRuntimeConfig(
+        supabaseUrl: '  https://myproj.supabase.co/rest/v1/\n  ',
+        supabaseAnonKey: '  sb_publishable_\nfoo  bar\t  ',
+        amapWebKey: '  amap_\nkey_123  ',
+      );
+      expect(
+        fakeStorage.data['lv_supabase_url'],
+        equals('https://myproj.supabase.co'),
+      );
+      expect(
+        fakeStorage.data['lv_supabase_anon_key'],
+        equals('sb_publishable_foobar'),
+      );
+      expect(fakeStorage.data['lv_amap_web_key'], equals('amap_key_123'));
+
+      // Even if legacy unnormalized values were already saved in SecureStorage,
+      // loadRuntimeConfig self-heals them on read.
+      fakeStorage.data['lv_supabase_url'] = 'https://old.supabase.co/AUTH/V1/';
+      fakeStorage.data['lv_supabase_anon_key'] = 'anon\nkey\r\n';
+      fakeStorage.data['lv_amap_web_key'] = ' amap\tkey ';
+
+      final healed = await secureStore.loadRuntimeConfig();
+      expect(healed.supabaseUrl, equals('https://old.supabase.co'));
+      expect(healed.supabaseAnonKey, equals('anonkey'));
+      expect(healed.amapWebKey, equals('amapkey'));
+
+      // Same normalization in inMemoryOnly mode
+      final memStore = SecureKeyStore(inMemoryOnly: true);
+      await memStore.saveRuntimeConfig(
+        supabaseUrl: 'https://mem.supabase.co/realtime/v1///',
+        supabaseAnonKey: ' key\n1 ',
+        amapWebKey: ' amap\n2 ',
+      );
+      final loadedMem = await memStore.loadRuntimeConfig();
+      expect(loadedMem.supabaseUrl, equals('https://mem.supabase.co'));
+      expect(loadedMem.supabaseAnonKey, equals('key1'));
+      expect(loadedMem.amapWebKey, equals('amap2'));
     });
   });
 
@@ -738,6 +876,301 @@ void main() {
       await sub.cancel();
       await transport2.dispose();
       await client2.dispose();
+
+      // Cold restart AFTER confirmPartnerKeyChange(): even though the server's
+      // write-once `couples.key_fingerprint` still holds the original Alice+Bob
+      // fingerprint, the locally confirmed TOFU pin MUST NOT re-lock the session!
+      final client3 = SupabaseClient(
+        'http://127.0.0.1:59999',
+        'test-anon-key',
+        authOptions: const AuthClientOptions(autoRefreshToken: false),
+        realtimeClientOptions: const RealtimeClientOptions(
+          timeout: Duration(milliseconds: 150),
+        ),
+        httpClient: mockHttp,
+      );
+      final transport3 = SupabaseE2eeSyncTransport(
+        client: client3,
+        localIdentity: alice,
+        e2ee: e2ee,
+        keyStore: sharedKeyStore,
+      );
+      final restartWarnings = <SyncSecurityWarning>[];
+      final restartSub =
+          transport3.securityWarningStream.listen(restartWarnings.add);
+
+      await transport3.initialize();
+      await Future<void>.delayed(Duration.zero);
+
+      expect(transport3.hasPartnerKeyMismatch, isFalse);
+      expect(restartWarnings, isEmpty);
+      expect(
+        await transport3.encryptEventForOutbox(
+          category: 'chat',
+          payload: {'text': '冷重启正常同步'},
+        ),
+        isNotNull,
+      );
+      await restartSub.cancel();
+      await transport3.dispose();
+      await client3.dispose();
+
+      // Fresh unpinned device (pinnedPub == null) MUST still fail closed if
+      // server key_fingerprint mismatches observed partner public key.
+      final freshKeyStore = SecureKeyStore(inMemoryOnly: true);
+      final client4 = SupabaseClient(
+        'http://127.0.0.1:59999',
+        'test-anon-key',
+        authOptions: const AuthClientOptions(autoRefreshToken: false),
+        realtimeClientOptions: const RealtimeClientOptions(
+          timeout: Duration(milliseconds: 150),
+        ),
+        httpClient: mockHttp,
+      );
+      final transport4 = SupabaseE2eeSyncTransport(
+        client: client4,
+        localIdentity: alice,
+        e2ee: e2ee,
+        keyStore: freshKeyStore,
+      );
+      final freshWarnings = <SyncSecurityWarning>[];
+      final freshSub = transport4.securityWarningStream.listen(freshWarnings.add);
+
+      await transport4.initialize();
+      await Future<void>.delayed(Duration.zero);
+
+      expect(transport4.hasPartnerKeyMismatch, isTrue);
+      expect(freshWarnings.length, equals(1));
+      expect(freshWarnings.first.code, equals('fingerprint_mismatch'));
+      await freshSub.cancel();
+      await transport4.dispose();
+      await client4.dispose();
+    });
+
+    test(
+        'isolates encrypted_live_state Realtime channel on pre-0003 backends and cleans up both channels on dispose',
+        () async {
+      final e2ee = E2eeService();
+      final alice = await e2ee.generateIdentityKeyPair();
+      final bob = await e2ee.generateIdentityKeyPair();
+      final keyStore = SecureKeyStore(inMemoryOnly: true);
+
+      final mockHttp = _MockSupabaseHttpClient(
+        myUserId: '12121212-1212-1212-1212-121212121212',
+        partnerUserId: '34343434-3434-3434-3434-343434343434',
+        coupleId: '56565656-5656-5656-5656-565656565656',
+        partnerPublicKeyB64: bob.publicKeyB64,
+      );
+
+      // Scenario A: Pre-0003 backend where `couple_live:<id>` fails with channelError
+      // while primary `couple:<id>` succeeds.
+      late final _SpySupabaseClient spyClientPre0003;
+      spyClientPre0003 = _SpySupabaseClient(
+        'http://127.0.0.1:59999',
+        'test-anon-key',
+        authOptions: const AuthClientOptions(autoRefreshToken: false),
+        httpClient: mockHttp,
+        onChannelSubscribe: (channel, callback) {
+          if (channel.channelName == 'couple:${mockHttp.coupleId}') {
+            callback?.call(RealtimeSubscribeStatus.subscribed, null);
+          } else if (channel.channelName == 'couple_live:${mockHttp.coupleId}') {
+            callback?.call(
+              RealtimeSubscribeStatus.channelError,
+              'relation "public.encrypted_live_state" does not exist',
+            );
+          }
+        },
+      );
+
+      final transportPre = SupabaseE2eeSyncTransport(
+        client: spyClientPre0003,
+        localIdentity: alice,
+        e2ee: e2ee,
+        keyStore: keyStore,
+      );
+      await transportPre.initialize();
+      await Future<void>.delayed(Duration.zero);
+
+      final primaryCh = spyClientPre0003.createdChannels
+          .firstWhere((c) => c.channelName == 'couple:${mockHttp.coupleId}');
+      final liveCh = spyClientPre0003.createdChannels.firstWhere(
+        (c) => c.channelName == 'couple_live:${mockHttp.coupleId}',
+      );
+
+      // Primary channel MUST NOT subscribe to encrypted_live_state
+      expect(
+        primaryCh.postgresTables,
+        unorderedEquals(['encrypted_events', 'couples']),
+      );
+      expect(primaryCh.broadcastEvents, unorderedEquals(['typing', 'ping_live']));
+      expect(liveCh.postgresTables, equals(['encrypted_live_state']));
+
+      // Failing optional live channel MUST NOT take down primary connection
+      expect(transportPre.isRealtimeConnected, isTrue);
+      expect(transportPre.isLiveStateTableUnavailable, isTrue);
+      expect(
+        spyClientPre0003.removedChannelNames,
+        contains('couple_live:${mockHttp.coupleId}'),
+      );
+      expect(
+        spyClientPre0003.removedChannelNames,
+        isNot(contains('couple:${mockHttp.coupleId}')),
+      );
+
+      // Subsequent location_live publish routes straight to encrypted_events
+      await transportPre.publishEvent(
+        category: 'location_live',
+        payload: {'lat': 30.65, 'lng': 104.06},
+      );
+      expect(mockHttp.liveStateWrites, isEmpty);
+      expect(mockHttp.eventWrites.length, equals(1));
+      expect(mockHttp.eventWrites.first['category'], equals('location_live'));
+
+      // Reconnect after primary disconnect does NOT recreate couple_live
+      primaryCh.lastCallback?.call(RealtimeSubscribeStatus.closed, null);
+      expect(transportPre.isRealtimeConnected, isFalse);
+      final liveCountBeforeReconnect = spyClientPre0003.createdChannels
+          .where((c) => c.channelName == 'couple_live:${mockHttp.coupleId}')
+          .length;
+      expect(await transportPre.ensureRealtimeConnected(), isTrue);
+      final liveCountAfterReconnect = spyClientPre0003.createdChannels
+          .where((c) => c.channelName == 'couple_live:${mockHttp.coupleId}')
+          .length;
+      expect(liveCountAfterReconnect, equals(liveCountBeforeReconnect));
+
+      await transportPre.dispose();
+      expect(
+        spyClientPre0003.removedChannelNames,
+        contains('couple:${mockHttp.coupleId}'),
+      );
+      await spyClientPre0003.dispose();
+
+      // Scenario B: Healthy 0003 backend cleans up BOTH channels on dispose()
+      final spyClientHealthy = _SpySupabaseClient(
+        'http://127.0.0.1:59999',
+        'test-anon-key',
+        authOptions: const AuthClientOptions(autoRefreshToken: false),
+        httpClient: mockHttp,
+        onChannelSubscribe: (channel, callback) {
+          callback?.call(RealtimeSubscribeStatus.subscribed, null);
+        },
+      );
+      final transportHealthy = SupabaseE2eeSyncTransport(
+        client: spyClientHealthy,
+        localIdentity: alice,
+        e2ee: e2ee,
+        keyStore: keyStore,
+      );
+      await transportHealthy.initialize();
+      expect(transportHealthy.isRealtimeConnected, isTrue);
+      expect(transportHealthy.isLiveStateTableUnavailable, isFalse);
+
+      await transportHealthy.dispose();
+      expect(
+        spyClientHealthy.removedChannelNames,
+        containsAll([
+          'couple:${mockHttp.coupleId}',
+          'couple_live:${mockHttp.coupleId}',
+        ]),
+      );
+      await spyClientHealthy.dispose();
+    });
+
+    test(
+        'classifyCloudBootstrapError & diagnoseCloudBootstrapError map Supabase failures to actionable Chinese diagnostics',
+        () {
+      final anonDisabled = diagnoseCloudBootstrapError(
+        const AuthApiException(
+          'Anonymous sign-ins are disabled',
+          statusCode: '422',
+          code: 'anonymous_provider_disabled',
+        ),
+      );
+      expect(
+        anonDisabled.kind,
+        equals(CloudBootstrapErrorKind.anonymousSignInDisabled),
+      );
+      expect(anonDisabled.message, contains('匿名登录'));
+      expect(
+        classifyCloudBootstrapError(
+          const AuthException('Anonymous sign-ins are disabled'),
+        ),
+        contains('匿名登录'),
+      );
+
+      final badKeyAuth = diagnoseCloudBootstrapError(
+        const AuthApiException('Invalid API key', statusCode: '401'),
+      );
+      expect(badKeyAuth.kind, equals(CloudBootstrapErrorKind.invalidApiKey));
+      expect(badKeyAuth.message, contains('401'));
+
+      final badKeyPostgrest = diagnoseCloudBootstrapError(
+        const PostgrestException(
+          message: 'No API key found in request',
+          code: '401',
+        ),
+      );
+      expect(
+        badKeyPostgrest.kind,
+        equals(CloudBootstrapErrorKind.invalidApiKey),
+      );
+
+      final missingTable = diagnoseCloudBootstrapError(
+        const PostgrestException(
+          message: 'relation "public.profiles" does not exist',
+          code: '42P01',
+        ),
+      );
+      expect(
+        missingTable.kind,
+        equals(CloudBootstrapErrorKind.schemaNotInitialized),
+      );
+      expect(missingTable.message, contains('0001'));
+      expect(missingTable.message, contains('0003'));
+
+      final missingSchemaCache = diagnoseCloudBootstrapError(
+        const PostgrestException(
+          message: "Could not find the table 'public.couples' in the schema cache",
+          code: 'PGRST205',
+        ),
+      );
+      expect(
+        missingSchemaCache.kind,
+        equals(CloudBootstrapErrorKind.schemaNotInitialized),
+      );
+
+      final timeoutDiag = diagnoseCloudBootstrapError(
+        TimeoutException('Connection timed out'),
+      );
+      expect(
+        timeoutDiag.kind,
+        equals(CloudBootstrapErrorKind.networkUnreachable),
+      );
+      expect(timeoutDiag.message, contains('不可达'));
+
+      final retryableDiag = diagnoseCloudBootstrapError(
+        AuthRetryableFetchException(
+          message: 'SocketException: Failed host lookup',
+        ),
+      );
+      expect(
+        retryableDiag.kind,
+        equals(CloudBootstrapErrorKind.networkUnreachable),
+      );
+
+      final clientErrDiag = diagnoseCloudBootstrapError(
+        http.ClientException('Connection refused'),
+      );
+      expect(
+        clientErrDiag.kind,
+        equals(CloudBootstrapErrorKind.networkUnreachable),
+      );
+
+      final unknownDiag = diagnoseCloudBootstrapError(
+        StateError('unexpected state'),
+      );
+      expect(unknownDiag.kind, equals(CloudBootstrapErrorKind.unknown));
+      expect(unknownDiag.message, isNotEmpty);
     });
 
     test(

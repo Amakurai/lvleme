@@ -10,6 +10,7 @@ import '../../core/models/lv_models.dart';
 import '../../core/state/lv_app_controller.dart';
 import '../../core/theme/lv_illustrations.dart';
 import '../../core/theme/lv_theme.dart';
+import '../settings/advanced_security_screen.dart';
 import 'pairing_screen.dart';
 
 /// Full-screen first-launch onboarding & real-time mutual pairing flow shown
@@ -425,8 +426,39 @@ class _OnboardingPairingScreenState
       backgroundColor: adaptive.surfaceBg,
       body: SafeArea(
         child: ListView(
-          padding: const EdgeInsets.fromLTRB(18, 16, 18, 32),
+          padding: const EdgeInsets.fromLTRB(18, 12, 18, 32),
           children: [
+            // Top-right quick entry to modify cloud / self-hosted sync service config
+            Padding(
+              padding: const EdgeInsets.only(bottom: 10),
+              child: Row(
+                children: [
+                  const Spacer(),
+                  InkWell(
+                    key: const ValueKey('onboarding-sync-config-btn'),
+                    borderRadius: BorderRadius.circular(999),
+                    onTap: () => Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => const AdvancedSecurityScreen(),
+                      ),
+                    ),
+                    child: LvPillBadge(
+                      label: '同步服务配置',
+                      icon: Icons.cloud_sync_rounded,
+                      backgroundColor: adaptive.card,
+                      foregroundColor: adaptive.textPrimary,
+                      borderColor: adaptive.hairline,
+                      fontSize: 12,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 6,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+
             // Hero brand header with custom vector couple hearts doodle
             LvSurfaceCard(
               gradient: adaptive.limeBannerGradient,
@@ -804,11 +836,8 @@ class _OnboardingPairingScreenState
                           controller: _codeCtrl,
                           enabled: !_redeemingInvite,
                           textCapitalization: TextCapitalization.characters,
-                          maxLength: 6,
-                          inputFormatters: [
-                            FilteringTextInputFormatter.allow(
-                              RegExp(r'[A-Za-z0-9]'),
-                            ),
+                          inputFormatters: const [
+                            PairingInviteCodeInputFormatter(),
                           ],
                           onChanged: (_) {
                             if (_errorMsg != null) {
@@ -816,8 +845,7 @@ class _OnboardingPairingScreenState
                             }
                           },
                           decoration: const InputDecoration(
-                            hintText: '输入 6 位邀请码（例如 AB7K9P）',
-                            counterText: '',
+                            hintText: '输入 6 位邀请码或粘贴配对链接',
                           ),
                         ),
                       ),

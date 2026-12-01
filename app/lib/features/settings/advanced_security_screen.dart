@@ -34,6 +34,8 @@ class _AdvancedSecurityScreenState
   bool _confirmingKey = false;
   bool _pollingPlugins = false;
   String? _revokingPluginId;
+  String? _configErrorMessage;
+  String? _configDiagnosticHint;
 
   @override
   void dispose() {
@@ -127,35 +129,75 @@ class _AdvancedSecurityScreenState
 
   Future<void> _handleSaveCloudConfig() async {
     if (_savingConfig) return;
-    final url = _urlCtrl.text.trim();
-    final key = _anonCtrl.text.trim();
-    final amap = _amapCtrl.text.trim();
+    final rawUrl = _urlCtrl.text;
+    final rawKey = _anonCtrl.text;
+    final rawAmap = _amapCtrl.text;
 
-    if (url.isNotEmpty &&
-        !url.startsWith('https://') &&
-        !url.startsWith('http://')) {
-      _showSnack('服务器地址需要以 https:// 开头');
-      return;
-    }
-    if ((url.isEmpty) != (key.isEmpty)) {
-      _showSnack('同步服务器地址和公开访问密钥需要同时填写，或同时留空以使用本地模式');
-      return;
-    }
-
-    setState(() => _savingConfig = true);
+    setState(() {
+      _savingConfig = true;
+      _configErrorMessage = null;
+      _configDiagnosticHint = null;
+    });
     try {
-      await ref.read(lvAppProvider.notifier).saveCloudConfig(
-            supabaseUrl: url,
-            supabaseAnonKey: key,
-            amapWebKey: amap,
+      final result = await ref.read(lvAppProvider.notifier).saveCloudConfig(
+            supabaseUrl: rawUrl,
+            supabaseAnonKey: rawKey,
+            amapWebKey: rawAmap,
           );
+      if (!mounted) return;
+
+      if (!result.ok) {
+        final primaryError =
+            result.errorMessage ?? '配置校验未通过或云端连接失败，请核对地址与密钥后重试';
+        final secondaryHint =
+            (result.diagnosticHint != null &&
+                    result.diagnosticHint!.trim().isNotEmpty &&
+                    result.diagnosticHint != primaryError)
+                ? result.diagnosticHint
+                : null;
+        setState(() {
+          _configErrorMessage = primaryError;
+          _configDiagnosticHint = secondaryHint;
+        });
+        return;
+      }
+
       _userEditedConfig = false;
       _hydratedAfterInit = true;
-      _showSnack(
-        url.isEmpty ? '已清除云端配置并切换为本地模式' : '同步服务配置已保存并重新连接',
-      );
+      if (result.urlWasNormalized) {
+        _urlCtrl.text = result.normalizedUrl;
+        _urlCtrl.selection = TextSelection.collapsed(
+          offset: _urlCtrl.text.length,
+        );
+      }
+      setState(() {
+        _configErrorMessage = null;
+        _configDiagnosticHint = null;
+      });
+
+      if (result.connectedToCloud) {
+        _showSnack(
+          result.diagnosticHint ??
+              (result.urlWasNormalized
+                  ? '已自动清理地址后缀并成功连接云端同步服务'
+                  : '同步服务配置已保存并成功连接'),
+        );
+        final latestSession = ref.read(lvAppProvider).session;
+        if (!latestSession.isPaired && mounted) {
+          Navigator.of(context).popUntil((route) => route.isFirst);
+        }
+      } else {
+        _showSnack(
+          result.diagnosticHint ?? '已清除云端配置并切换为本地模式',
+        );
+      }
     } catch (_) {
-      _showSnack('保存配置时遇到问题，请检查地址与密钥后重试');
+      if (mounted) {
+        setState(() {
+          _configErrorMessage = '保存配置时遇到异常，请检查网络、服务器地址与访问密钥后重试';
+          _configDiagnosticHint = null;
+        });
+      }
     } finally {
       if (mounted) setState(() => _savingConfig = false);
     }
@@ -245,6 +287,34 @@ class _AdvancedSecurityScreenState
     };
   }
 
+  ({String label, Color bg, Color fg}) _connectionStatusBadge({
+    required bool hasSupabaseConfig,
+    required bool isRealtimeConnected,
+    required bool isDemoMode,
+    required bool isSoloMode,
+    required LvAdaptiveColors adaptive,
+  }) {
+    if (hasSupabaseConfig && !isRealtimeConnected) {
+      return (
+        label: '连接异常 / 待检查',
+        bg: LvColors.warningAmber.withValues(alpha: adaptive.isDark ? 0.22 : 0.16),
+        fg: adaptive.isDark ? LvColors.warningAmber : const Color(0xFF9A6200),
+      );
+    }
+    if (isRealtimeConnected) {
+      return (
+        label: '连接正常',
+        bg: adaptive.limeTint,
+        fg: adaptive.limeText,
+      );
+    }
+    return (
+      label: isSoloMode ? '本机模式' : (isDemoMode ? '本地演示' : '等待重连'),
+      bg: adaptive.coralSoft,
+      fg: adaptive.coralText,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final adaptive = context.lvColors;
@@ -267,6 +337,7 @@ class _AdvancedSecurityScreenState
           isInitialized: s.isInitialized,
           config: s.config,
           isSolo: s.session.isSoloMode,
+          isDemo: s.session.isDemoMode,
           hasPartner: s.session.hasPartner,
           safetyFingerprint: s.session.safetyFingerprint,
           extendedFingerprint: s.extendedSafetyFingerprint,
@@ -286,6 +357,27 @@ class _AdvancedSecurityScreenState
     final ctrl = ref.read(lvAppProvider.notifier);
     final registeredPlugins = ctrl.registeredActivityPlugins;
     final pluginSnapshots = ctrl.pluginStatusSnapshots;
+
+    final connBadge = _connectionStatusBadge(
+      hasSupabaseConfig: securitySlice.config.hasSupabaseConfig,
+      isRealtimeConnected: securitySlice.isRealtimeConnected,
+      isDemoMode: securitySlice.isDemo,
+      isSoloMode: securitySlice.isSolo,
+      adaptive: adaptive,
+    );
+
+    final rawUrlTrimmed = _urlCtrl.text.trim();
+    final normalizedUrlPreview = AppConfig.normalizeSupabaseUrl(rawUrlTrimmed);
+    final hasRestV1Suffix = rawUrlTrimmed.toLowerCase().contains('/rest/v1');
+    final hasOtherApiSuffix = !hasRestV1Suffix &&
+        rawUrlTrimmed.isNotEmpty &&
+        normalizedUrlPreview != rawUrlTrimmed &&
+        RegExp(r'/(?:auth|realtime)/v1', caseSensitive: false)
+            .hasMatch(rawUrlTrimmed);
+    final hasInvalidUrlFormat = rawUrlTrimmed.isNotEmpty &&
+        !AppConfig.isValidHttpUrl(normalizedUrlPreview);
+    final hasForbiddenSecretKey =
+        AppConfig.isForbiddenSecretKey(_anonCtrl.text);
 
     final extendedGroups = securitySlice.extendedFingerprint
         .trim()
@@ -607,13 +699,10 @@ class _AdvancedSecurityScreenState
                   subtitle: '电梯或地铁断网时，消息会先在本地加密暂存，联网后自动按序补传',
                   padding: const EdgeInsets.only(bottom: 10),
                   trailing: LvPillBadge(
-                    label: securitySlice.isRealtimeConnected ? '连接正常' : '等待重连',
-                    backgroundColor: securitySlice.isRealtimeConnected
-                        ? adaptive.limeTint
-                        : adaptive.coralSoft,
-                    foregroundColor: securitySlice.isRealtimeConnected
-                        ? adaptive.limeText
-                        : adaptive.coralText,
+                    key: const ValueKey('cloud-connection-status-badge'),
+                    label: connBadge.label,
+                    backgroundColor: connBadge.bg,
+                    foregroundColor: connBadge.fg,
                     fontSize: 10.5,
                   ),
                 ),
@@ -684,41 +773,224 @@ class _AdvancedSecurityScreenState
                 LvSectionHeader(
                   title: '云端 / 自托管同步服务',
                   subtitle: securitySlice.config.hasSupabaseConfig
-                      ? '当前已接入自定义同步服务节点'
+                      ? (securitySlice.isRealtimeConnected
+                          ? '当前已接入自定义同步服务节点'
+                          : '已填写同步服务配置，但当前实时连接异常，请核对地址、密钥或网络后重连')
                       : (securitySlice.isSolo
                           ? '当前为单人本机模式；填写后即可开启双人云端加密同步'
                           : '留空将运行本地演示模式；填写后即可开启双机加密同步'),
                   padding: const EdgeInsets.only(bottom: 12),
+                  trailing: securitySlice.config.hasSupabaseConfig
+                      ? LvPillBadge(
+                          label: connBadge.label,
+                          backgroundColor: connBadge.bg,
+                          foregroundColor: connBadge.fg,
+                          fontSize: 10.5,
+                        )
+                      : null,
                 ),
                 TextField(
+                  key: const ValueKey('cloud-url-field'),
                   controller: _urlCtrl,
-                  onChanged: (_) => _userEditedConfig = true,
+                  onChanged: (_) => setState(() {
+                    _userEditedConfig = true;
+                    _configErrorMessage = null;
+                    _configDiagnosticHint = null;
+                  }),
                   keyboardType: TextInputType.url,
                   decoration: const InputDecoration(
                     labelText: '同步服务器地址',
                     hintText: 'https://xxxx.supabase.co',
                   ),
                 ),
+                if (hasRestV1Suffix || hasOtherApiSuffix) ...[
+                  const SizedBox(height: 6),
+                  Container(
+                    key: const ValueKey('cloud-url-normalize-hint'),
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 11,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
+                      color: adaptive.limeTint,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: adaptive.limeText.withValues(alpha: 0.25),
+                      ),
+                    ),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Icon(
+                          Icons.auto_fix_high_rounded,
+                          size: 15,
+                          color: adaptive.limeText,
+                        ),
+                        const SizedBox(width: 7),
+                        Expanded(
+                          child: Text(
+                            hasRestV1Suffix
+                                ? '检测到 /rest/v1/ 后缀，保存时将自动帮你清理干净'
+                                : '检测到多余的接口后缀，保存时将自动帮你清理干净',
+                            style: TextStyle(
+                              fontSize: 11.8,
+                              height: 1.38,
+                              fontWeight: FontWeight.w700,
+                              color: adaptive.limeText,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ] else if (hasInvalidUrlFormat) ...[
+                  const SizedBox(height: 6),
+                  Row(
+                    children: [
+                      Icon(
+                        Icons.error_outline_rounded,
+                        size: 14,
+                        color: adaptive.coralText,
+                      ),
+                      const SizedBox(width: 5),
+                      Expanded(
+                        child: Text(
+                          '服务器地址需要以 https:// 或 http:// 开头并包含完整域名',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: adaptive.coralText,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
                 const SizedBox(height: 10),
                 TextField(
+                  key: const ValueKey('cloud-anon-key-field'),
                   controller: _anonCtrl,
-                  onChanged: (_) => _userEditedConfig = true,
+                  onChanged: (_) => setState(() {
+                    _userEditedConfig = true;
+                    _configErrorMessage = null;
+                    _configDiagnosticHint = null;
+                  }),
                   decoration: const InputDecoration(
-                    labelText: '服务访问密钥（公开 Anon Key）',
-                    hintText: '粘贴同步项目提供的公开访问密钥',
+                    labelText: '服务访问密钥（公开 Publishable / Anon Key）',
+                    hintText: '粘贴同步项目提供的公开 Publishable / Anon Key',
                   ),
                 ),
+                if (hasForbiddenSecretKey) ...[
+                  const SizedBox(height: 6),
+                  Container(
+                    key: const ValueKey('cloud-secret-key-warning'),
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 11,
+                      vertical: 9,
+                    ),
+                    decoration: BoxDecoration(
+                      color: adaptive.dangerSoft,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: LvColors.dangerRed.withValues(alpha: 0.45),
+                      ),
+                    ),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Icon(
+                          Icons.gpp_bad_rounded,
+                          size: 16,
+                          color: LvColors.dangerRed,
+                        ),
+                        const SizedBox(width: 7),
+                        Expanded(
+                          child: Text(
+                            '禁止填入 Secret / service_role 管理员私钥！请复制中部的 Publishable key',
+                            style: TextStyle(
+                              fontSize: 12,
+                              height: 1.4,
+                              fontWeight: FontWeight.w800,
+                              color: adaptive.dangerText,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
                 const SizedBox(height: 10),
                 TextField(
                   controller: _amapCtrl,
-                  onChanged: (_) => _userEditedConfig = true,
+                  onChanged: (_) => setState(() {
+                    _userEditedConfig = true;
+                    _configErrorMessage = null;
+                    _configDiagnosticHint = null;
+                  }),
                   decoration: const InputDecoration(
                     labelText: '高德中文地址解析密钥（可选）',
                     hintText: '用于增强国内街道名称解析，留空也可正常使用',
                   ),
                 ),
+                if (_configErrorMessage != null) ...[
+                  const SizedBox(height: 12),
+                  Container(
+                    key: const ValueKey('cloud-config-error-box'),
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: adaptive.dangerSoft,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(
+                        color: LvColors.dangerRed.withValues(alpha: 0.45),
+                      ),
+                    ),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Icon(
+                          Icons.error_rounded,
+                          size: 18,
+                          color: LvColors.dangerRed,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                _configErrorMessage!,
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  height: 1.42,
+                                  fontWeight: FontWeight.w800,
+                                  color: adaptive.dangerText,
+                                ),
+                              ),
+                              if (_configDiagnosticHint != null) ...[
+                                const SizedBox(height: 4),
+                                Text(
+                                  _configDiagnosticHint!,
+                                  style: TextStyle(
+                                    fontSize: 11.8,
+                                    height: 1.4,
+                                    fontWeight: FontWeight.w600,
+                                    color: adaptive.textPrimary,
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
                 const SizedBox(height: 14),
                 LvTactileButton(
+                  key: const ValueKey('cloud-config-save-btn'),
                   expanded: true,
                   height: 46,
                   loading: _savingConfig,

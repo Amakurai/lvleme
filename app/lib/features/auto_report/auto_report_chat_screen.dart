@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:math' as math;
-import 'dart:ui' as ui;
 
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -44,10 +43,10 @@ class _AutoReportChatScreenState extends ConsumerState<AutoReportChatScreen> {
   final TextEditingController _inputCtrl = TextEditingController();
   final ScrollController _scrollCtrl = ScrollController();
   final ImagePicker _picker = ImagePicker();
+  late final LvAppController _appController;
   late final MediaBridge _mediaBridge;
 
   StreamSubscription<MediaPlaybackEvent>? _mediaEventSub;
-  bool _didInitialScroll = false;
 
   _TimelineFilter _selectedFilter = _TimelineFilter.all;
   bool _showStickerTray = false;
@@ -69,20 +68,35 @@ class _AutoReportChatScreenState extends ConsumerState<AutoReportChatScreen> {
   String? _playingItemId;
   int _playingDurationMs = 1000;
   int _playbackElapsedMs = 0;
+  int _playbackGen = 0;
+  int _activePlaybackGen = 0;
+  bool _pendingStaleCompletionFromSwitch = false;
+  DateTime? _playbackSwitchedAt;
   Timer? _playbackProgressTimer;
 
   @override
   void initState() {
     super.initState();
+    _appController = ref.read(lvAppProvider.notifier);
     _mediaBridge = ref.read(mediaBridgeProvider);
     if (!_mediaBridge.enablePlatformChannels) {
       _ensureMediaEventSubscription();
     }
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || _didInitialScroll) return;
-      _didInitialScroll = true;
-      _jumpToBottomImmediate();
-    });
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!TickerMode.valuesOf(context).enabled) {
+      if (_playingItemId != null) {
+        unawaited(_stopVoicePlayback());
+      }
+      if (_isTypingSent) {
+        _typingIdleTimer?.cancel();
+        _isTypingSent = false;
+        unawaited(_appController.setMyTypingStatus(false));
+      }
+    }
   }
 
   void _ensureMediaEventSubscription() {
@@ -105,8 +119,9 @@ class _AutoReportChatScreenState extends ConsumerState<AutoReportChatScreen> {
       unawaited(_mediaBridge.stopAudio());
     }
     if (_isTypingSent) {
+      _isTypingSent = false;
       try {
-        unawaited(ref.read(lvAppProvider.notifier).setMyTypingStatus(false));
+        unawaited(_appController.setMyTypingStatus(false));
       } catch (_) {}
     }
     _inputCtrl.dispose();
@@ -118,8 +133,29 @@ class _AutoReportChatScreenState extends ConsumerState<AutoReportChatScreen> {
     if (!mounted) return;
     switch (event.type) {
       case MediaPlaybackEventType.playbackCompleted:
+        if (_activePlaybackGen != _playbackGen) {
+          // Stale completion from previous voice clip arrived while switching.
+          _pendingStaleCompletionFromSwitch = false;
+          return;
+        }
+        if (_pendingStaleCompletionFromSwitch) {
+          _pendingStaleCompletionFromSwitch = false;
+          final switchedAt = _playbackSwitchedAt;
+          _playbackSwitchedAt = null;
+          if (switchedAt != null &&
+              DateTime.now().difference(switchedAt) <
+                  const Duration(milliseconds: 350)) {
+            return;
+          }
+        }
         _clearPlaybackState();
       case MediaPlaybackEventType.playbackError:
+        if (_activePlaybackGen != _playbackGen) {
+          _pendingStaleCompletionFromSwitch = false;
+          return;
+        }
+        _pendingStaleCompletionFromSwitch = false;
+        _playbackSwitchedAt = null;
         _clearPlaybackState();
         _showHintSnackBar('加密语音播放中断，请稍后重试');
       case MediaPlaybackEventType.recordingMaxReached:
@@ -159,6 +195,9 @@ class _AutoReportChatScreenState extends ConsumerState<AutoReportChatScreen> {
   }
 
   Future<void> _stopVoicePlayback() async {
+    _playbackGen += 1;
+    _pendingStaleCompletionFromSwitch = false;
+    _playbackSwitchedAt = null;
     final hadActive = _playingItemId != null;
     _clearPlaybackState();
     if (hadActive) {
@@ -174,13 +213,19 @@ class _AutoReportChatScreenState extends ConsumerState<AutoReportChatScreen> {
     final audioB64 = item.audioB64;
     if (audioB64 == null || audioB64.isEmpty) return;
 
+    final switchingFromAnother = _playingItemId != null;
+    final gen = ++_playbackGen;
+    _pendingStaleCompletionFromSwitch = switchingFromAnother;
+    _playbackSwitchedAt = null;
     _playbackProgressTimer?.cancel();
     _playbackProgressTimer = null;
     _ensureMediaEventSubscription();
 
     final ok = await _mediaBridge.playAudioBase64(audioB64);
-    if (!mounted) return;
+    if (!mounted || gen != _playbackGen) return;
     if (!ok) {
+      _pendingStaleCompletionFromSwitch = false;
+      _playbackSwitchedAt = null;
       _clearPlaybackState();
       _showHintSnackBar('暂时无法播放这条加密语音');
       return;
@@ -193,6 +238,9 @@ class _AutoReportChatScreenState extends ConsumerState<AutoReportChatScreen> {
     final totalMs = durationSec * 1000;
     final startedAt = DateTime.now();
 
+    _activePlaybackGen = gen;
+    _playbackSwitchedAt = _pendingStaleCompletionFromSwitch ? startedAt : null;
+
     setState(() {
       _playingItemId = item.id;
       _playingDurationMs = totalMs;
@@ -204,14 +252,16 @@ class _AutoReportChatScreenState extends ConsumerState<AutoReportChatScreen> {
     _playbackProgressTimer = Timer.periodic(
       const Duration(milliseconds: 100),
       (timer) {
-        if (!mounted || _playingItemId != item.id) {
+        if (!mounted || _playingItemId != item.id || gen != _playbackGen) {
           timer.cancel();
           return;
         }
         final elapsed = DateTime.now().difference(startedAt).inMilliseconds;
         if (elapsed >= totalMs + 600) {
           timer.cancel();
-          _clearPlaybackState();
+          if (gen == _playbackGen) {
+            _clearPlaybackState();
+          }
         } else {
           setState(() => _playbackElapsedMs = elapsed.clamp(0, totalMs));
         }
@@ -239,22 +289,33 @@ class _AutoReportChatScreenState extends ConsumerState<AutoReportChatScreen> {
         // System mic permission dialog is being displayed: exit silently
         // without flashing a false error SnackBar.
         _pressActive = false;
+        _cancelRecording = false;
         return;
       case VoiceRecordStartStatus.permissionDenied:
         _pressActive = false;
+        _cancelRecording = false;
         _showHintSnackBar('需要开启麦克风权限才能录制加密语音');
         return;
       case VoiceRecordStartStatus.error:
         _pressActive = false;
+        _cancelRecording = false;
         _showHintSnackBar('暂时无法启动录音，请稍后再试');
         return;
       case VoiceRecordStartStatus.started:
         break;
     }
 
-    // Handle quick press-and-release before native start completed.
+    // Handle quick press-and-release or gesture cancel before native start completed.
     if (!_pressActive) {
-      await _completeVoiceRecording(cancel: _cancelRecording);
+      if (_isStoppingRecording) return;
+      _isStoppingRecording = true;
+      final shouldCancel = _cancelRecording;
+      _cancelRecording = false;
+      try {
+        await _completeVoiceRecording(cancel: shouldCancel);
+      } finally {
+        _isStoppingRecording = false;
+      }
       return;
     }
 
@@ -301,6 +362,7 @@ class _AutoReportChatScreenState extends ConsumerState<AutoReportChatScreen> {
 
   void _handleVoiceLongPressCancel() {
     _pressActive = false;
+    _cancelRecording = true;
     if (_isRecording) {
       unawaited(_finishRecording(cancel: true));
     }
@@ -338,9 +400,7 @@ class _AutoReportChatScreenState extends ConsumerState<AutoReportChatScreen> {
         }
         return;
       }
-      await ref
-          .read(lvAppProvider.notifier)
-          .sendVoiceMessage(res.audioB64, res.durationSec);
+      await _appController.sendVoiceMessage(res.audioB64, res.durationSec);
       _scrollToBottom();
     } on FormatException catch (e) {
       _showHintSnackBar(e.message);
@@ -355,17 +415,17 @@ class _AutoReportChatScreenState extends ConsumerState<AutoReportChatScreen> {
     if (hasText) {
       if (!_isTypingSent) {
         _isTypingSent = true;
-        unawaited(ref.read(lvAppProvider.notifier).setMyTypingStatus(true));
+        unawaited(_appController.setMyTypingStatus(true));
       }
       _typingIdleTimer = Timer(const Duration(seconds: 3), () {
         if (_isTypingSent) {
           _isTypingSent = false;
-          unawaited(ref.read(lvAppProvider.notifier).setMyTypingStatus(false));
+          unawaited(_appController.setMyTypingStatus(false));
         }
       });
     } else if (_isTypingSent) {
       _isTypingSent = false;
-      unawaited(ref.read(lvAppProvider.notifier).setMyTypingStatus(false));
+      unawaited(_appController.setMyTypingStatus(false));
     }
   }
 
@@ -376,43 +436,10 @@ class _AutoReportChatScreenState extends ConsumerState<AutoReportChatScreen> {
     _typingIdleTimer?.cancel();
     if (_isTypingSent) {
       _isTypingSent = false;
-      unawaited(ref.read(lvAppProvider.notifier).setMyTypingStatus(false));
+      unawaited(_appController.setMyTypingStatus(false));
     }
-    await ref.read(lvAppProvider.notifier).sendChatMessage(text);
+    await _appController.sendChatMessage(text);
     _scrollToBottom();
-  }
-
-  /// Progressive multi-tier downscale attempt when a picked photo exceeds 160KB.
-  Future<Uint8List?> _tryProgressiveDownscale(Uint8List sourceBytes) async {
-    if (sourceBytes.length <= LvAppController.maxChatPhotoBytes) {
-      return sourceBytes;
-    }
-    const tiers = [640, 480, 360, 280];
-    for (final targetWidth in tiers) {
-      ui.Codec? codec;
-      ui.Image? image;
-      try {
-        codec = await ui.instantiateImageCodec(
-          sourceBytes,
-          targetWidth: targetWidth,
-        );
-        final frame = await codec.getNextFrame();
-        image = frame.image;
-        final data = await image.toByteData(format: ui.ImageByteFormat.png);
-        if (data != null) {
-          final candidate = data.buffer.asUint8List();
-          if (candidate.length <= LvAppController.maxChatPhotoBytes) {
-            return candidate;
-          }
-        }
-      } catch (_) {
-        // Ignore decode issues and continue to fallback guidance.
-      } finally {
-        image?.dispose();
-        codec?.dispose();
-      }
-    }
-    return null;
   }
 
   Future<void> _showPhotoSourceAndSend() async {
@@ -488,77 +515,80 @@ class _AutoReportChatScreenState extends ConsumerState<AutoReportChatScreen> {
     await _pickCompressAndConfirmPhoto(source);
   }
 
-  Future<void> _pickCompressAndConfirmPhoto(
-    ImageSource source, {
-    bool compactTier = false,
-  }) async {
+  Future<void> _pickCompressAndConfirmPhoto(ImageSource source) async {
     if (_sendingPhoto) return;
     setState(() => _sendingPhoto = true);
     try {
-      final picked = await _picker.pickImage(
-        source: source,
-        maxWidth: compactTier ? 600 : 920,
-        maxHeight: compactTier ? 600 : 920,
-        imageQuality: compactTier ? 42 : 64,
-      );
-      if (picked == null || !mounted) return;
-      final rawBytes = await picked.readAsBytes();
+      // 1. Pick photo & read bytes in an isolated try/catch so send errors are
+      //    never misreported as camera/gallery permission issues.
+      final Uint8List rawBytes;
+      try {
+        final picked = await _picker.pickImage(
+          source: source,
+          maxWidth: 1280,
+          maxHeight: 1280,
+          imageQuality: 80,
+        );
+        if (picked == null || !mounted) return;
+        rawBytes = await picked.readAsBytes();
+      } on PlatformException catch (e) {
+        final lower = e.code.toLowerCase();
+        if (lower.contains('denied') || lower.contains('permission')) {
+          _showHintSnackBar('需要开启相机或相册权限才能发送照片');
+        } else {
+          _showHintSnackBar('暂时无法读取相机或相册，请确认系统权限已开启');
+        }
+        return;
+      } catch (_) {
+        _showHintSnackBar('暂时无法读取相机或相册，请确认系统权限已开启');
+        return;
+      }
       if (!mounted) return;
 
+      // 2. Native background-thread true JPEG compression (zero PNG bloat,
+      //    never discards the freshly captured photo by re-opening ImagePicker).
       Uint8List? readyBytes = rawBytes;
       if (rawBytes.length > LvAppController.maxChatPhotoBytes) {
-        readyBytes = await _tryProgressiveDownscale(rawBytes);
+        readyBytes = await _mediaBridge.compressImageToJpeg(
+          rawBytes,
+          maxDimension: 1280,
+          initialQuality: 78,
+          maxBytes: 155 * 1024,
+        );
+        if (readyBytes != null &&
+            readyBytes.length > LvAppController.maxChatPhotoBytes) {
+          readyBytes = null;
+        }
       }
       if (!mounted) return;
 
       if (readyBytes == null) {
-        final retryCompact = await showDialog<bool>(
-          context: context,
-          builder: (ctx) => AlertDialog(
-            title: const Text('照片体积稍大'),
-            content: Text(
-              '当前照片经过自动压缩后仍超过 160KB（原大小 ${(rawBytes.length / 1024).round()}KB）。'
-              '可以开启紧凑压缩重新选取，保证加密传输更快更省流量。',
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(ctx, false),
-                child: const Text('先取消'),
-              ),
-              LvTactileButton(
-                label: '紧凑压缩重选',
-                backgroundColor: LvColors.limePrimary,
-                foregroundColor: LvColors.charcoal,
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                onPressed: () => Navigator.pop(ctx, true),
-              ),
-            ],
-          ),
+        final rawKb = math.max(1, (rawBytes.length / 1024).round());
+        _showHintSnackBar(
+          '当前照片体积较大（${rawKb}KB），暂未能自动压缩至 160KB 以内，建议换一张照片再试',
         );
-        if (retryCompact == true && mounted) {
-          setState(() => _sendingPhoto = false);
-          await _pickCompressAndConfirmPhoto(source, compactTier: true);
-        }
         return;
       }
 
-      // Show photo preview + optional caption sheet before sending
+      // 3. Preview + optional caption confirmation sheet before E2EE upload.
       final confirmed = await _showPhotoCaptionConfirmSheet(readyBytes);
       if (confirmed == null || !mounted) return;
 
-      await ref.read(lvAppProvider.notifier).sendPhotoMessage(
-            readyBytes,
-            caption: confirmed.caption,
-          );
-      if (mounted && _showStickerTray) {
-        setState(() => _showStickerTray = false);
+      // 4. Separate try/catch for encrypting & sending the photo message.
+      try {
+        await _appController.sendPhotoMessage(
+          readyBytes,
+          caption: confirmed.caption,
+        );
+        if (mounted && _showStickerTray) {
+          setState(() => _showStickerTray = false);
+        }
+        _scrollToBottom();
+      } on FormatException catch (e) {
+        _showHintSnackBar(e.message);
+      } catch (_) {
+        _showHintSnackBar('加密照片发送失败，请检查网络后稍后重试');
       }
-      _scrollToBottom();
-    } on FormatException catch (e) {
-      _showHintSnackBar(e.message);
-    } catch (_) {
-      _showHintSnackBar('暂时无法读取相机或相册，请确认系统权限已开启');
     } finally {
       if (mounted) setState(() => _sendingPhoto = false);
     }
@@ -842,21 +872,19 @@ class _AutoReportChatScreenState extends ConsumerState<AutoReportChatScreen> {
     );
   }
 
-  void _jumpToBottomImmediate() {
-    if (_scrollCtrl.hasClients && _scrollCtrl.position.maxScrollExtent > 0) {
-      _scrollCtrl.jumpTo(_scrollCtrl.position.maxScrollExtent);
-    }
-  }
-
   void _scrollToBottom() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (_scrollCtrl.hasClients) {
-        _scrollCtrl.animateTo(
-          _scrollCtrl.position.maxScrollExtent,
-          duration: const Duration(milliseconds: 260),
-          curve: Curves.easeOutCubic,
-        );
+      if (!mounted || !_scrollCtrl.hasClients) return;
+      if (_scrollCtrl.position.pixels <= 1.0) return;
+      if (!TickerMode.valuesOf(context).enabled) {
+        _scrollCtrl.jumpTo(0.0);
+        return;
       }
+      _scrollCtrl.animateTo(
+        0.0,
+        duration: const Duration(milliseconds: 260),
+        curve: Curves.easeOutCubic,
+      );
     });
   }
 
@@ -924,8 +952,8 @@ class _AutoReportChatScreenState extends ConsumerState<AutoReportChatScreen> {
           if (!_scrollCtrl.hasClients) return;
           final timeline = ref.read(lvAppProvider).timeline;
           final latestIsMe = timeline.isNotEmpty && timeline.last.isMe;
-          final distanceFromBottom =
-              _scrollCtrl.position.maxScrollExtent - _scrollCtrl.position.pixels;
+          // With `reverse: true`, offset 0.0 is natively anchored at the newest bottom edge.
+          final distanceFromBottom = _scrollCtrl.position.pixels;
           if (latestIsMe || distanceFromBottom < 180) {
             _scrollToBottom();
           }
@@ -1143,8 +1171,13 @@ class _AutoReportChatScreenState extends ConsumerState<AutoReportChatScreen> {
                             label: '筛选${filter.label}',
                             child: GestureDetector(
                               key: ValueKey('chat-filter-${filter.name}'),
-                              onTap: () =>
-                                  setState(() => _selectedFilter = filter),
+                              onTap: () {
+                                setState(() => _selectedFilter = filter);
+                                if (_scrollCtrl.hasClients &&
+                                    _scrollCtrl.position.pixels > 0) {
+                                  _scrollCtrl.jumpTo(0.0);
+                                }
+                              },
                               child: AnimatedContainer(
                                 duration: const Duration(milliseconds: 160),
                                 padding: const EdgeInsets.symmetric(
@@ -1362,6 +1395,7 @@ class _AutoReportChatScreenState extends ConsumerState<AutoReportChatScreen> {
                             )
                           : ListView.separated(
                               controller: _scrollCtrl,
+                              reverse: true,
                               physics: const AlwaysScrollableScrollPhysics(),
                               padding:
                                   const EdgeInsets.fromLTRB(16, 12, 16, 20),
@@ -1369,11 +1403,13 @@ class _AutoReportChatScreenState extends ConsumerState<AutoReportChatScreen> {
                               separatorBuilder: (_, _) =>
                                   const SizedBox(height: 12),
                               itemBuilder: (ctx, idx) {
-                                final item = visibleTimeline[idx];
+                                final chronoIdx =
+                                    visibleTimeline.length - 1 - idx;
+                                final item = visibleTimeline[chronoIdx];
                                 final localTs = item.timestamp.toLocal();
-                                final showDateHeader = idx == 0 ||
+                                final showDateHeader = chronoIdx == 0 ||
                                     !_isSameLocalCalendarDay(
-                                      visibleTimeline[idx - 1]
+                                      visibleTimeline[chronoIdx - 1]
                                           .timestamp
                                           .toLocal(),
                                       localTs,
@@ -2390,7 +2426,9 @@ class _HeartReactionChip extends StatelessWidget {
               ),
               const SizedBox(width: 4),
               Text(
-                hearted ? (count > 1 ? '已比心 $count' : '已比心') : '比心',
+                hearted
+                    ? (count > 1 ? '已比心 $count' : '已比心')
+                    : (count > 0 ? '比心 $count' : '比心'),
                 style: TextStyle(
                   fontSize: 10.5,
                   fontWeight: FontWeight.w700,
@@ -2431,7 +2469,12 @@ class _HighlightEventCard extends StatelessWidget {
         item.reportType == AutoReportType.walkingUsingPhone;
 
     final heartedByMe = item.metadata['hearted_by_me'] == true;
-    final heartCount = (item.metadata['heart_count'] as num?)?.toInt() ?? 0;
+    final heartedByPartner = item.metadata['hearted_by_partner'] == true;
+    final rawHeartCount = (item.metadata['heart_count'] as num?)?.toInt() ?? 0;
+    final heartCount = math.max(
+      rawHeartCount,
+      (heartedByMe ? 1 : 0) + (heartedByPartner ? 1 : 0),
+    );
 
     final IconData icon = isCall
         ? Icons.call_rounded
@@ -2524,6 +2567,7 @@ class _HighlightEventCard extends StatelessWidget {
                       ),
                       if (onDeepLink != null ||
                           (canHeart && onHeart != null) ||
+                          heartedByPartner ||
                           heartCount > 0) ...[
                         const SizedBox(height: 8),
                         Row(
@@ -2535,9 +2579,11 @@ class _HighlightEventCard extends StatelessWidget {
                                 count: heartCount,
                                 onTap: onHeart!,
                               )
-                            else if (heartCount > 0)
+                            else if (heartedByPartner || heartCount > 0)
                               LvPillBadge(
-                                label: 'Ta 已比心',
+                                label: heartCount > 1
+                                    ? '已比心 $heartCount'
+                                    : 'Ta 已比心',
                                 icon: Icons.favorite_rounded,
                                 backgroundColor: adaptive.coralSoft,
                                 foregroundColor: adaptive.coralText,
@@ -2603,7 +2649,12 @@ class _SystemAutoReportPill extends StatelessWidget {
   Widget build(BuildContext context) {
     final adaptive = context.lvColors;
     final heartedByMe = item.metadata['hearted_by_me'] == true;
-    final heartCount = (item.metadata['heart_count'] as num?)?.toInt() ?? 0;
+    final heartedByPartner = item.metadata['hearted_by_partner'] == true;
+    final rawHeartCount = (item.metadata['heart_count'] as num?)?.toInt() ?? 0;
+    final heartCount = math.max(
+      rawHeartCount,
+      (heartedByMe ? 1 : 0) + (heartedByPartner ? 1 : 0),
+    );
 
     final IconData icon = switch (item.reportType) {
       AutoReportType.arrivedPlace || AutoReportType.leftPlace =>
@@ -2659,23 +2710,86 @@ class _SystemAutoReportPill extends StatelessWidget {
                 InkWell(
                   borderRadius: BorderRadius.circular(999),
                   onTap: onHeart,
-                  child: Padding(
-                    padding: const EdgeInsets.all(4),
-                    child: Icon(
-                      heartedByMe
-                          ? Icons.favorite_rounded
-                          : Icons.favorite_border_rounded,
-                      size: 15,
-                      color: heartedByMe ? LvColors.coral : adaptive.textMuted,
+                  child: Container(
+                    padding: EdgeInsets.symmetric(
+                      horizontal: heartedByMe ? 7 : 4,
+                      vertical: 3,
+                    ),
+                    decoration: heartedByMe
+                        ? BoxDecoration(
+                            color: adaptive.coralSoft,
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(
+                              color: adaptive.coralText.withValues(alpha: 0.30),
+                            ),
+                          )
+                        : null,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          heartedByMe
+                              ? Icons.favorite_rounded
+                              : Icons.favorite_border_rounded,
+                          size: 14,
+                          color:
+                              heartedByMe ? LvColors.coral : adaptive.textMuted,
+                        ),
+                        if (heartedByMe) ...[
+                          const SizedBox(width: 3),
+                          Text(
+                            heartCount > 1 ? '已比心 $heartCount' : '已比心',
+                            style: TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.w700,
+                              color: adaptive.coralText,
+                            ),
+                          ),
+                        ] else if (heartCount > 0) ...[
+                          const SizedBox(width: 3),
+                          Text(
+                            '$heartCount',
+                            style: TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.w700,
+                              color: adaptive.textSecondary,
+                            ),
+                          ),
+                        ],
+                      ],
                     ),
                   ),
                 ),
-              ] else if (heartCount > 0) ...[
-                const SizedBox(width: 5),
-                const Icon(
-                  Icons.favorite_rounded,
-                  size: 13,
-                  color: LvColors.coral,
+              ] else if (heartedByPartner || heartCount > 0) ...[
+                const SizedBox(width: 6),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 7,
+                    vertical: 2.5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: adaptive.coralSoft,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(
+                        Icons.favorite_rounded,
+                        size: 12,
+                        color: LvColors.coral,
+                      ),
+                      const SizedBox(width: 3),
+                      Text(
+                        heartCount > 1 ? '已比心 $heartCount' : 'Ta 已比心',
+                        style: TextStyle(
+                          fontSize: 10,
+                          fontWeight: FontWeight.w700,
+                          color: adaptive.coralText,
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ],
               if (onDeepLink != null) ...[

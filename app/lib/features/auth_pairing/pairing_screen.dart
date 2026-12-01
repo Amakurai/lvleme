@@ -10,6 +10,7 @@ import '../../core/models/lv_models.dart';
 import '../../core/state/lv_app_controller.dart';
 import '../../core/theme/lv_illustrations.dart';
 import '../../core/theme/lv_theme.dart';
+import '../settings/advanced_security_screen.dart';
 
 /// Extracts a normalized 6-character alphanumeric invite code from raw text,
 /// clipboard snippets, or `lvleme://pair?code=XXXXXX` deep links.
@@ -38,6 +39,52 @@ String? extractPairingInviteCode(String? raw) {
     return tokenMatch.group(1)!.toUpperCase();
   }
   return null;
+}
+
+/// Smart [TextInputFormatter] for couple pairing invite code fields.
+///
+/// When the user pastes a deep link or share message longer than 6 characters
+/// (such as `lvleme://pair?code=AB7K9P`), automatically extracts the 6-char
+/// invite code via [extractPairingInviteCode] instead of truncating the prefix
+/// to `"LVLEME"`. For normal typing, normalizes to uppercase alphanumeric up to
+/// 6 characters.
+class PairingInviteCodeInputFormatter extends TextInputFormatter {
+  const PairingInviteCodeInputFormatter();
+
+  static final RegExp _nonAlnum = RegExp(r'[^A-Za-z0-9]');
+
+  @override
+  TextEditingValue formatEditUpdate(
+    TextEditingValue oldValue,
+    TextEditingValue newValue,
+  ) {
+    final raw = newValue.text;
+    if (raw.isEmpty) {
+      return const TextEditingValue();
+    }
+
+    if (raw.length > 6) {
+      final extracted = extractPairingInviteCode(raw);
+      if (extracted != null) {
+        return TextEditingValue(
+          text: extracted,
+          selection: TextSelection.collapsed(offset: extracted.length),
+        );
+      }
+    }
+
+    final cleaned = raw.replaceAll(_nonAlnum, '').toUpperCase();
+    final clipped = cleaned.length > 6 ? cleaned.substring(0, 6) : cleaned;
+    final rawCursor = newValue.selection.end.clamp(0, raw.length);
+    final cleanedBeforeCursor =
+        raw.substring(0, rawCursor).replaceAll(_nonAlnum, '');
+    final nextOffset = cleanedBeforeCursor.length.clamp(0, clipped.length);
+
+    return TextEditingValue(
+      text: clipped,
+      selection: TextSelection.collapsed(offset: nextOffset),
+    );
+  }
 }
 
 /// Maps low-level sync/network exceptions into warm consumer-grade Chinese copy.
@@ -97,6 +144,7 @@ class _PairingScreenState extends ConsumerState<PairingScreen> {
   bool _creatingInvite = false;
   bool _redeemingInvite = false;
   bool _uploadingPhoto = false;
+  bool _handledPairedAutoExit = false;
 
   DateTime? _inviteExpiresAt;
   Duration _inviteRemaining = Duration.zero;
@@ -261,9 +309,11 @@ class _PairingScreenState extends ConsumerState<PairingScreen> {
     setState(() => _redeemingInvite = true);
     try {
       await ref.read(lvAppProvider.notifier).redeemPairingInviteCode(extracted);
-      if (mounted) {
+      if (mounted && !_handledPairedAutoExit) {
+        _handledPairedAutoExit = true;
+        _countdownTimer?.cancel();
         _showSnack('双向配对成功！已建立专属加密通道');
-        Navigator.pop(context);
+        Navigator.of(context).popUntil((route) => route.isFirst);
       }
     } catch (e) {
       _showSnack(friendlyPairingError(e, isRedeem: true));
@@ -287,13 +337,32 @@ class _PairingScreenState extends ConsumerState<PairingScreen> {
       },
     );
 
+    // Auto-exit PairingScreen for Partner A as soon as Realtime confirms
+    // mutual pairing (`session.isPaired: false -> true`).
+    ref.listen<bool>(
+      lvAppProvider.select((s) => s.session.isPaired),
+      (prev, next) {
+        if (prev == false && next == true && !_handledPairedAutoExit) {
+          _handledPairedAutoExit = true;
+          _countdownTimer?.cancel();
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted) return;
+            _showSnack('双向配对成功！已建立专属加密通道');
+            Navigator.of(context).popUntil((route) => route.isFirst);
+          });
+        }
+      },
+    );
+
     final sessionInfo = ref.watch(
       lvAppProvider.select(
         (s) => (
           inviteCode: s.session.inviteCode,
           hasPartner: s.session.hasPartner,
+          isPaired: s.session.isPaired,
+          isDemoMode: s.session.isDemoMode,
           safetyFingerprint: s.session.safetyFingerprint,
-          canPairOnline: s.session.isDemoMode || s.config.hasSupabaseConfig,
+          canPairOnline: s.config.hasSupabaseConfig && !s.session.isDemoMode,
         ),
       ),
     );
@@ -464,6 +533,7 @@ class _PairingScreenState extends ConsumerState<PairingScreen> {
           if (!canPairOnline) ...[
             const SizedBox(height: 14),
             LvSurfaceCard(
+              key: const ValueKey('pairing-cloud-required-card'),
               radius: 22,
               color: adaptive.coralSoft,
               borderColor: adaptive.coralText.withValues(alpha: 0.28),
@@ -481,7 +551,9 @@ class _PairingScreenState extends ConsumerState<PairingScreen> {
                       const SizedBox(width: 8),
                       Expanded(
                         child: Text(
-                          '请先连接云端同步服务',
+                          sessionInfo.isDemoMode
+                              ? '演示模式不支持在线双向配对'
+                              : '请先连接云端同步服务',
                           style: TextStyle(
                             fontSize: 14.5,
                             fontWeight: FontWeight.w800,
@@ -493,7 +565,9 @@ class _PairingScreenState extends ConsumerState<PairingScreen> {
                   ),
                   const SizedBox(height: 6),
                   Text(
-                    '单人模式无需任何服务器即可本地使用；若要生成或输入双人 6 位邀请码，请先前往「设置 → 高级与安全验证」连接云端同步服务。',
+                    sessionInfo.isDemoMode
+                        ? '当前处于本地双人演示模式，无法生成或验证真实 6 位邀请码。请先前往「高级与安全验证」连接云端同步服务，即可与另一半开启真实加密配对。'
+                        : '单人模式无需任何服务器即可本地使用；若要生成或输入双人 6 位邀请码，请先前往「高级与安全验证」连接云端同步服务。',
                     style: TextStyle(
                       fontSize: 12.5,
                       height: 1.45,
@@ -502,11 +576,16 @@ class _PairingScreenState extends ConsumerState<PairingScreen> {
                   ),
                   const SizedBox(height: 12),
                   LvTactileButton(
+                    key: const ValueKey('pairing-open-cloud-config-btn'),
                     expanded: true,
                     height: 44,
                     icon: Icons.cloud_sync_rounded,
-                    label: '返回设置连接同步服务',
-                    onPressed: () => Navigator.of(context).pop(),
+                    label: '前往连接云端同步服务',
+                    onPressed: () => Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => const AdvancedSecurityScreen(),
+                      ),
+                    ),
                   ),
                 ],
               ),
@@ -644,197 +723,245 @@ class _PairingScreenState extends ConsumerState<PairingScreen> {
 
           const SizedBox(height: 14),
 
-          // Create invite code & QR with real 15-minute live countdown
-          LvSurfaceCard(
-            radius: 22,
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const LvSectionHeader(
-                  title: '方式一：生成 6 位邀请码给另一半',
-                  subtitle: '邀请码 15 分钟内有效，对方输入或扫码后立即自动牵手',
-                  padding: EdgeInsets.only(bottom: 12),
-                ),
-                if (inviteCode != null) ...[
-                  Center(
-                    child: Container(
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        color: Colors.white,
-                        borderRadius: BorderRadius.circular(20),
-                        border: Border.all(color: adaptive.hairline),
-                      ),
-                      child: QrImageView(
-                        data: 'lvleme://pair?code=$inviteCode',
-                        size: 160,
-                        backgroundColor: Colors.white,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  Center(
-                    child: GestureDetector(
-                      onTap: () {
-                        Clipboard.setData(ClipboardData(text: inviteCode));
-                        _showSnack('邀请码已复制到剪贴板');
-                      },
-                      child: LvPillBadge(
-                        label: '$inviteCode  · 点此复制',
-                        icon: Icons.copy_rounded,
-                        backgroundColor: adaptive.isDark
-                            ? LvColors.limePrimary
-                            : LvColors.charcoal,
-                        foregroundColor: adaptive.isDark
-                            ? LvColors.charcoal
-                            : LvColors.limePrimary,
-                        fontSize: 15,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 18,
-                          vertical: 10,
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  Center(
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 7,
-                      ),
-                      decoration: BoxDecoration(
-                        color: isExpired
-                            ? adaptive.dangerSoft
-                            : adaptive.limeTint,
-                        borderRadius: BorderRadius.circular(999),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          if (!isExpired) ...[
-                            SizedBox(
-                              width: 12,
-                              height: 12,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2,
-                                color: adaptive.limeText,
-                              ),
-                            ),
-                            const SizedBox(width: 7),
-                          ] else ...[
-                            Icon(
-                              Icons.timer_off_rounded,
-                              size: 14,
-                              color: adaptive.dangerText,
-                            ),
-                            const SizedBox(width: 5),
-                          ],
-                          Flexible(
-                            child: Text(
-                              isExpired
-                                  ? '当前邀请码已过 15 分钟有效期，请点击下方重新生成'
-                                  : '剩余 ${_formatCountdown(_inviteRemaining)} 有效 · 等待另一半扫码或输入...',
-                              textAlign: TextAlign.center,
-                              style: TextStyle(
-                                fontSize: 11.8,
-                                fontWeight: FontWeight.w700,
-                                color: isExpired
-                                    ? adaptive.dangerText
-                                    : adaptive.limeText,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 14),
-                ],
-                LvTactileButton(
-                  expanded: true,
-                  height: 48,
-                  loading: _creatingInvite,
-                  icon: Icons.qr_code_2_rounded,
-                  label: !canPairOnline
-                      ? '连接云端同步服务后即可生成邀请码'
-                      : (inviteCode == null ? '生成配对二维码与邀请码' : '重新生成邀请码'),
-                  onPressed: (_creatingInvite || !canPairOnline)
-                      ? null
-                      : _handleGenerateInvite,
-                ),
-              ],
-            ),
-          ),
-
-          const SizedBox(height: 14),
-
-          // Redeem partner's invite code with one-tap Paste button
-          LvSurfaceCard(
-            radius: 22,
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const LvSectionHeader(
-                  title: '方式二：输入另一半的邀请码',
-                  subtitle: '输入 6 位邀请码，或一键粘贴对方发来的配对链接',
-                  padding: EdgeInsets.only(bottom: 10),
-                ),
-                Row(
+          if (hasPartner) ...[
+            if (sessionInfo.isPaired)
+              LvSurfaceCard(
+                key: const ValueKey('pairing-already-paired-card'),
+                radius: 22,
+                padding: const EdgeInsets.all(16),
+                child: Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Expanded(
-                      child: TextField(
-                        controller: _codeCtrl,
-                        enabled: canPairOnline && !_redeemingInvite,
-                        textCapitalization: TextCapitalization.characters,
-                        maxLength: 6,
-                        inputFormatters: [
-                          FilteringTextInputFormatter.allow(
-                            RegExp(r'[A-Za-z0-9]'),
-                          ),
-                        ],
-                        decoration: const InputDecoration(
-                          hintText: '例如：AB7K9P',
-                          counterText: '',
-                        ),
+                    Container(
+                      width: 38,
+                      height: 38,
+                      decoration: BoxDecoration(
+                        color: adaptive.limeTint,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Icon(
+                        Icons.verified_rounded,
+                        size: 20,
+                        color: adaptive.limeText,
                       ),
                     ),
-                    const SizedBox(width: 8),
-                    LvTactileButton(
-                      height: 48,
-                      label: '粘贴',
-                      icon: Icons.content_paste_rounded,
-                      backgroundColor: adaptive.cardElevated,
-                      foregroundColor: adaptive.textPrimary,
-                      borderColor: adaptive.hairline,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 14,
-                        vertical: 12,
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '已完成双向加密配对',
+                            style: TextStyle(
+                              fontSize: 14.5,
+                              fontWeight: FontWeight.w800,
+                              color: adaptive.textPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            '当前账号已与另一半绑定并建立专属加密通道。如需更换设备或重新配对，请先在「设置与双向隐私中心」解除绑定。',
+                            style: TextStyle(
+                              fontSize: 12.2,
+                              height: 1.45,
+                              color: adaptive.textSecondary,
+                            ),
+                          ),
+                        ],
                       ),
-                      onPressed: (!canPairOnline || _redeemingInvite)
-                          ? null
-                          : _pasteInviteCodeFromClipboard,
                     ),
                   ],
                 ),
-                const SizedBox(height: 12),
-                LvTactileButton(
-                  expanded: true,
-                  height: 48,
-                  loading: _redeemingInvite,
-                  icon: Icons.favorite_rounded,
-                  label: canPairOnline ? '确认双向绑定' : '连接云端同步服务后即可绑定',
-                  backgroundColor: LvColors.limePrimary,
-                  foregroundColor: LvColors.charcoal,
-                  onPressed: (_redeemingInvite || !canPairOnline)
-                      ? null
-                      : _handleRedeemInvite,
-                ),
-              ],
+              ),
+          ] else ...[
+            // Create invite code & QR with real 15-minute live countdown
+            LvSurfaceCard(
+              radius: 22,
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const LvSectionHeader(
+                    title: '方式一：生成 6 位邀请码给另一半',
+                    subtitle: '邀请码 15 分钟内有效，对方输入或扫码后立即自动牵手',
+                    padding: EdgeInsets.only(bottom: 12),
+                  ),
+                  if (inviteCode != null) ...[
+                    Center(
+                      child: Container(
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: Colors.white,
+                          borderRadius: BorderRadius.circular(20),
+                          border: Border.all(color: adaptive.hairline),
+                        ),
+                        child: QrImageView(
+                          data: 'lvleme://pair?code=$inviteCode',
+                          size: 160,
+                          backgroundColor: Colors.white,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    Center(
+                      child: GestureDetector(
+                        onTap: () {
+                          Clipboard.setData(ClipboardData(text: inviteCode));
+                          _showSnack('邀请码已复制到剪贴板');
+                        },
+                        child: LvPillBadge(
+                          label: '$inviteCode  · 点此复制',
+                          icon: Icons.copy_rounded,
+                          backgroundColor: adaptive.isDark
+                              ? LvColors.limePrimary
+                              : LvColors.charcoal,
+                          foregroundColor: adaptive.isDark
+                              ? LvColors.charcoal
+                              : LvColors.limePrimary,
+                          fontSize: 15,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 18,
+                            vertical: 10,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Center(
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 7,
+                        ),
+                        decoration: BoxDecoration(
+                          color: isExpired
+                              ? adaptive.dangerSoft
+                              : adaptive.limeTint,
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (!isExpired) ...[
+                              SizedBox(
+                                width: 12,
+                                height: 12,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: adaptive.limeText,
+                                ),
+                              ),
+                              const SizedBox(width: 7),
+                            ] else ...[
+                              Icon(
+                                Icons.timer_off_rounded,
+                                size: 14,
+                                color: adaptive.dangerText,
+                              ),
+                              const SizedBox(width: 5),
+                            ],
+                            Flexible(
+                              child: Text(
+                                isExpired
+                                    ? '当前邀请码已过 15 分钟有效期，请点击下方重新生成'
+                                    : '剩余 ${_formatCountdown(_inviteRemaining)} 有效 · 等待另一半扫码或输入...',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  fontSize: 11.8,
+                                  fontWeight: FontWeight.w700,
+                                  color: isExpired
+                                      ? adaptive.dangerText
+                                      : adaptive.limeText,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                  ],
+                  LvTactileButton(
+                    expanded: true,
+                    height: 48,
+                    loading: _creatingInvite,
+                    icon: Icons.qr_code_2_rounded,
+                    label: !canPairOnline
+                        ? '连接云端同步服务后即可生成邀请码'
+                        : (inviteCode == null ? '生成配对二维码与邀请码' : '重新生成邀请码'),
+                    onPressed: (_creatingInvite || !canPairOnline)
+                        ? null
+                        : _handleGenerateInvite,
+                  ),
+                ],
+              ),
             ),
-          ),
+
+            const SizedBox(height: 14),
+
+            // Redeem partner's invite code with smart-paste formatter & one-tap Paste button
+            LvSurfaceCard(
+              radius: 22,
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const LvSectionHeader(
+                    title: '方式二：输入另一半的邀请码',
+                    subtitle: '输入 6 位邀请码，或直接粘贴对方发来的配对链接',
+                    padding: EdgeInsets.only(bottom: 10),
+                  ),
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _codeCtrl,
+                          enabled: canPairOnline && !_redeemingInvite,
+                          textCapitalization: TextCapitalization.characters,
+                          inputFormatters: const [
+                            PairingInviteCodeInputFormatter(),
+                          ],
+                          decoration: const InputDecoration(
+                            hintText: '例如：AB7K9P',
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      LvTactileButton(
+                        height: 48,
+                        label: '粘贴',
+                        icon: Icons.content_paste_rounded,
+                        backgroundColor: adaptive.cardElevated,
+                        foregroundColor: adaptive.textPrimary,
+                        borderColor: adaptive.hairline,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 12,
+                        ),
+                        onPressed: (!canPairOnline || _redeemingInvite)
+                            ? null
+                            : _pasteInviteCodeFromClipboard,
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  LvTactileButton(
+                    expanded: true,
+                    height: 48,
+                    loading: _redeemingInvite,
+                    icon: Icons.favorite_rounded,
+                    label: canPairOnline ? '确认双向绑定' : '连接云端同步服务后即可绑定',
+                    backgroundColor: LvColors.limePrimary,
+                    foregroundColor: LvColors.charcoal,
+                    onPressed: (_redeemingInvite || !canPairOnline)
+                        ? null
+                        : _handleRedeemInvite,
+                  ),
+                ],
+              ),
+            ),
+          ],
         ],
       ),
     );

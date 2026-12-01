@@ -662,10 +662,11 @@ void main() {
                 matching: find.byType(Scrollable),
               )
               .first;
-          // Timeline starts scrolled to bottom; scroll upward to inspect top date header.
+          // Timeline starts anchored at bottom (`reverse: true`, offset 0.0);
+          // scroll upward (positive delta for AxisDirection.up) to inspect top date header.
           await tester.scrollUntilVisible(
             find.text('今天'),
-            -300,
+            300,
             scrollable: chatScroll,
           );
           expect(find.text('今天'), findsOneWidget);
@@ -682,7 +683,7 @@ void main() {
               );
           await tester.scrollUntilVisible(
             find.text(partnerReport.text),
-            250,
+            -250,
             scrollable: chatScroll,
           );
           final heartButton = find.byIcon(Icons.favorite_border_rounded).first;
@@ -728,7 +729,7 @@ void main() {
           // 4. Playback starts on voice bubble tap & ends immediately on playbackCompleted event.
           await tester.scrollUntilVisible(
             find.text('加密语音'),
-            300,
+            -300,
             scrollable: chatScroll,
           );
           await tester.ensureVisible(find.text('加密语音').last);

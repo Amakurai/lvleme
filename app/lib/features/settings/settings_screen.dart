@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:intl/intl.dart';
@@ -34,15 +36,35 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
 
   final ImagePicker _picker = ImagePicker();
   bool _extensionsExpanded = false;
+  String? _pausedByUserId;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
-        ref.read(lvAppProvider.notifier).refreshPermissionHealth();
+        unawaited(ref.read(lvAppProvider.notifier).refreshPermissionHealth());
+        unawaited(_loadPauseInitiator());
       }
     });
+  }
+
+  Future<void> _loadPauseInitiator() async {
+    try {
+      final prefs = await ref.read(localStoreProvider).loadPrivacyPreferences();
+      if (!mounted) return;
+      final nextPausedBy = prefs?.paused == true ? prefs?.pausedBy : null;
+      if (_pausedByUserId != nextPausedBy) {
+        setState(() => _pausedByUserId = nextPausedBy);
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _exitDemoToSoloMode(BuildContext context) async {
+    await ref.read(lvAppProvider.notifier).enterSoloMode();
+    if (context.mounted) {
+      Navigator.of(context).popUntil((route) => route.isFirst);
+    }
   }
 
   void _showSnack(String message) {
@@ -618,6 +640,18 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     final adaptive = context.lvColors;
     final isIos = Theme.of(context).platform == TargetPlatform.iOS;
 
+    ref.listen<({PairingStatus status, DateTime? pausedUntil})>(
+      lvAppProvider.select(
+        (s) => (status: s.session.status, pausedUntil: s.session.pausedUntil),
+      ),
+      (prev, next) {
+        if (prev?.status != next.status ||
+            prev?.pausedUntil != next.pausedUntil) {
+          unawaited(_loadPauseInitiator());
+        }
+      },
+    );
+
     final session = ref.watch(lvAppProvider.select((s) => s.session));
     final myState = ref.watch(lvAppProvider.select((s) => s.myState));
     final partnerState = ref.watch(lvAppProvider.select((s) => s.partnerState));
@@ -635,6 +669,30 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         ),
       ),
     );
+    final pauseMeta = ref.watch(
+      lvAppProvider.select((s) {
+        if (s.session.status != PairingStatus.paused) {
+          return (statusBanner: s.statusBannerMessage, timelineByPartner: false);
+        }
+        bool? fromTimeline;
+        for (var i = s.timeline.length - 1; i >= 0; i--) {
+          final item = s.timeline[i];
+          if (item.reportType == AutoReportType.sensitiveAlert) {
+            if (item.text.contains('暂停共享')) {
+              fromTimeline = !item.isMe;
+              break;
+            }
+            if (item.text.contains('恢复双向状态共享')) {
+              break;
+            }
+          }
+        }
+        return (
+          statusBanner: s.statusBannerMessage,
+          timelineByPartner: fromTimeline == true,
+        );
+      }),
+    );
 
     final isSolo = session.isSoloMode;
     final isDemo = session.isDemoMode;
@@ -642,6 +700,12 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     final isDemoActive = isDemo && session.status != PairingStatus.unpaired;
     final hasPartner = isCloudPaired || isDemoActive;
     final isPaused = hasPartner && session.status == PairingStatus.paused;
+    final pausedByPartner = isPaused &&
+        ((_pausedByUserId != null && _pausedByUserId!.isNotEmpty)
+            ? _pausedByUserId != session.myUserId
+            : ((pauseMeta.statusBanner?.contains('对方') == true &&
+                    pauseMeta.statusBanner?.contains('暂停') == true) ||
+                pauseMeta.timelineByPartner));
 
     final grantedPermCount = health.grantedCountFor(isIos: isIos);
     final totalPermCount = health.totalCountFor(isIos: isIos);
@@ -1027,11 +1091,12 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   const SizedBox(height: 8),
                   if (isPaused)
                     Container(
+                      key: const ValueKey('settings-pause-status-card'),
                       width: double.infinity,
                       margin: const EdgeInsets.only(bottom: 8),
                       padding: const EdgeInsets.symmetric(
                         horizontal: 11,
-                        vertical: 7,
+                        vertical: 8,
                       ),
                       decoration: BoxDecoration(
                         color: adaptive.coralSoft,
@@ -1041,20 +1106,29 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                         ),
                       ),
                       child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Icon(
-                            Icons.pause_circle_rounded,
-                            size: 16,
-                            color: adaptive.coralText,
+                          Padding(
+                            padding: const EdgeInsets.only(top: 1),
+                            child: Icon(
+                              Icons.pause_circle_rounded,
+                              size: 16,
+                              color: adaptive.coralText,
+                            ),
                           ),
                           const SizedBox(width: 7),
                           Expanded(
                             child: Text(
-                              session.pausedUntil != null
-                                  ? '定时隐身中 · 将于 ${_clockFmt.format(session.pausedUntil!.toLocal())} 自动恢复'
-                                  : '当前已暂停双向状态共享，随时可恢复',
+                              pausedByPartner
+                                  ? (session.pausedUntil != null
+                                      ? '定时隐身中（由对方开启，可随时沟通或恢复）· 将于 ${_clockFmt.format(session.pausedUntil!.toLocal())} 自动恢复'
+                                      : '当前已暂停双向状态共享（由对方开启，可随时沟通或恢复）')
+                                  : (session.pausedUntil != null
+                                      ? '定时隐身中（由我开启）· 将于 ${_clockFmt.format(session.pausedUntil!.toLocal())} 自动恢复'
+                                      : '当前已暂停双向状态共享（由我开启），随时可恢复'),
                               style: TextStyle(
                                 fontSize: 11.5,
+                                height: 1.4,
                                 fontWeight: FontWeight.w700,
                                 color: adaptive.coralText,
                               ),
@@ -1063,49 +1137,88 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                         ],
                       ),
                     ),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: LvTactileButton(
-                          expanded: true,
-                          height: 44,
-                          icon: isPaused
-                              ? Icons.play_arrow_rounded
-                              : Icons.card_giftcard_rounded,
-                          backgroundColor: isPaused
-                              ? LvColors.limePrimary
-                              : adaptive.cardElevated,
-                          foregroundColor: isPaused
-                              ? LvColors.charcoal
-                              : adaptive.textPrimary,
-                          borderColor: isPaused ? null : adaptive.hairline,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 8,
-                          ),
-                          label: isPaused ? '恢复双向共享' : '暂时隐身 2 小时',
-                          onPressed: () => isPaused
-                              ? _confirmToggleIndefinitePause(context, true)
-                              : _confirmTimedSurprisePause(context),
-                        ),
+                  if (isDemoActive) ...[
+                    LvTactileButton(
+                      expanded: true,
+                      height: 44,
+                      icon: isPaused
+                          ? Icons.play_arrow_rounded
+                          : Icons.card_giftcard_rounded,
+                      backgroundColor: isPaused
+                          ? LvColors.limePrimary
+                          : adaptive.cardElevated,
+                      foregroundColor:
+                          isPaused ? LvColors.charcoal : adaptive.textPrimary,
+                      borderColor: isPaused ? null : adaptive.hairline,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 8,
                       ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: LvTactileButton(
-                          expanded: true,
-                          height: 44,
-                          backgroundColor: LvColors.dangerRed,
-                          foregroundColor: Colors.white,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 8,
-                          ),
-                          label: '解绑并销毁数据',
-                          onPressed: () => _confirmDissolveAndWipe(context),
-                        ),
+                      label: isPaused ? '恢复双向共享' : '暂时隐身 2 小时',
+                      onPressed: () => isPaused
+                          ? _confirmToggleIndefinitePause(context, true)
+                          : _confirmTimedSurprisePause(context),
+                    ),
+                    const SizedBox(height: 8),
+                    LvTactileButton(
+                      key: const ValueKey('settings-exit-demo-solo-btn'),
+                      expanded: true,
+                      height: 44,
+                      icon: Icons.person_pin_circle_rounded,
+                      backgroundColor: adaptive.cardElevated,
+                      foregroundColor: adaptive.textPrimary,
+                      borderColor: adaptive.hairline,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 8,
                       ),
-                    ],
-                  ),
+                      label: '退出体验模式（切换为单人真实守护）',
+                      onPressed: () => _exitDemoToSoloMode(context),
+                    ),
+                  ] else
+                    Row(
+                      children: [
+                        Expanded(
+                          child: LvTactileButton(
+                            expanded: true,
+                            height: 44,
+                            icon: isPaused
+                                ? Icons.play_arrow_rounded
+                                : Icons.card_giftcard_rounded,
+                            backgroundColor: isPaused
+                                ? LvColors.limePrimary
+                                : adaptive.cardElevated,
+                            foregroundColor: isPaused
+                                ? LvColors.charcoal
+                                : adaptive.textPrimary,
+                            borderColor: isPaused ? null : adaptive.hairline,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 8,
+                            ),
+                            label: isPaused ? '恢复双向共享' : '暂时隐身 2 小时',
+                            onPressed: () => isPaused
+                                ? _confirmToggleIndefinitePause(context, true)
+                                : _confirmTimedSurprisePause(context),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: LvTactileButton(
+                            expanded: true,
+                            height: 44,
+                            backgroundColor: LvColors.dangerRed,
+                            foregroundColor: Colors.white,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 8,
+                            ),
+                            label: '解绑并销毁数据',
+                            onPressed: () => _confirmDissolveAndWipe(context),
+                          ),
+                        ),
+                      ],
+                    ),
                 ] else if (isSolo) ...[
                   const SizedBox(height: 8),
                   Row(

@@ -49,10 +49,15 @@ class AutoReportEngine {
     required this.senderId,
     required this.isMe,
     List<GeofencePlace> geofences = const [],
+    this.useSelfPronoun = false,
   }) : _geofences = List.of(geofences);
 
   final String senderId;
   final bool isMe;
+
+  /// When true (e.g. Solo personal diary mode), uses first-person `"我"`
+  /// copy for self-directed reminders like late-night unlocks & screen milestones.
+  final bool useSelfPronoun;
   final Uuid _uuid = const Uuid();
   List<GeofencePlace> _geofences;
 
@@ -60,6 +65,7 @@ class AutoReportEngine {
   String? _currentGeofenceName;
   MotionMode? _lastMotionMode;
   bool? _lastCharging;
+  bool _lowBatteryNotified = false;
   NetworkKind? _lastNetworkKind;
   String? _lastWifiSsid;
   int _lastScreenMilestoneHour = 0;
@@ -216,6 +222,27 @@ class AutoReportEngine {
     }
     _lastCharging = sample.isCharging;
 
+    // 3b. Low battery alert with hysteresis (trigger <= 15% unplugged,
+    //     reset once charging or >= 25% to avoid noisy repeats).
+    if (sample.isCharging || sample.batteryPct >= 25) {
+      _lowBatteryNotified = false;
+    } else if (!sample.isCharging &&
+        sample.batteryPct > 0 &&
+        sample.batteryPct <= 15 &&
+        !_lowBatteryNotified) {
+      _lowBatteryNotified = true;
+      events.add(_make(
+        type: AutoReportType.lowBattery,
+        kind: TimelineKind.highlightCard,
+        text: useSelfPronoun
+            ? '我手机电量仅剩 ${sample.batteryPct}%，记得及时充电哦'
+            : 'Ta 手机电量仅剩 ${sample.batteryPct}%，记得提醒充电哦',
+        ts: sample.timestamp,
+        subLabel: '低电量关心提醒',
+        linkedTabIndex: 3,
+      ));
+    }
+
     // 4. Wi-Fi / Mobile network switches
     if (_lastNetworkKind != null) {
       if (sample.networkKind == NetworkKind.wifi &&
@@ -249,7 +276,9 @@ class AutoReportEngine {
       events.add(_make(
         type: AutoReportType.lateNightUnlock,
         kind: TimelineKind.highlightCard,
-        text: 'Ta 还没入睡，刚刚解锁了手机',
+        text: useSelfPronoun
+            ? '我还没入睡，刚刚解锁了手机'
+            : 'Ta 还没入睡，刚刚解锁了手机',
         ts: sample.timestamp,
         subLabel: '深夜作息提醒',
         linkedTabIndex: 3,
@@ -269,7 +298,9 @@ class AutoReportEngine {
         events.add(_make(
           type: AutoReportType.walkingUsingPhone,
           kind: TimelineKind.autoReport,
-          text: 'Ta 正在边走边玩手机，提醒注意看路哦',
+          text: useSelfPronoun
+              ? '我正在边走边玩手机，记得注意看路哦'
+              : 'Ta 正在边走边玩手机，提醒注意看路哦',
           ts: sample.timestamp,
           linkedTabIndex: 0,
         ));
@@ -282,7 +313,7 @@ class AutoReportEngine {
       events.add(_make(
         type: AutoReportType.callEnded,
         kind: TimelineKind.highlightCard,
-        text: 'Ta 结束了接打电话 $dur',
+        text: useSelfPronoun ? '我结束了接打电话 $dur' : 'Ta 结束了接打电话 $dur',
         ts: sample.timestamp,
         subLabel: '通话状态记录',
         linkedTabIndex: 3,
@@ -296,7 +327,9 @@ class AutoReportEngine {
       events.add(_make(
         type: AutoReportType.screenTimeMilestone,
         kind: TimelineKind.autoReport,
-        text: 'Ta 今天手机屏幕已使用满 $hours 小时',
+        text: useSelfPronoun
+            ? '我今天手机屏幕已使用满 $hours 小时'
+            : 'Ta 今天手机屏幕已使用满 $hours 小时',
         ts: sample.timestamp,
         linkedTabIndex: 3,
       ));

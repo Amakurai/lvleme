@@ -102,8 +102,13 @@ class _GeofenceEditorScreenState extends ConsumerState<GeofenceEditorScreen> {
     });
   }
 
-  void _recenterToMyLocation() {
-    final app = ref.read(lvAppProvider);
+  Future<void> _recenterToMyLocation() async {
+    var app = ref.read(lvAppProvider);
+    if (!app.hasMyRealLocation && !app.session.isDemoMode) {
+      await ref.read(lvAppProvider.notifier).refreshMyTelemetryNow();
+      if (!mounted) return;
+      app = ref.read(lvAppProvider);
+    }
     final targetWgs = app.myState.point;
     final adapter = MapProviderAdapter.forEngine(app.session.mapEngine);
     final displayLatLng = adapter.toDisplayLatLng(targetWgs);
@@ -246,7 +251,11 @@ class _GeofenceEditorScreenState extends ConsumerState<GeofenceEditorScreen> {
                           urlTemplate: adapter.tileUrlTemplate,
                           subdomains: adapter.subdomains,
                           userAgentPackageName: 'top.lvleme.lvleme',
-                          tileDisplay: const TileDisplay.fadeIn(),
+                          maxNativeZoom: 18,
+                          retinaMode: RetinaMode.isHighDensity(context),
+                          tileDisplay: const TileDisplay.fadeIn(
+                            duration: Duration(milliseconds: 120),
+                          ),
                         ),
                       if (otherGeofences.isNotEmpty)
                         CircleLayer(
@@ -257,26 +266,26 @@ class _GeofenceEditorScreenState extends ConsumerState<GeofenceEditorScreen> {
                                   radius: f.radiusMeters,
                                   useRadiusInMeter: true,
                                   color: LvColors.charcoal.withValues(
-                                    alpha: 0.06,
+                                    alpha: 0.05,
                                   ),
                                   borderColor: LvColors.charcoal.withValues(
-                                    alpha: 0.22,
+                                    alpha: 0.20,
                                   ),
                                   borderStrokeWidth: 1.0,
                                 ),
                               )
                               .toList(growable: false),
                         ),
-                      // Live neon-lime editing fence expanding/shrinking in real time
+                      // Live editing fence expanding/shrinking in real time
                       CircleLayer(
                         circles: [
                           CircleMarker(
                             point: displayCenter,
                             radius: _radiusMeters,
                             useRadiusInMeter: true,
-                            color: LvColors.limePrimary.withValues(alpha: 0.24),
+                            color: LvColors.limeDeep.withValues(alpha: 0.14),
                             borderColor: LvColors.limeDeep,
-                            borderStrokeWidth: 2.4,
+                            borderStrokeWidth: 2.0,
                           ),
                         ],
                       ),
@@ -463,19 +472,19 @@ class _GeofenceEditorScreenState extends ConsumerState<GeofenceEditorScreen> {
               decoration: BoxDecoration(
                 color: LvColors.surfaceElevated,
                 borderRadius: const BorderRadius.vertical(
-                  top: Radius.circular(28),
+                  top: Radius.circular(26),
                 ),
-                border: Border(
+                border: const Border(
                   top: BorderSide(
-                    color: LvColors.charcoal.withValues(alpha: 0.08),
+                    color: LvColors.cardBorder,
                     width: 1,
                   ),
                 ),
                 boxShadow: [
                   BoxShadow(
-                    color: LvColors.charcoal.withValues(alpha: 0.10),
-                    blurRadius: 20,
-                    offset: const Offset(0, -6),
+                    color: LvColors.charcoal.withValues(alpha: 0.06),
+                    blurRadius: 12,
+                    offset: const Offset(0, -3),
                   ),
                 ],
               ),

@@ -27,6 +27,7 @@ class _OnboardingPairingScreenState
 
   String _selectedAvatarKey = 'avatar_bear';
   bool _hydratedProfile = false;
+  bool _userEditedProfile = false;
   bool _busy = false;
   bool _uploadingPhoto = false;
   String? _errorMsg;
@@ -47,9 +48,9 @@ class _OnboardingPairingScreenState
     try {
       final picked = await _picker.pickImage(
         source: source,
-        maxWidth: 320,
-        maxHeight: 320,
-        imageQuality: 68,
+        maxWidth: 256,
+        maxHeight: 256,
+        imageQuality: 62,
       );
       if (picked == null) return;
       final bytes = await picked.readAsBytes();
@@ -61,6 +62,7 @@ class _OnboardingPairingScreenState
         }
         return;
       }
+      _userEditedProfile = true;
       await ref.read(lvAppProvider.notifier).updateMyAvatarPhoto(bytes);
     } on FormatException catch (e) {
       if (mounted) setState(() => _errorMsg = e.message);
@@ -143,10 +145,19 @@ class _OnboardingPairingScreenState
   }
 
   Future<void> _selectMascot(String key, bool hasPhoto) async {
-    setState(() => _selectedAvatarKey = key);
-    if (hasPhoto) {
-      await ref.read(lvAppProvider.notifier).clearMyAvatarPhoto();
-    }
+    setState(() {
+      _selectedAvatarKey = key;
+      _userEditedProfile = true;
+    });
+    final name = _nicknameCtrl.text.trim().isEmpty
+        ? ref.read(lvAppProvider).myState.nickname
+        : _nicknameCtrl.text.trim();
+    await ref.read(lvAppProvider.notifier).updateMyIdentityProfile(
+          nickname: name,
+          avatarKey: key,
+          avatarEmoji: emojiForAvatarKey(key),
+          clearAvatarImage: hasPhoto,
+        );
   }
 
   Future<void> _saveIdentity() async {
@@ -158,6 +169,36 @@ class _OnboardingPairingScreenState
           avatarKey: _selectedAvatarKey,
           avatarEmoji: emojiForAvatarKey(_selectedAvatarKey),
         );
+  }
+
+  Future<void> _enterSoloMode() async {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _errorMsg = null;
+    });
+    try {
+      await _saveIdentity();
+      await ref.read(lvAppProvider.notifier).enterSoloMode();
+    } catch (e) {
+      if (mounted) setState(() => _errorMsg = '进入单人模式失败：$e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _enterDemoMode() async {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _errorMsg = null;
+    });
+    try {
+      await _saveIdentity();
+      await ref.read(lvAppProvider.notifier).enterLocalDemoMode();
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
   }
 
   Future<void> _createInvite() async {
@@ -198,12 +239,19 @@ class _OnboardingPairingScreenState
   @override
   Widget build(BuildContext context) {
     final app = ref.watch(lvAppProvider);
-    if (!_hydratedProfile) {
+    if (app.isInitialized && !_hydratedProfile && !_userEditedProfile) {
       _nicknameCtrl.text = app.myState.nickname;
       _selectedAvatarKey = LvBrandCatalog.normalizeAvatarKey(
         app.myState.avatarKey,
       );
       _hydratedProfile = true;
+    } else if (!_hydratedProfile &&
+        !_userEditedProfile &&
+        _nicknameCtrl.text.isEmpty) {
+      _nicknameCtrl.text = app.myState.nickname;
+      _selectedAvatarKey = LvBrandCatalog.normalizeAvatarKey(
+        app.myState.avatarKey,
+      );
     }
 
     final inviteCode = app.session.inviteCode;
@@ -236,29 +284,22 @@ class _OnboardingPairingScreenState
                     ],
                   ),
                   const SizedBox(height: 10),
-                  const Row(
-                    children: [
-                      Text(
-                        '欢迎来到绿了么',
-                        style: TextStyle(
-                          fontSize: 27,
-                          fontWeight: FontWeight.w900,
-                          color: LvColors.charcoal,
-                          letterSpacing: -0.4,
-                        ),
-                      ),
-                      SizedBox(width: 6),
-                      LvSparkleDoodle(size: 22, color: LvColors.coral),
-                    ],
+                  const Text(
+                    '欢迎来到绿了么',
+                    style: TextStyle(
+                      fontSize: 25,
+                      fontWeight: FontWeight.w800,
+                      color: LvColors.charcoal,
+                    ),
                   ),
                   const SizedBox(height: 6),
                   const Text(
                     '只属于你们两个人的小天地。位置、足迹、照片和悄悄话都在两台手机本地加解密，云端永远看不到明文。',
                     style: TextStyle(
                       fontSize: 13,
-                      height: 1.45,
+                      height: 1.48,
                       color: LvColors.charcoalSoft,
-                      fontWeight: FontWeight.w600,
+                      fontWeight: FontWeight.w500,
                     ),
                   ),
                 ],
@@ -430,6 +471,7 @@ class _OnboardingPairingScreenState
                   TextField(
                     controller: _nicknameCtrl,
                     maxLength: 12,
+                    onChanged: (_) => _userEditedProfile = true,
                     decoration: const InputDecoration(
                       labelText: '你的昵称（对方地图上看到的名字）',
                       counterText: '',
@@ -591,13 +633,43 @@ class _OnboardingPairingScreenState
               ),
             ],
 
-            const SizedBox(height: 12),
+            const SizedBox(height: 16),
+
+            // Step 3: Direct Single-User Entry (Real Local Mode, Not Showcase)
+            LvSurfaceCard(
+              radius: 24,
+              color: LvColors.surfaceElevated,
+              borderColor: LvColors.limeDeep.withValues(alpha: 0.24),
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const LvSectionHeader(
+                    title: '一个人也可以先用起来',
+                    subtitle: '单人模式直接记录你的真实定位、今日足迹与手机报告，随时可邀请另一半配对',
+                    padding: EdgeInsets.only(bottom: 12),
+                  ),
+                  LvTactileButton(
+                    key: const ValueKey('onboarding-enter-solo-btn'),
+                    expanded: true,
+                    height: 48,
+                    loading: _busy,
+                    icon: Icons.person_pin_circle_rounded,
+                    label: '先以单人模式进入应用',
+                    backgroundColor: LvColors.charcoal,
+                    foregroundColor: LvColors.limePrimary,
+                    onPressed: _busy ? null : _enterSoloMode,
+                  ),
+                ],
+              ),
+            ),
+
+            const SizedBox(height: 10),
             Center(
               child: TextButton(
-                onPressed: () =>
-                    ref.read(lvAppProvider.notifier).enterLocalDemoMode(),
+                onPressed: _busy ? null : _enterDemoMode,
                 child: const Text(
-                  '还没拉另一半装？先进入单机演示模式逛逛',
+                  '或者先看看双人互动演示模式',
                   style: TextStyle(
                     color: LvColors.textSecondary,
                     fontWeight: FontWeight.w600,

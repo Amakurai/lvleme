@@ -34,12 +34,26 @@ class MainActivity : FlutterActivity() {
         ).setMethodCallHandler { call, result ->
             when (call.method) {
                 "startGuard" -> {
-                    val svc = Intent(this, LvLeMeForegroundService::class.java)
+                    val profile = call.argument<String>("power_profile")
+                    if (!profile.isNullOrBlank()) {
+                        LvLeMeForegroundService.savePowerProfile(this, profile)
+                    }
+                    val svc = Intent(this, LvLeMeForegroundService::class.java).apply {
+                        if (!profile.isNullOrBlank()) {
+                            putExtra(LvLeMeForegroundService.EXTRA_POWER_PROFILE, profile)
+                        }
+                    }
                     ContextCompat.startForegroundService(this, svc)
                     result.success(true)
                 }
                 "stopGuard" -> {
                     stopService(Intent(this, LvLeMeForegroundService::class.java))
+                    result.success(true)
+                }
+                "setPowerProfile" -> {
+                    val profile = call.argument<String>("power_profile") ?: "adaptive"
+                    LvLeMeForegroundService.savePowerProfile(this, profile)
+                    LvLeMeForegroundService.applyPowerProfileIfRunning(profile)
                     result.success(true)
                 }
                 "getDeviceTelemetry" -> {

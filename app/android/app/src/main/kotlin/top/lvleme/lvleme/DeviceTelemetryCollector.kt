@@ -8,6 +8,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.location.Location
+import android.location.LocationManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
@@ -143,12 +145,40 @@ class DeviceTelemetryCollector(private val context: Context) {
             "is_walking_with_phone" to isWalkingWithPhone
         )
 
-        TelemetryEventBus.lastLocation?.let { loc ->
+        val resolvedLoc = TelemetryEventBus.lastLocation ?: readLastKnownLocation()
+        resolvedLoc?.let { loc ->
             snapshot["lat"] = loc.latitude
             snapshot["lng"] = loc.longitude
             snapshot["speed_kmh"] = (loc.speed * 3.6f).toDouble()
         }
         return snapshot
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun readLastKnownLocation(): Location? {
+        if (!hasLocationPermission()) return null
+        val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+            ?: return null
+        var best: Location? = null
+        val providers = listOf(
+            LocationManager.GPS_PROVIDER,
+            LocationManager.NETWORK_PROVIDER,
+            LocationManager.PASSIVE_PROVIDER
+        )
+        for (provider in providers) {
+            val candidate = try {
+                lm.getLastKnownLocation(provider)
+            } catch (_: Exception) {
+                null
+            }
+            if (candidate != null && (best == null || candidate.time > best.time)) {
+                best = candidate
+            }
+        }
+        if (best != null) {
+            TelemetryEventBus.lastLocation = best
+        }
+        return best
     }
 
     fun readBatteryStatus(): Pair<Int, Boolean> {

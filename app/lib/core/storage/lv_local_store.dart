@@ -4,6 +4,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../geo/stay_clusterer.dart';
 import '../models/lv_models.dart';
+import '../sync/sync_outbox.dart';
 
 /// Persists non-secret local state via [SharedPreferences] JSON so restarting
 /// the app NEVER wipes today's footprints, network switch intervals, unlock
@@ -20,16 +21,23 @@ class LvLocalStore {
   bool _prefsUnavailable = false;
 
   static const _kUserProfile = 'lv_local_user_profile_v1';
+  static const _kPartnerProfileCache = 'lv_local_partner_profile_v1';
+  static const _kPreferredMode = 'lv_local_preferred_mode_v1';
+  static const _kSoloTimeline = 'lv_local_solo_timeline_v1';
   static const _kGeofences = 'lv_local_geofences_v1';
   static const _kDailyReports = 'lv_local_daily_reports_v1';
   static const _kPermWizardDismissed = 'lv_local_perm_wizard_dismissed_v1';
   static const _kMapEngine = 'lv_local_map_engine_v1';
+  static const _kLocationPowerMode = 'lv_local_location_power_mode_v1';
   static const _kMyMoodId = 'lv_local_my_mood_id_v1';
   static const _kAnniversaryDate = 'lv_local_anniversary_date_v1';
   static const _kCareReminders = 'lv_local_care_reminders_v1';
+  static const _kCareFiredSlots = 'lv_local_care_fired_slots_v1';
+  static const _kEncryptedOutbox = 'lv_local_encrypted_outbox_v1';
 
   static const int _maxTrackPointsPerDay = 360;
   static const int _maxNetworkIntervalsPerDay = 120;
+  static const int _maxSoloTimelineItems = 100;
 
   Future<SharedPreferences?> _getPrefs() async {
     if (inMemoryOnly || _prefsUnavailable) return null;
@@ -122,6 +130,111 @@ class LvLocalStore {
 
   Future<void> saveUserProfile(LocalUserProfile profile) async {
     await _writeString(_kUserProfile, jsonEncode(profile.toJson()));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Cached Partner Profile (keyed by coupleId so partner's E2EE photo/avatar
+  // survives cold restarts even if >150 recent events omit photo payloads)
+  // ---------------------------------------------------------------------------
+
+  Future<LocalUserProfile?> loadCachedPartnerProfile(String coupleId) async {
+    if (coupleId.trim().isEmpty) return null;
+    final raw = await _readString(_kPartnerProfileCache);
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        final map = Map<String, dynamic>.from(decoded);
+        if (map['couple_id'] != coupleId) return null;
+        final profileMap = map['profile'];
+        if (profileMap is Map) {
+          return LocalUserProfile.fromJson(
+            Map<String, dynamic>.from(profileMap),
+          );
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<void> saveCachedPartnerProfile(
+    String coupleId,
+    LocalUserProfile profile,
+  ) async {
+    if (coupleId.trim().isEmpty) return;
+    await _writeString(
+      _kPartnerProfileCache,
+      jsonEncode({
+        'couple_id': coupleId,
+        'profile': profile.toJson(),
+      }),
+    );
+  }
+
+  Future<void> clearCachedPartnerProfile() async {
+    await _remove(_kPartnerProfileCache);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Preferred App Mode (`'solo'` | `'demo'` | null) & Local Solo Timeline
+  // ---------------------------------------------------------------------------
+
+  Future<String?> loadPreferredMode() async {
+    final raw = await _readString(_kPreferredMode);
+    if (raw == 'solo' || raw == 'demo') return raw;
+    return null;
+  }
+
+  Future<void> savePreferredMode(String? mode) async {
+    if (mode == null || mode.isEmpty) {
+      await _remove(_kPreferredMode);
+      return;
+    }
+    await _writeString(_kPreferredMode, mode);
+  }
+
+  Future<List<TimelineItem>> loadSoloTimeline({
+    required String currentUserId,
+  }) async {
+    final raw = await _readString(_kSoloTimeline);
+    if (raw == null || raw.isEmpty) return const [];
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return const [];
+      final items = <TimelineItem>[];
+      for (final entry in decoded) {
+        if (entry is Map) {
+          try {
+            items.add(
+              TimelineItem.fromJson(
+                Map<String, dynamic>.from(entry),
+                currentUserId: currentUserId,
+              ),
+            );
+          } catch (_) {
+            // Skip malformed single item cleanly.
+          }
+        }
+      }
+      items.sort((a, b) => a.timestamp.compareTo(b.timestamp));
+      return items;
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  Future<void> saveSoloTimeline(List<TimelineItem> items) async {
+    final trimmed = items.length > _maxSoloTimelineItems
+        ? items.sublist(items.length - _maxSoloTimelineItems)
+        : items;
+    await _writeString(
+      _kSoloTimeline,
+      jsonEncode(trimmed.map((e) => e.toJson()).toList()),
+    );
+  }
+
+  Future<void> clearSoloTimeline() async {
+    await _remove(_kSoloTimeline);
   }
 
   // ---------------------------------------------------------------------------
@@ -283,6 +396,79 @@ class LvLocalStore {
 
   Future<void> saveMapEngine(MapEngineType engine) async {
     await _writeString(_kMapEngine, engine.name);
+  }
+
+  Future<LocationPowerMode> loadLocationPowerMode() async {
+    final raw = await _readString(_kLocationPowerMode);
+    if (raw == null || raw.isEmpty) return LocationPowerMode.adaptive;
+    return LocationPowerModeX.fromName(raw);
+  }
+
+  Future<void> saveLocationPowerMode(LocationPowerMode mode) async {
+    await _writeString(_kLocationPowerMode, mode.name);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Zero-Trust Encrypted Offline Outbox & Care Reminder Deduplication Slots
+  // ---------------------------------------------------------------------------
+
+  Future<List<PendingEncryptedUpload>> loadEncryptedOutbox() async {
+    final raw = await _readString(_kEncryptedOutbox);
+    if (raw == null || raw.isEmpty) return const [];
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return const [];
+      final items = <PendingEncryptedUpload>[];
+      for (final entry in decoded) {
+        if (entry is Map) {
+          try {
+            items.add(
+              PendingEncryptedUpload.fromJson(Map<String, dynamic>.from(entry)),
+            );
+          } catch (_) {
+            // Skip malformed single entry safely.
+          }
+        }
+      }
+      return items;
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  Future<void> saveEncryptedOutbox(List<PendingEncryptedUpload> items) async {
+    if (items.isEmpty) {
+      await _remove(_kEncryptedOutbox);
+      return;
+    }
+    await _writeString(
+      _kEncryptedOutbox,
+      jsonEncode(items.map((e) => e.toJson()).toList()),
+    );
+  }
+
+  Future<void> clearEncryptedOutbox() async {
+    await _remove(_kEncryptedOutbox);
+  }
+
+  Future<Set<String>> loadFiredCareReminderKeys() async {
+    final raw = await _readString(_kCareFiredSlots);
+    if (raw == null || raw.isEmpty) return {};
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        return decoded.map((e) => e.toString()).toSet();
+      }
+    } catch (_) {}
+    return {};
+  }
+
+  Future<void> saveFiredCareReminderKeys(Set<String> keys) async {
+    if (keys.isEmpty) {
+      await _remove(_kCareFiredSlots);
+      return;
+    }
+    await _writeString(_kCareFiredSlots, jsonEncode(keys.toList()));
   }
 
   // ---------------------------------------------------------------------------

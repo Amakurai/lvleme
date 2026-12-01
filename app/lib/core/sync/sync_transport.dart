@@ -100,12 +100,25 @@ class SyncHistoryBundle {
   final EmergencyAlert? pendingEmergency;
 }
 
+/// Pre-encrypted outbound event ready to upload or store safely in the local
+/// zero-trust offline retry queue.
+class PreparedEncryptedEvent {
+  const PreparedEncryptedEvent({
+    required this.wireCategory,
+    required this.envelope,
+  });
+
+  final String wireCategory;
+  final EncryptedEnvelope envelope;
+}
+
 /// Abstract zero-trust sync transport so LvLeMe can switch seamlessly between:
 /// 1. Supabase free cloud / self-hosted Docker (`SupabaseE2eeSyncTransport`)
 /// 2. Zero-config local E2EE demo loopback (`DemoE2eeSyncTransport`)
 /// 3. Future Go / WebSocket self-hosted backends.
 abstract class SyncTransport {
   bool get isDemoMode;
+  bool get isRealtimeConnected;
   String get currentUserId;
   String get currentCoupleId;
   String get partnerUserId;
@@ -116,6 +129,7 @@ abstract class SyncTransport {
   Stream<bool> get partnerTypingStream;
   Stream<CoupleSession> get pairingCompletedStream;
   Stream<void> get liveLocationPingStream;
+  Stream<bool> get realtimeConnectionStream;
 
   Future<void> initialize();
 
@@ -133,6 +147,32 @@ abstract class SyncTransport {
 
   Future<SyncHistoryBundle> fetchHistoryAndSnapshots();
 
+  /// Encrypts an event payload on-device without touching the network so it
+  /// can be uploaded immediately or persisted safely as ciphertext in the
+  /// offline outbox when connectivity drops.
+  Future<PreparedEncryptedEvent?> encryptEventForOutbox({
+    required String category,
+    required Map<String, dynamic> payload,
+  });
+
+  /// Uploads a previously encrypted event envelope to the relay.
+  Future<void> uploadEncryptedEvent({
+    required String wireCategory,
+    required EncryptedEnvelope envelope,
+  });
+
+  /// Encrypts a daily phone/footprint snapshot on-device without network I/O.
+  Future<EncryptedEnvelope?> encryptDailySnapshotForOutbox({
+    required String dayKey,
+    required Map<String, dynamic> reportJson,
+  });
+
+  /// Uploads a previously encrypted daily snapshot envelope to the relay.
+  Future<void> uploadEncryptedDailySnapshot({
+    required String dayKey,
+    required EncryptedEnvelope envelope,
+  });
+
   Future<void> publishEvent({
     required String category,
     required Map<String, dynamic> payload,
@@ -142,6 +182,10 @@ abstract class SyncTransport {
     required String dayKey,
     required Map<String, dynamic> reportJson,
   });
+
+  /// Ensures the realtime subscription is active after network handoffs or
+  /// background/Doze sleep. Returns true if connected.
+  Future<bool> ensureRealtimeConnected();
 
   Future<void> sendTypingStatus(bool isTyping);
 
@@ -165,6 +209,7 @@ class DemoE2eeSyncTransport implements SyncTransport {
   final StreamController<CoupleSession> _pairingCtrl =
       StreamController.broadcast();
   final StreamController<void> _pingCtrl = StreamController.broadcast();
+  final StreamController<bool> _connCtrl = StreamController.broadcast();
 
   late IdentityKeyBundle _myIdentity;
   late IdentityKeyBundle _partnerIdentity;
@@ -176,6 +221,9 @@ class DemoE2eeSyncTransport implements SyncTransport {
 
   @override
   bool get isDemoMode => true;
+
+  @override
+  bool get isRealtimeConnected => true;
 
   @override
   String get currentUserId => 'me_local';
@@ -203,6 +251,9 @@ class DemoE2eeSyncTransport implements SyncTransport {
 
   @override
   Stream<void> get liveLocationPingStream => _pingCtrl.stream;
+
+  @override
+  Stream<bool> get realtimeConnectionStream => _connCtrl.stream;
 
   @override
   Future<void> initialize() async {
@@ -252,6 +303,63 @@ class DemoE2eeSyncTransport implements SyncTransport {
   @override
   Future<SyncHistoryBundle> fetchHistoryAndSnapshots() async =>
       const SyncHistoryBundle();
+
+  @override
+  Future<PreparedEncryptedEvent?> encryptEventForOutbox({
+    required String category,
+    required Map<String, dynamic> payload,
+  }) async {
+    final wireCategory =
+        category == 'profile_sync' ? 'location_live' : category;
+    final wirePayload = category == 'profile_sync'
+        ? {...payload, 'profile_only': true}
+        : payload;
+    final aad = utf8.encode('$_coupleId:$wireCategory');
+    final envelope = await _e2ee.encryptJson(
+      payload: wirePayload,
+      secretKey: _coupleKey,
+      aad: aad,
+    );
+    _lastSentEnvelope = envelope;
+    return PreparedEncryptedEvent(
+      wireCategory: wireCategory,
+      envelope: envelope,
+    );
+  }
+
+  @override
+  Future<void> uploadEncryptedEvent({
+    required String wireCategory,
+    required EncryptedEnvelope envelope,
+  }) async {
+    _lastSentEnvelope = envelope;
+  }
+
+  @override
+  Future<EncryptedEnvelope?> encryptDailySnapshotForOutbox({
+    required String dayKey,
+    required Map<String, dynamic> reportJson,
+  }) async {
+    final aad = utf8.encode('$_coupleId:snapshot:$dayKey');
+    final envelope = await _e2ee.encryptJson(
+      payload: reportJson,
+      secretKey: _coupleKey,
+      aad: aad,
+    );
+    _lastSentEnvelope = envelope;
+    return envelope;
+  }
+
+  @override
+  Future<void> uploadEncryptedDailySnapshot({
+    required String dayKey,
+    required EncryptedEnvelope envelope,
+  }) async {
+    _lastSentEnvelope = envelope;
+  }
+
+  @override
+  Future<bool> ensureRealtimeConnected() async => true;
 
   @override
   Future<void> publishEvent({
@@ -382,6 +490,7 @@ class DemoE2eeSyncTransport implements SyncTransport {
     await _typingCtrl.close();
     await _pairingCtrl.close();
     await _pingCtrl.close();
+    await _connCtrl.close();
   }
 }
 
@@ -409,6 +518,7 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
   final StreamController<CoupleSession> _pairingCtrl =
       StreamController.broadcast();
   final StreamController<void> _pingCtrl = StreamController.broadcast();
+  final StreamController<bool> _connCtrl = StreamController.broadcast();
 
   RealtimeChannel? _channel;
   RealtimeChannel? _pendingCoupleChannel;
@@ -417,10 +527,15 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
   String _coupleId = '';
   String _partnerUserId = '';
   String _fingerprint = '';
+  bool _realtimeConnected = false;
+  bool _resubscribing = false;
   EncryptedEnvelope? _lastSentEnvelope;
 
   @override
   bool get isDemoMode => false;
+
+  @override
+  bool get isRealtimeConnected => _realtimeConnected;
 
   @override
   String get currentUserId => client.auth.currentUser?.id ?? '';
@@ -448,6 +563,9 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
 
   @override
   Stream<void> get liveLocationPingStream => _pingCtrl.stream;
+
+  @override
+  Stream<bool> get realtimeConnectionStream => _connCtrl.stream;
 
   @override
   Future<void> initialize() async {
@@ -615,11 +733,14 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
         },
       )
       ..subscribe((status, error) {
-        if (!subscribed.isCompleted &&
-            (status == RealtimeSubscribeStatus.subscribed ||
-                status == RealtimeSubscribeStatus.channelError ||
-                status == RealtimeSubscribeStatus.timedOut)) {
-          subscribed.complete();
+        if (status == RealtimeSubscribeStatus.subscribed) {
+          _setRealtimeConnected(true);
+          if (!subscribed.isCompleted) subscribed.complete();
+        } else if (status == RealtimeSubscribeStatus.channelError ||
+            status == RealtimeSubscribeStatus.timedOut ||
+            status == RealtimeSubscribeStatus.closed) {
+          _setRealtimeConnected(false);
+          if (!subscribed.isCompleted) subscribed.complete();
         }
       });
 
@@ -627,6 +748,31 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
       const Duration(seconds: 5),
       onTimeout: () {},
     );
+  }
+
+  void _setRealtimeConnected(bool connected) {
+    if (_realtimeConnected == connected) return;
+    _realtimeConnected = connected;
+    if (!_connCtrl.isClosed) {
+      _connCtrl.add(connected);
+    }
+  }
+
+  @override
+  Future<bool> ensureRealtimeConnected() async {
+    if (_coupleId.isEmpty || _coupleKey == null) return false;
+    if (_realtimeConnected && _channel != null) return true;
+    if (_resubscribing) return _realtimeConnected;
+    _resubscribing = true;
+    try {
+      await _subscribeRealtime();
+      return _realtimeConnected;
+    } catch (_) {
+      _setRealtimeConnected(false);
+      return false;
+    } finally {
+      _resubscribing = false;
+    }
   }
 
   Future<void> _completePendingPairing(Map<String, dynamic> updated) async {
@@ -989,12 +1135,12 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
   }
 
   @override
-  Future<void> publishEvent({
+  Future<PreparedEncryptedEvent?> encryptEventForOutbox({
     required String category,
     required Map<String, dynamic> payload,
   }) async {
     final key = _coupleKey;
-    if (key == null || _coupleId.isEmpty) return;
+    if (key == null || _coupleId.isEmpty) return null;
 
     // Map `profile_sync` into allowed DB category `location_live` with
     // `profile_only: true` inside the encrypted payload so Postgres's category
@@ -1012,6 +1158,19 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
       aad: aad,
     );
     _lastSentEnvelope = envelope;
+    return PreparedEncryptedEvent(
+      wireCategory: wireCategory,
+      envelope: envelope,
+    );
+  }
+
+  @override
+  Future<void> uploadEncryptedEvent({
+    required String wireCategory,
+    required EncryptedEnvelope envelope,
+  }) async {
+    if (_coupleId.isEmpty) return;
+    _lastSentEnvelope = envelope;
 
     await client.from('encrypted_events').insert({
       'couple_id': _coupleId,
@@ -1025,12 +1184,28 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
   }
 
   @override
-  Future<void> publishDailySnapshot({
+  Future<void> publishEvent({
+    required String category,
+    required Map<String, dynamic> payload,
+  }) async {
+    final prepared = await encryptEventForOutbox(
+      category: category,
+      payload: payload,
+    );
+    if (prepared == null) return;
+    await uploadEncryptedEvent(
+      wireCategory: prepared.wireCategory,
+      envelope: prepared.envelope,
+    );
+  }
+
+  @override
+  Future<EncryptedEnvelope?> encryptDailySnapshotForOutbox({
     required String dayKey,
     required Map<String, dynamic> reportJson,
   }) async {
     final key = _coupleKey;
-    if (key == null || _coupleId.isEmpty) return;
+    if (key == null || _coupleId.isEmpty) return null;
 
     final aad = utf8.encode('$_coupleId:snapshot:$dayKey');
     final envelope = await _e2ee.encryptJson(
@@ -1038,6 +1213,16 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
       secretKey: key,
       aad: aad,
     );
+    _lastSentEnvelope = envelope;
+    return envelope;
+  }
+
+  @override
+  Future<void> uploadEncryptedDailySnapshot({
+    required String dayKey,
+    required EncryptedEnvelope envelope,
+  }) async {
+    if (_coupleId.isEmpty) return;
     _lastSentEnvelope = envelope;
 
     await client.from('encrypted_daily_snapshots').upsert({
@@ -1049,6 +1234,22 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
       'mac_b64': envelope.macB64,
       'schema_ver': envelope.schemaVer,
     });
+  }
+
+  @override
+  Future<void> publishDailySnapshot({
+    required String dayKey,
+    required Map<String, dynamic> reportJson,
+  }) async {
+    final envelope = await encryptDailySnapshotForOutbox(
+      dayKey: dayKey,
+      reportJson: reportJson,
+    );
+    if (envelope == null) return;
+    await uploadEncryptedDailySnapshot(
+      dayKey: dayKey,
+      envelope: envelope,
+    );
   }
 
   @override
@@ -1078,6 +1279,7 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
     _pendingPairPollTimer?.cancel();
     await _channel?.unsubscribe();
     await _pendingCoupleChannel?.unsubscribe();
+    _setRealtimeConnected(false);
     _coupleKey = null;
     _coupleId = '';
     _partnerUserId = '';
@@ -1088,9 +1290,11 @@ class SupabaseE2eeSyncTransport implements SyncTransport {
     _pendingPairPollTimer?.cancel();
     await _channel?.unsubscribe();
     await _pendingCoupleChannel?.unsubscribe();
+    _realtimeConnected = false;
     await _eventCtrl.close();
     await _typingCtrl.close();
     await _pairingCtrl.close();
     await _pingCtrl.close();
+    await _connCtrl.close();
   }
 }

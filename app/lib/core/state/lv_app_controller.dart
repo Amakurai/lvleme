@@ -16,9 +16,11 @@ import '../models/lv_models.dart';
 import '../plugins/activity_plugin.dart';
 import '../storage/lv_local_store.dart';
 import '../storage/secure_key_store.dart';
+import '../sync/sync_outbox.dart';
 import '../sync/sync_transport.dart';
 import '../../features/auto_report/auto_report_engine.dart';
 import '../../native_bridge/telemetry_bridge.dart';
+import 'care_reminder_scheduler.dart';
 
 /// Immutable root application state shared across all core tabs & overlays.
 class LvAppState {
@@ -46,7 +48,11 @@ class LvAppState {
     this.statusBannerMessage,
     this.pendingTabIndex,
     this.pendingFocusPlace,
+    this.pendingFocusIsPartner,
     this.unreadTimelineCount = 0,
+    this.pendingOutboxCount = 0,
+    this.pendingTimelineItemIds = const {},
+    this.isRealtimeConnected = true,
   });
 
   final bool isInitialized;
@@ -93,10 +99,23 @@ class LvAppState {
   /// Optional cross-tab deep-link request (e.g. tapping a report card in Chat).
   final int? pendingTabIndex;
   final String? pendingFocusPlace;
+  final bool? pendingFocusIsPartner;
 
   /// Count of unseen incoming partner timeline events (chat, auto-report,
   /// sensitive notice, etc.) received while the user is not viewing tab 1.
   final int unreadTimelineCount;
+
+  /// Number of pre-encrypted outbound payloads currently waiting in the local
+  /// zero-trust outbox queue for network recovery.
+  final int pendingOutboxCount;
+
+  /// IDs of local [TimelineItem] entries currently queued in the offline
+  /// encrypted outbox (used to display subtle delivery badges & protect from
+  /// overwrite during history refresh).
+  final Set<String> pendingTimelineItemIds;
+
+  /// Whether the active sync transport's realtime link is currently healthy.
+  final bool isRealtimeConnected;
 
   /// Backward-compatible alias returning partner's daily reports.
   Map<String, DailyPhoneReport> get dailyReports => partnerDailyReports;
@@ -360,6 +379,9 @@ class LvAppState {
       CoordConverter.haversineMeters(myState.point, partnerState.point);
 
   String get formattedDistance {
+    if (session.isSoloMode) {
+      return '个人守护中';
+    }
     if (!session.isDemoMode &&
         (!hasReceivedPartnerLocation || !hasMyRealLocation)) {
       return '等待同步';
@@ -429,8 +451,12 @@ class LvAppState {
     bool clearBanner = false,
     int? pendingTabIndex,
     String? pendingFocusPlace,
+    bool? pendingFocusIsPartner,
     bool clearPendingNavigation = false,
     int? unreadTimelineCount,
+    int? pendingOutboxCount,
+    Set<String>? pendingTimelineItemIds,
+    bool? isRealtimeConnected,
   }) {
     return LvAppState(
       isInitialized: isInitialized ?? this.isInitialized,
@@ -471,7 +497,14 @@ class LvAppState {
       pendingFocusPlace: clearPendingNavigation
           ? null
           : (pendingFocusPlace ?? this.pendingFocusPlace),
+      pendingFocusIsPartner: clearPendingNavigation
+          ? null
+          : (pendingFocusIsPartner ?? this.pendingFocusIsPartner),
       unreadTimelineCount: unreadTimelineCount ?? this.unreadTimelineCount,
+      pendingOutboxCount: pendingOutboxCount ?? this.pendingOutboxCount,
+      pendingTimelineItemIds:
+          pendingTimelineItemIds ?? this.pendingTimelineItemIds,
+      isRealtimeConnected: isRealtimeConnected ?? this.isRealtimeConnected,
     );
   }
 }
@@ -490,6 +523,10 @@ final stayClustererProvider = Provider<StayClusterer>(
   (ref) => const StayClusterer(),
 );
 
+/// Optional [SyncTransport] override used in unit/integration tests to simulate
+/// flaky networks, offline outbox retries, and Realtime reconnects.
+final syncTransportOverrideProvider = Provider<SyncTransport?>((ref) => null);
+
 final lvAppProvider =
     NotifierProvider<LvAppController, LvAppState>(LvAppController.new);
 
@@ -504,15 +541,28 @@ class LvAppController extends Notifier<LvAppState> {
   static const int maxVoiceAudioBytes = 150 * 1024;
 
   final Uuid _uuid = const Uuid();
+  final EncryptedSyncOutbox _outbox = EncryptedSyncOutbox();
+  final CareReminderScheduler _careScheduler = const CareReminderScheduler();
   SyncTransport? _transport;
+  SupabaseClient? _customSupabaseClient;
+  String? _activeSupabaseUrl;
+  String? _activeSupabaseKey;
   StreamSubscription<DecryptedIncomingEvent>? _eventSub;
   StreamSubscription<bool>? _typingSub;
   StreamSubscription<CoupleSession>? _pairingSub;
   StreamSubscription<void>? _pingSub;
+  StreamSubscription<bool>? _connSub;
   StreamSubscription<Map<String, dynamic>>? _nativeSub;
   Timer? _inactivityCheckTimer;
+  Timer? _careReminderTimer;
+  Timer? _outboxRetryTimer;
   AutoReportEngine? _reportEngine;
   Future<void>? _bootstrapFuture;
+
+  Future<int>? _activeFlushFuture;
+  int _outboxRetryStep = 0;
+  DateTime? _lastCloudSyncAt;
+  NetworkKind? _lastObservedNativeNetwork;
 
   GeoPoint? _lastGeocodedPoint;
   DateTime? _lastSnapshotUploadedAt;
@@ -556,12 +606,16 @@ class LvAppController extends Notifier<LvAppState> {
   LvAppState build() {
     ref.onDispose(() {
       _inactivityCheckTimer?.cancel();
+      _careReminderTimer?.cancel();
+      _outboxRetryTimer?.cancel();
       _eventSub?.cancel();
       _typingSub?.cancel();
       _pairingSub?.cancel();
       _pingSub?.cancel();
+      _connSub?.cancel();
       _nativeSub?.cancel();
       _transport?.dispose();
+      _customSupabaseClient?.dispose();
     });
 
     final now = DateTime.now();
@@ -592,9 +646,13 @@ class LvAppController extends Notifier<LvAppState> {
     final savedLocalReports = await localStore.loadDailyReports();
     final wizardDismissed = await localStore.isPermissionWizardDismissed();
     final savedMapEngine = await localStore.loadMapEngine();
+    final savedPowerMode = await localStore.loadLocationPowerMode();
     final savedMoodId = await localStore.loadMyMoodId();
     final savedAnniversaryDate = await localStore.loadAnniversaryDate();
     final savedCareReminders = await localStore.loadCareReminders();
+    final savedPreferredMode = await localStore.loadPreferredMode();
+    final savedOutboxItems = await localStore.loadEncryptedOutbox();
+    _outbox.replaceAll(savedOutboxItems);
 
     final now = DateTime.now();
     final todayKey = _dayKey(now);
@@ -606,40 +664,71 @@ class LvAppController extends Notifier<LvAppState> {
       await keyStore.saveIdentityKey(identity);
     }
 
-    SyncTransport transport;
-    if (config.hasSupabaseConfig) {
+    await _transport?.dispose();
+    _transport = null;
+
+    SyncTransport? transport;
+    String? bootstrapBanner;
+    final injectedTransport = ref.read(syncTransportOverrideProvider);
+    if (injectedTransport != null) {
+      await injectedTransport.initialize();
+      transport = injectedTransport;
+    } else if (config.hasSupabaseConfig) {
       try {
-        try {
-          Supabase.instance.client;
-        } catch (_) {
-          await Supabase.initialize(
-            url: config.supabaseUrl,
-            publishableKey: config.supabaseAnonKey,
-          );
-        }
-        transport = SupabaseE2eeSyncTransport(
-          client: Supabase.instance.client,
+        final client = await _resolveSupabaseClient(config);
+        final cloudTransport = SupabaseE2eeSyncTransport(
+          client: client,
           localIdentity: identity,
           e2ee: e2ee,
         );
-        await transport.initialize();
+        await cloudTransport.initialize();
+        transport = cloudTransport;
       } catch (_) {
-        transport = DemoE2eeSyncTransport(e2ee: e2ee);
-        await transport.initialize();
+        bootstrapBanner = '暂时无法连接云端节点，已切换为本地模式（可在设置中重新连接）';
+      }
+    }
+
+    final isCloudConnected = transport != null && !transport.isDemoMode;
+    final isPairedCloud =
+        isCloudConnected && transport.currentCoupleId.isNotEmpty;
+    final bool useSoloMode;
+    final bool useDemoMode;
+
+    if (isPairedCloud) {
+      useSoloMode = false;
+      useDemoMode = false;
+    } else if (isCloudConnected) {
+      if (savedPreferredMode == 'solo') {
+        useSoloMode = true;
+        useDemoMode = false;
+      } else {
+        useSoloMode = false;
+        useDemoMode = false;
       }
     } else {
-      transport = DemoE2eeSyncTransport(e2ee: e2ee);
-      await transport.initialize();
+      // No cloud backend connected (or offline fallback):
+      // Honor explicit Solo preference; default first-run to Demo showcase.
+      if (savedPreferredMode == 'solo') {
+        useSoloMode = true;
+        useDemoMode = false;
+      } else {
+        useSoloMode = false;
+        useDemoMode = true;
+        final demo = DemoE2eeSyncTransport(e2ee: e2ee);
+        await demo.initialize();
+        transport = demo;
+      }
     }
 
     _transport = transport;
-    final isPairedCloud =
-        !transport.isDemoMode && transport.currentCoupleId.isNotEmpty;
+    final resolvedUserId = (transport?.currentUserId.isNotEmpty ?? false)
+        ? transport!.currentUserId
+        : 'me_local';
 
     // Build cleanly separated base state: rich showcase ONLY in Demo Mode,
-    // zero fake Chengdu data bleed in live Supabase cloud mode.
+    // zero fake Chengdu data bleed in Solo Mode or live Supabase cloud mode.
     LvAppState nextState;
-    if (transport.isDemoMode) {
+    if (useDemoMode) {
       nextState = _buildInitialShowcaseState(now, todayKey);
       if (savedProfile != null) {
         nextState = nextState.copyWith(
@@ -689,58 +778,126 @@ class LvAppController extends Notifier<LvAppState> {
         ),
       );
     } else {
+      final savedSoloTimeline = useSoloMode
+          ? await localStore.loadSoloTimeline(currentUserId: resolvedUserId)
+          : const <TimelineItem>[];
+      final cachedPartner = (isPairedCloud && transport != null)
+          ? await localStore.loadCachedPartnerProfile(
+              transport.currentCoupleId,
+            )
+          : null;
       nextState = _buildCleanCloudState(
         now,
         todayKey,
         config,
         savedProfile: savedProfile,
+        cachedPartnerProfile: cachedPartner,
         savedGeofences: savedGeofences,
         savedLocalReports: savedLocalReports,
+        savedSoloTimeline: savedSoloTimeline,
         savedMoodId: savedMoodId,
         savedAnniversaryDate: savedAnniversaryDate,
         savedCareReminders: savedCareReminders,
+        isSoloMode: useSoloMode,
       );
     }
 
     final resolvedEngine = savedMapEngine ?? MapEngineType.amap;
+    final activeCoupleId = transport?.currentCoupleId ?? '';
+    final pendingItems = activeCoupleId.isNotEmpty
+        ? _outbox.pendingForCouple(activeCoupleId)
+        : const <PendingEncryptedUpload>[];
+    final pendingIds = activeCoupleId.isNotEmpty
+        ? _outbox.pendingTimelineIdsForCouple(activeCoupleId)
+        : const <String>{};
+
     state = nextState.copyWith(
       isInitialized: true,
       config: config,
       permissionWizardDismissed: wizardDismissed,
+      statusBannerMessage: bootstrapBanner,
+      pendingOutboxCount: pendingItems.length,
+      pendingTimelineItemIds: pendingIds,
+      isRealtimeConnected: transport?.isRealtimeConnected ?? true,
+      myState: nextState.myState.copyWith(userId: resolvedUserId),
       session: nextState.session.copyWith(
-        coupleId: transport.currentCoupleId,
-        myUserId: transport.currentUserId,
-        partnerUserId: transport.partnerUserId.isNotEmpty
-            ? transport.partnerUserId
+        coupleId: activeCoupleId,
+        myUserId: resolvedUserId,
+        partnerUserId: (transport?.partnerUserId.isNotEmpty ?? false)
+            ? transport!.partnerUserId
             : nextState.session.partnerUserId,
-        safetyFingerprint: transport.safetyFingerprint.isNotEmpty
-            ? transport.safetyFingerprint
+        safetyFingerprint: (transport?.safetyFingerprint.isNotEmpty ?? false)
+            ? transport!.safetyFingerprint
             : nextState.session.safetyFingerprint,
-        isDemoMode: transport.isDemoMode,
-        status: transport.isDemoMode
+        isDemoMode: useDemoMode,
+        isSoloMode: useSoloMode,
+        status: useDemoMode
             ? PairingStatus.active
             : (isPairedCloud ? PairingStatus.active : PairingStatus.unpaired),
         mapEngine: resolvedEngine,
+        locationPowerMode: savedPowerMode,
       ),
     );
 
     _reportEngine = AutoReportEngine(
-      senderId: transport.currentUserId,
+      senderId: resolvedUserId,
       isMe: true,
       geofences: state.geofences,
+      useSelfPronoun: useSoloMode,
     );
 
-    _bindTransportStreams(transport);
+    if (transport != null) {
+      _bindTransportStreams(transport);
+    }
     _listenNativeTelemetry();
 
+    await ref.read(telemetryBridgeProvider).setLocationPowerMode(savedPowerMode);
     await refreshPermissionHealth();
+    _syncCareReminderTimer();
 
     if (isPairedCloud) {
       await _syncAfterActivePairing();
+      if (state.pendingOutboxCount > 0) {
+        await flushPendingOutbox();
+      }
       _startInactivityMonitor();
-    } else if (!transport.isDemoMode) {
+    } else if (!useDemoMode) {
       await _hydrateMyTelemetryLocally();
+      await _pushHomeWidgetUpdate();
     }
+  }
+
+  Future<SupabaseClient> _resolveSupabaseClient(AppConfig config) async {
+    final url = config.supabaseUrl.trim();
+    final anon = config.supabaseAnonKey.trim();
+
+    if (_customSupabaseClient != null &&
+        _activeSupabaseUrl == url &&
+        _activeSupabaseKey == anon) {
+      return _customSupabaseClient!;
+    }
+
+    // First initialization can safely use Supabase.instance singleton.
+    if (_activeSupabaseUrl == null && _activeSupabaseKey == null) {
+      try {
+        final existing = Supabase.instance.client;
+        _activeSupabaseUrl = url;
+        _activeSupabaseKey = anon;
+        return existing;
+      } catch (_) {
+        await Supabase.initialize(url: url, publishableKey: anon);
+        _activeSupabaseUrl = url;
+        _activeSupabaseKey = anon;
+        return Supabase.instance.client;
+      }
+    }
+
+    // URL or Key changed at runtime in Settings -> spin up a clean client.
+    await _customSupabaseClient?.dispose();
+    _customSupabaseClient = SupabaseClient(url, anon);
+    _activeSupabaseUrl = url;
+    _activeSupabaseKey = anon;
+    return _customSupabaseClient!;
   }
 
   void _bindTransportStreams(SyncTransport transport) {
@@ -754,6 +911,7 @@ class LvAppController extends Notifier<LvAppState> {
 
     _pairingSub?.cancel();
     _pairingSub = transport.pairingCompletedStream.listen((paired) async {
+      await ref.read(localStoreProvider).savePreferredMode(null);
       state = state.copyWith(
         session: state.session.copyWith(
           coupleId: paired.coupleId,
@@ -761,8 +919,16 @@ class LvAppController extends Notifier<LvAppState> {
           status: PairingStatus.active,
           safetyFingerprint: paired.safetyFingerprint,
           isDemoMode: false,
+          isSoloMode: false,
+          clearInviteCode: true,
         ),
         statusBannerMessage: '双向配对成功！安全指纹 ${paired.safetyFingerprint}',
+      );
+      _reportEngine = AutoReportEngine(
+        senderId: state.session.myUserId,
+        isMe: true,
+        geofences: state.geofences,
+        useSelfPronoun: false,
       );
       await _syncAfterActivePairing();
       await refreshPermissionHealth();
@@ -774,8 +940,9 @@ class LvAppController extends Notifier<LvAppState> {
       if (state.session.shareLocation &&
           state.session.status == PairingStatus.active) {
         final now = DateTime.now();
-        await _transport?.publishEvent(
+        await _publishEventResilient(
           category: 'location_live',
+          coalesceKey: 'location_live',
           payload: state.myState.copyWith(updatedAt: now).toJson(
                 includeAvatarImage: state.myState.hasAvatarPhoto,
                 profileOnly: !state.hasMyRealLocation && !state.session.isDemoMode,
@@ -785,6 +952,16 @@ class LvAppController extends Notifier<LvAppState> {
           _lastAvatarSyncedAt = now;
           _lastAvatarSyncedB64 = state.myState.avatarImageB64;
         }
+      }
+    });
+
+    _connSub?.cancel();
+    _connSub = transport.realtimeConnectionStream.listen((connected) {
+      final wasDisconnected = !state.isRealtimeConnected;
+      state = state.copyWith(isRealtimeConnected: connected);
+      if (connected && wasDisconnected && state.session.isPaired) {
+        unawaited(flushPendingOutbox());
+        unawaited(_syncAfterActivePairing());
       }
     });
   }
@@ -798,6 +975,305 @@ class LvAppController extends Notifier<LvAppState> {
       const Duration(minutes: 15),
       (_) => checkPartnerInactivityNow(),
     );
+  }
+
+  void _syncCareReminderTimer() {
+    _careReminderTimer?.cancel();
+    _careReminderTimer = null;
+    final care = state.session.careReminders;
+    if (!care.waterEnabled && !care.bedtimeEnabled) return;
+    _careReminderTimer = Timer.periodic(
+      const Duration(minutes: 5),
+      (_) => checkCareRemindersNow(),
+    );
+  }
+
+  /// Evaluates local hydration & bedtime care schedules and dispatches gentle
+  /// OS notifications at most once per scheduled window per day.
+  Future<List<CareReminderTrigger>> checkCareRemindersNow({
+    DateTime? now,
+  }) async {
+    final care = state.session.careReminders;
+    if (!care.waterEnabled && !care.bedtimeEnabled) return const [];
+    final current = now ?? DateTime.now();
+    final localStore = ref.read(localStoreProvider);
+    final fired = await localStore.loadFiredCareReminderKeys();
+    final pruned = _careScheduler.pruneFiredKeys(fired, current);
+
+    final triggers = _careScheduler.evaluate(
+      config: care,
+      now: current,
+      firedSlotKeys: pruned,
+      isSoloMode: state.session.isSoloMode,
+      partnerNickname: state.partnerState.nickname,
+    );
+    if (triggers.isEmpty) {
+      if (pruned.length != fired.length) {
+        await localStore.saveFiredCareReminderKeys(pruned);
+      }
+      return const [];
+    }
+
+    final bridge = ref.read(telemetryBridgeProvider);
+    final updatedFired = {...pruned};
+    for (final trigger in triggers) {
+      updatedFired.add(trigger.slotKey);
+      await bridge.showLocalNotification(
+        title: trigger.title,
+        body: trigger.body,
+      );
+    }
+    await localStore.saveFiredCareReminderKeys(updatedFired);
+    return triggers;
+  }
+
+  /// Called by [LvHomeShell] when the app returns to foreground. Refreshes OS
+  /// permission health, triggers care reminders, heals stale Realtime links,
+  /// flushes queued offline ciphertext, and catches up missed partner events.
+  Future<void> onAppResumed() async {
+    await _bootstrapFuture;
+    await refreshPermissionHealth();
+    await checkCareRemindersNow();
+
+    if (state.session.isSoloMode) {
+      await refreshMyTelemetryNow();
+      return;
+    }
+
+    if (state.session.isPaired && _transport != null) {
+      final connected = await _transport!.ensureRealtimeConnected();
+      state = state.copyWith(isRealtimeConnected: connected);
+      await flushPendingOutbox();
+
+      final now = DateTime.now();
+      final shouldSync = _lastCloudSyncAt == null ||
+          now.difference(_lastCloudSyncAt!) >= const Duration(seconds: 45);
+      if (shouldSync) {
+        await _syncAfterActivePairing();
+      }
+    }
+  }
+
+  /// Persists and applies the native background location sampling power mode
+  /// (`adaptive`, `powerSaver`, `highAccuracy`) across Android & iOS.
+  Future<void> updateLocationPowerMode(LocationPowerMode mode) async {
+    await _bootstrapFuture;
+    state = state.copyWith(
+      session: state.session.copyWith(locationPowerMode: mode),
+    );
+    await ref.read(localStoreProvider).saveLocationPowerMode(mode);
+    await ref.read(telemetryBridgeProvider).setLocationPowerMode(mode);
+  }
+
+  /// Removes a single personal diary/timeline entry in Solo mode.
+  Future<void> deleteSoloTimelineItem(String id) async {
+    if (!state.session.isSoloMode) return;
+    final next = state.timeline.where((e) => e.id != id).toList();
+    state = state.copyWith(timeline: next);
+    await ref.read(localStoreProvider).saveSoloTimeline(next);
+  }
+
+  Future<void> _syncOutboxState() async {
+    final coupleId = state.session.coupleId;
+    final pending = coupleId.isNotEmpty
+        ? _outbox.pendingForCouple(coupleId)
+        : const <PendingEncryptedUpload>[];
+    final pendingIds = coupleId.isNotEmpty
+        ? _outbox.pendingTimelineIdsForCouple(coupleId)
+        : const <String>{};
+    state = state.copyWith(
+      pendingOutboxCount: pending.length,
+      pendingTimelineItemIds: pendingIds,
+    );
+    await ref.read(localStoreProvider).saveEncryptedOutbox(_outbox.allItems);
+  }
+
+  void _scheduleOutboxRetry() {
+    _outboxRetryTimer?.cancel();
+    final coupleId = state.session.coupleId;
+    if (coupleId.isEmpty || _outbox.pendingForCouple(coupleId).isEmpty) {
+      _outboxRetryStep = 0;
+      return;
+    }
+    const delaysSec = [5, 15, 30, 60];
+    final delaySec = delaysSec[_outboxRetryStep.clamp(0, delaysSec.length - 1)];
+    if (_outboxRetryStep < delaysSec.length - 1) {
+      _outboxRetryStep += 1;
+    }
+    _outboxRetryTimer = Timer(Duration(seconds: delaySec), () {
+      unawaited(flushPendingOutbox());
+    });
+  }
+
+  /// Encrypts [payload] on-device and uploads it; if the network is offline or
+  /// transiently broken (subway/elevator/handoff), stores ONLY the ciphertext
+  /// envelope inside the persistent [EncryptedSyncOutbox] for automatic retry.
+  Future<bool> _publishEventResilient({
+    required String category,
+    required Map<String, dynamic> payload,
+    String? timelineItemId,
+    String? coalesceKey,
+  }) async {
+    final transport = _transport;
+    if (transport == null) return false;
+
+    if (transport.isDemoMode) {
+      await transport.publishEvent(category: category, payload: payload);
+      state = state.copyWith(
+        lastCiphertextPreview: transport.lastSentEnvelope,
+      );
+      return true;
+    }
+
+    final coupleId = transport.currentCoupleId;
+    if (coupleId.isEmpty) return false;
+
+    final prepared = await transport.encryptEventForOutbox(
+      category: category,
+      payload: payload,
+    );
+    if (prepared == null) return false;
+
+    state = state.copyWith(lastCiphertextPreview: prepared.envelope);
+
+    try {
+      await transport.uploadEncryptedEvent(
+        wireCategory: prepared.wireCategory,
+        envelope: prepared.envelope,
+      );
+      if (_outbox.pendingForCouple(coupleId).isNotEmpty) {
+        unawaited(flushPendingOutbox());
+      }
+      return true;
+    } catch (_) {
+      _outbox.enqueue(
+        PendingEncryptedUpload(
+          id: timelineItemId ?? _uuid.v4(),
+          coupleId: coupleId,
+          wireCategory: prepared.wireCategory,
+          envelope: prepared.envelope,
+          queuedAt: DateTime.now(),
+          timelineItemId: timelineItemId,
+          coalesceKey: coalesceKey,
+        ),
+      );
+      await _syncOutboxState();
+      _scheduleOutboxRetry();
+      return false;
+    }
+  }
+
+  /// Encrypts a daily phone/footprint snapshot on-device and uploads it,
+  /// coalescing by `(coupleId, dayKey)` inside the offline encrypted outbox on failure.
+  Future<bool> _publishDailySnapshotResilient({
+    required String dayKey,
+    required Map<String, dynamic> reportJson,
+  }) async {
+    final transport = _transport;
+    if (transport == null) return false;
+
+    if (transport.isDemoMode) {
+      await transport.publishDailySnapshot(
+        dayKey: dayKey,
+        reportJson: reportJson,
+      );
+      state = state.copyWith(
+        lastCiphertextPreview: transport.lastSentEnvelope,
+      );
+      return true;
+    }
+
+    final coupleId = transport.currentCoupleId;
+    if (coupleId.isEmpty) return false;
+
+    final envelope = await transport.encryptDailySnapshotForOutbox(
+      dayKey: dayKey,
+      reportJson: reportJson,
+    );
+    if (envelope == null) return false;
+
+    state = state.copyWith(lastCiphertextPreview: envelope);
+
+    try {
+      await transport.uploadEncryptedDailySnapshot(
+        dayKey: dayKey,
+        envelope: envelope,
+      );
+      if (_outbox.pendingForCouple(coupleId).isNotEmpty) {
+        unawaited(flushPendingOutbox());
+      }
+      return true;
+    } catch (_) {
+      _outbox.enqueue(
+        PendingEncryptedUpload(
+          id: 'snapshot:$coupleId:$dayKey',
+          coupleId: coupleId,
+          wireCategory: 'daily_snapshot',
+          envelope: envelope,
+          queuedAt: DateTime.now(),
+          isDailySnapshot: true,
+          dayKey: dayKey,
+          coalesceKey: 'snapshot:$dayKey',
+        ),
+      );
+      await _syncOutboxState();
+      _scheduleOutboxRetry();
+      return false;
+    }
+  }
+
+  /// Attempts to upload all pending encrypted outbox records for the active
+  /// couple in FIFO order. Returns the number of successfully uploaded items.
+  Future<int> flushPendingOutbox() {
+    if (_activeFlushFuture != null) return _activeFlushFuture!;
+    final future = _runFlushPendingOutbox();
+    _activeFlushFuture = future;
+    future.whenComplete(() {
+      if (identical(_activeFlushFuture, future)) {
+        _activeFlushFuture = null;
+      }
+    });
+    return future;
+  }
+
+  Future<int> _runFlushPendingOutbox() async {
+    final transport = _transport;
+    if (transport == null || transport.isDemoMode) return 0;
+    final coupleId = transport.currentCoupleId;
+    if (coupleId.isEmpty) return 0;
+
+    final pending = _outbox.pendingForCouple(coupleId);
+    if (pending.isEmpty) return 0;
+
+    _outboxRetryTimer?.cancel();
+    var flushed = 0;
+
+    for (final entry in pending) {
+      try {
+        if (entry.isDailySnapshot && entry.dayKey != null) {
+          await transport.uploadEncryptedDailySnapshot(
+            dayKey: entry.dayKey!,
+            envelope: entry.envelope,
+          );
+        } else {
+          await transport.uploadEncryptedEvent(
+            wireCategory: entry.wireCategory,
+            envelope: entry.envelope,
+          );
+        }
+        _outbox.removeById(entry.id);
+        flushed += 1;
+        _outboxRetryStep = 0;
+      } catch (_) {
+        _outbox.incrementAttempt(entry.id);
+        break;
+      }
+    }
+    await _syncOutboxState();
+    if (_outbox.pendingForCouple(coupleId).isNotEmpty) {
+      _scheduleOutboxRetry();
+    }
+    return flushed;
   }
 
   void _hydrateTodayLocalBuffers(String todayKey, DailyPhoneReport? savedToday) {
@@ -843,15 +1319,30 @@ class LvAppController extends Notifier<LvAppState> {
       _partnerLastHeartbeatAt = partner?.lastHeartbeatAt;
 
       final hasPartnerLoc = history.latestPartnerLocation != null;
+      final partnerPhotoCleared = profileSync?.avatarImageCleared == true;
+      final resolvedPartnerPhoto = partnerPhotoCleared
+          ? null
+          : (profileSync?.avatarImageB64 ??
+              history.latestPartnerLocation?.avatarImageB64 ??
+              state.partnerState.avatarImageB64);
+      final resolvedPartnerAvatarKey = profileSync?.avatarKey ??
+          history.latestPartnerLocation?.avatarKey ??
+          partner?.avatarKey ??
+          state.partnerState.avatarKey;
+      final resolvedPartnerAvatarEmoji = profileSync?.avatarEmoji ??
+          history.latestPartnerLocation?.avatarEmoji ??
+          partner?.avatarEmoji ??
+          state.partnerState.avatarEmoji;
+
       PartnerLiveState nextPartner;
       if (history.latestPartnerLocation != null) {
         nextPartner = history.latestPartnerLocation!.copyWith(
           nickname: profileSync?.nickname ??
               history.latestPartnerLocation!.nickname,
-          avatarKey: profileSync?.avatarKey ??
-              history.latestPartnerLocation!.avatarKey,
-          avatarEmoji: profileSync?.avatarEmoji ??
-              history.latestPartnerLocation!.avatarEmoji,
+          avatarKey: resolvedPartnerAvatarKey,
+          avatarEmoji: resolvedPartnerAvatarEmoji,
+          avatarImageB64: resolvedPartnerPhoto,
+          clearAvatarImage: partnerPhotoCleared,
           moodId: profileSync?.moodId ??
               history.latestPartnerLocation!.moodId ??
               state.partnerState.moodId,
@@ -864,21 +1355,27 @@ class LvAppController extends Notifier<LvAppState> {
           userId: partner?.userId ?? state.session.partnerUserId,
           nickname:
               profileSync?.nickname ?? partner?.nickname ?? state.partnerState.nickname,
-          avatarEmoji: profileSync?.avatarEmoji ??
-              partner?.avatarEmoji ??
-              state.partnerState.avatarEmoji,
-          avatarKey: profileSync?.avatarKey ??
-              partner?.avatarKey ??
-              state.partnerState.avatarKey,
-          avatarImageB64: profileSync?.avatarImageCleared == true
-              ? null
-              : (profileSync?.avatarImageB64 ?? state.partnerState.avatarImageB64),
-          clearAvatarImage: profileSync?.avatarImageCleared == true,
+          avatarEmoji: resolvedPartnerAvatarEmoji,
+          avatarKey: resolvedPartnerAvatarKey,
+          avatarImageB64: resolvedPartnerPhoto,
+          clearAvatarImage: partnerPhotoCleared,
           moodId: profileSync?.moodId ?? state.partnerState.moodId,
           deviceModel: profileSync?.deviceModel ??
               partner?.deviceModel ??
               state.partnerState.deviceModel,
         );
+      }
+
+      if (state.session.coupleId.isNotEmpty) {
+        await ref.read(localStoreProvider).saveCachedPartnerProfile(
+              state.session.coupleId,
+              LocalUserProfile(
+                nickname: nextPartner.nickname,
+                avatarKey: nextPartner.avatarKey,
+                avatarEmoji: nextPartner.avatarEmoji,
+                avatarImageB64: nextPartner.avatarImageB64,
+              ),
+            );
       }
 
       // Merge cloud + local daily reports for ME (last 7 days) so local today
@@ -925,13 +1422,30 @@ class LvAppController extends Notifier<LvAppState> {
             .saveAnniversaryDate(profileSync!.anniversaryDate);
       }
 
+      // Preserve any locally queued (pending outbox) timeline items not yet on server
+      final pendingIds = state.session.coupleId.isNotEmpty
+          ? _outbox.pendingTimelineIdsForCouple(state.session.coupleId)
+          : const <String>{};
+      final mergedTimeline = List<TimelineItem>.from(history.timeline);
+      final syncedIds = mergedTimeline.map((e) => e.id).toSet();
+      if (pendingIds.isNotEmpty) {
+        for (final localItem in state.timeline) {
+          if (pendingIds.contains(localItem.id) &&
+              syncedIds.add(localItem.id)) {
+            mergedTimeline.add(localItem);
+          }
+        }
+        mergedTimeline.sort((a, b) => a.timestamp.compareTo(b.timestamp));
+      }
+      _lastCloudSyncAt = DateTime.now();
+
       state = state.copyWith(
         session: state.session.copyWith(
           partnerNickname: nextPartner.nickname,
           anniversaryDate: resolvedAnniversary,
         ),
         partnerState: nextPartner,
-        timeline: history.timeline,
+        timeline: mergedTimeline,
         partnerDailyReports: partnerReports,
         myDailyReports: mergedMyReports,
         hasReceivedPartnerLocation: hasPartnerLoc,
@@ -977,7 +1491,9 @@ class LvAppController extends Notifier<LvAppState> {
         : (avatarEmoji != null
             ? inferAvatarKeyFromEmoji(avatarEmoji)
             : state.myState.avatarKey);
-    final resolvedEmoji = avatarEmoji ?? emojiForAvatarKey(resolvedKey);
+    final resolvedEmoji = avatarKey != null
+        ? emojiForAvatarKey(resolvedKey)
+        : (avatarEmoji ?? emojiForAvatarKey(resolvedKey));
 
     final snap = await ref.read(telemetryBridgeProvider).fetchDeviceTelemetry();
     final updatedMe = state.myState.copyWith(
@@ -987,6 +1503,7 @@ class LvAppController extends Notifier<LvAppState> {
       avatarImageB64: avatarImageB64,
       clearAvatarImage: clearAvatarImage,
       deviceModel: snap?.deviceModel,
+      updatedAt: DateTime.now(),
     );
 
     state = state.copyWith(
@@ -1013,6 +1530,7 @@ class LvAppController extends Notifier<LvAppState> {
     if (state.session.status == PairingStatus.active) {
       await _publishEncryptedProfileSync(avatarImageCleared: clearAvatarImage);
     }
+    await _pushHomeWidgetUpdate();
   }
 
   /// Saves a compressed JPEG photo avatar (<= 45KB) locally and syncs it
@@ -1045,6 +1563,7 @@ class LvAppController extends Notifier<LvAppState> {
     if (state.session.status == PairingStatus.active) {
       await _publishEncryptedProfileSync();
     }
+    await _pushHomeWidgetUpdate();
   }
 
   /// Removes the custom photo avatar and falls back to the illustrated avatar key.
@@ -1067,6 +1586,7 @@ class LvAppController extends Notifier<LvAppState> {
     if (state.session.status == PairingStatus.active) {
       await _publishEncryptedProfileSync(avatarImageCleared: true);
     }
+    await _pushHomeWidgetUpdate();
   }
 
   Future<void> _publishEncryptedProfileSync({
@@ -1084,15 +1604,13 @@ class LvAppController extends Notifier<LvAppState> {
       payload['anniversary_date'] =
           state.session.anniversaryDate!.toIso8601String();
     }
-    await transport.publishEvent(
+    await _publishEventResilient(
       category: 'profile_sync',
+      coalesceKey: 'profile_sync',
       payload: payload,
     );
     _lastAvatarSyncedAt = now;
     _lastAvatarSyncedB64 = avatarImageCleared ? null : state.myState.avatarImageB64;
-    state = state.copyWith(
-      lastCiphertextPreview: transport.lastSentEnvelope,
-    );
   }
 
   /// Updates my live mood badge (`happy`, `missing`, `working`, `slacking`,
@@ -1118,22 +1636,25 @@ class LvAppController extends Notifier<LvAppState> {
 
     if (state.session.status == PairingStatus.active) {
       await _publishEncryptedProfileSync();
-      if (emitTimelineNote && previousMood != normalized) {
-        final label = kMoodLabels[normalized] ?? normalized;
-        await _appendAndPublishTimeline(
-          TimelineItem(
-            id: _uuid.v4(),
-            senderId: state.session.myUserId,
-            isMe: true,
-            kind: TimelineKind.autoReport,
-            text: '我更新了此刻心情：$label',
-            subLabel: '实时心情状态',
-            metadata: {'mood_id': normalized},
-            linkedTabIndex: 0,
-            timestamp: now,
-          ),
-        );
-      }
+    }
+    if ((state.session.status == PairingStatus.active ||
+            state.session.isSoloMode) &&
+        emitTimelineNote &&
+        previousMood != normalized) {
+      final label = kMoodLabels[normalized] ?? normalized;
+      await _appendAndPublishTimeline(
+        TimelineItem(
+          id: _uuid.v4(),
+          senderId: state.session.myUserId,
+          isMe: true,
+          kind: TimelineKind.autoReport,
+          text: '我更新了此刻心情：$label',
+          subLabel: '实时心情状态',
+          metadata: {'mood_id': normalized},
+          linkedTabIndex: 0,
+          timestamp: now,
+        ),
+      );
     }
   }
 
@@ -1158,12 +1679,153 @@ class LvAppController extends Notifier<LvAppState> {
       session: state.session.copyWith(careReminders: config),
     );
     await ref.read(localStoreProvider).saveCareReminders(config);
+    _syncCareReminderTimer();
+    if (config.waterEnabled || config.bedtimeEnabled) {
+      unawaited(checkCareRemindersNow());
+    }
+  }
+
+  /// Enters real Single-User (Solo) mode so a user can use the app directly
+  /// with their own real GPS, footprints, phone report, geofences, avatar, and
+  /// personal timeline without fake showcase data — and pair with a partner
+  /// anytime later.
+  Future<void> enterSoloMode() async {
+    await _bootstrapFuture;
+    _inactivityCheckTimer?.cancel();
+    _hasSyncedCloudTimeline = false;
+
+    final localStore = ref.read(localStoreProvider);
+    await localStore.savePreferredMode('solo');
+
+    // Keep live Supabase transport alive if already connected so pairing later
+    // works instantly; dispose Demo loopback transport so fake partner replies
+    // never fire in real Solo mode.
+    if (_transport is DemoE2eeSyncTransport) {
+      await _eventSub?.cancel();
+      await _typingSub?.cancel();
+      await _pairingSub?.cancel();
+      await _pingSub?.cancel();
+      await _connSub?.cancel();
+      _eventSub = null;
+      _typingSub = null;
+      _pairingSub = null;
+      _pingSub = null;
+      _connSub = null;
+      await _transport?.dispose();
+      _transport = null;
+    }
+
+    final now = DateTime.now();
+    final todayKey = _dayKey(now);
+    final savedProfile = await localStore.loadUserProfile() ??
+        LocalUserProfile(
+          nickname: state.myState.nickname,
+          avatarKey: state.myState.avatarKey,
+          avatarEmoji: state.myState.avatarEmoji,
+          avatarImageB64: state.myState.avatarImageB64,
+        );
+    final savedGeofences = await localStore.loadGeofences();
+    final savedLocalReports = await localStore.loadDailyReports();
+    final savedMoodId = await localStore.loadMyMoodId();
+    final savedAnniversary = await localStore.loadAnniversaryDate();
+    final savedCareReminders = await localStore.loadCareReminders();
+    final resolvedUserId = (_transport?.currentUserId.isNotEmpty ?? false)
+        ? _transport!.currentUserId
+        : 'me_local';
+    final savedSoloTimeline = await localStore.loadSoloTimeline(
+      currentUserId: resolvedUserId,
+    );
+
+    _hydrateTodayLocalBuffers(todayKey, savedLocalReports[todayKey]);
+
+    final clean = _buildCleanCloudState(
+      now,
+      todayKey,
+      state.config,
+      savedProfile: savedProfile,
+      savedGeofences: savedGeofences,
+      savedLocalReports: savedLocalReports,
+      savedSoloTimeline: savedSoloTimeline,
+      savedMoodId: savedMoodId,
+      savedAnniversaryDate: savedAnniversary,
+      savedCareReminders: savedCareReminders,
+      isSoloMode: true,
+    );
+
+    state = clean.copyWith(
+      isInitialized: true,
+      permissionHealth: state.permissionHealth,
+      permissionWizardDismissed: state.permissionWizardDismissed,
+      needsPermissionWizard: false,
+      backgroundGuardRunning: state.backgroundGuardRunning,
+      myState: clean.myState.copyWith(userId: resolvedUserId),
+      session: clean.session.copyWith(
+        coupleId: '',
+        myUserId: resolvedUserId,
+        partnerUserId: '',
+        safetyFingerprint: '------',
+        isDemoMode: false,
+        isSoloMode: true,
+        status: PairingStatus.unpaired,
+        mapEngine: state.session.mapEngine,
+        locationPowerMode: state.session.locationPowerMode,
+      ),
+    );
+
+    _reportEngine = AutoReportEngine(
+      senderId: resolvedUserId,
+      isMe: true,
+      geofences: state.geofences,
+      useSelfPronoun: true,
+    );
+
+    await _hydrateMyTelemetryLocally();
+    await refreshPermissionHealth();
+    await _pushHomeWidgetUpdate();
+  }
+
+  /// Refreshes my own local native device telemetry (GPS, battery, network,
+  /// unlock count, screen time & app usage) immediately — works in Solo,
+  /// Paired, and Demo modes alike.
+  Future<bool> refreshMyTelemetryNow() async {
+    await _bootstrapFuture;
+    final snap = await ref.read(telemetryBridgeProvider).fetchDeviceTelemetry();
+    if (snap == null) {
+      await refreshPermissionHealth();
+      return false;
+    }
+    await _applyMyNativeSnapshot(
+      snap,
+      uploadToCloud: state.session.isPaired,
+    );
+    await refreshPermissionHealth();
+    return snap.lat != null && snap.lng != null;
+  }
+
+  /// Clears locally accumulated Solo daily reports & personal timeline entries
+  /// while keeping the user's profile, avatar, and custom geofences intact.
+  Future<void> clearLocalSoloData() async {
+    await _bootstrapFuture;
+    final localStore = ref.read(localStoreProvider);
+    await localStore.clearDailyData();
+    await localStore.clearSoloTimeline();
+    final todayKey = _dayKey(DateTime.now());
+    _hydrateTodayLocalBuffers(todayKey, null);
+    state = state.copyWith(
+      timeline: const [],
+      myDailyReports: const {},
+      selectedDayKey: todayKey,
+      unreadTimelineCount: 0,
+      statusBannerMessage: '已清空本地单人足迹、手机报告与个人记录',
+    );
   }
 
   Future<void> enterLocalDemoMode() async {
     _inactivityCheckTimer?.cancel();
     _hasSyncedCloudTimeline = false;
     final e2ee = ref.read(e2eeServiceProvider);
+    final localStore = ref.read(localStoreProvider);
+    await localStore.savePreferredMode('demo');
     await _transport?.dispose();
     final demo = DemoE2eeSyncTransport(e2ee: e2ee);
     await demo.initialize();
@@ -1172,8 +1834,8 @@ class LvAppController extends Notifier<LvAppState> {
     final now = DateTime.now();
     final todayKey = _dayKey(now);
     final showcase = _buildInitialShowcaseState(now, todayKey);
-    final localStore = ref.read(localStoreProvider);
     final savedProfile = await localStore.loadUserProfile();
+    final savedGeofences = await localStore.loadGeofences();
     final savedMoodId = await localStore.loadMyMoodId();
     final savedAnniversary = await localStore.loadAnniversaryDate();
     final savedCareReminders = await localStore.loadCareReminders();
@@ -1194,6 +1856,7 @@ class LvAppController extends Notifier<LvAppState> {
     state = showcase.copyWith(
       isInitialized: true,
       config: state.config,
+      geofences: savedGeofences ?? showcase.geofences,
       permissionHealth: state.permissionHealth,
       permissionWizardDismissed: state.permissionWizardDismissed,
       needsPermissionWizard: false,
@@ -1205,8 +1868,10 @@ class LvAppController extends Notifier<LvAppState> {
         myNickname: savedProfile?.nickname ?? showcase.session.myNickname,
         safetyFingerprint: demo.safetyFingerprint,
         isDemoMode: true,
+        isSoloMode: false,
         status: PairingStatus.active,
         mapEngine: state.session.mapEngine,
+        locationPowerMode: state.session.locationPowerMode,
         anniversaryDate: savedAnniversary ?? showcase.session.anniversaryDate,
         careReminders: savedCareReminders,
       ),
@@ -1423,28 +2088,25 @@ class LvAppController extends Notifier<LvAppState> {
     if (state.session.shareLocation &&
         (hasRealCoords || state.hasMyRealLocation || state.session.isDemoMode)) {
       final includeAvatar = _shouldIncludeAvatarInLiveLocation(updatedMe, now);
-      await transport.publishEvent(
+      await _publishEventResilient(
         category: 'location_live',
+        coalesceKey: 'location_live',
         payload: updatedMe.toJson(includeAvatarImage: includeAvatar),
       );
       if (includeAvatar) {
         _lastAvatarSyncedAt = now;
         _lastAvatarSyncedB64 = updatedMe.avatarImageB64;
       }
-      state = state.copyWith(
-        lastCiphertextPreview: transport.lastSentEnvelope,
-      );
     }
 
     if (state.session.sharePhoneReport) {
-      await transport.publishDailySnapshot(
+      final uploaded = await _publishDailySnapshotResilient(
         dayKey: dayKey,
         reportJson: myDaily.toJson(),
       );
-      _lastSnapshotUploadedAt = now;
-      state = state.copyWith(
-        lastCiphertextPreview: transport.lastSentEnvelope,
-      );
+      if (uploaded) {
+        _lastSnapshotUploadedAt = now;
+      }
     }
   }
 
@@ -1534,8 +2196,10 @@ class LvAppController extends Notifier<LvAppState> {
         return;
       }
 
-      if (!state.session.shareLocation ||
-          state.session.status != PairingStatus.active) {
+      final canRecordLocally = state.session.isSoloMode ||
+          (state.session.shareLocation &&
+              state.session.status == PairingStatus.active);
+      if (!canRecordLocally) {
         return;
       }
 
@@ -1667,26 +2331,48 @@ class LvAppController extends Notifier<LvAppState> {
 
       await _pushHomeWidgetUpdate();
 
-      if (hasCoords || state.hasMyRealLocation || state.session.isDemoMode) {
-        final includeAvatar = _shouldIncludeAvatarInLiveLocation(updatedMe, now);
-        await _transport?.publishEvent(
-          category: 'location_live',
-          payload: updatedMe.toJson(includeAvatarImage: includeAvatar),
-        );
-        if (includeAvatar) {
-          _lastAvatarSyncedAt = now;
-          _lastAvatarSyncedB64 = updatedMe.avatarImageB64;
+      final prevNet = _lastObservedNativeNetwork;
+      _lastObservedNativeNetwork = netKind;
+      final recoveredOrSwitchedOnline = netKind != NetworkKind.offline &&
+          prevNet != null &&
+          prevNet != netKind;
+
+      if (!state.session.isSoloMode &&
+          state.session.status == PairingStatus.active) {
+        if (recoveredOrSwitchedOnline && _transport != null) {
+          final connected = await _transport!.ensureRealtimeConnected();
+          state = state.copyWith(isRealtimeConnected: connected);
+          if (state.pendingOutboxCount > 0) {
+            await flushPendingOutbox();
+          }
+          if (prevNet == NetworkKind.offline) {
+            unawaited(_syncAfterActivePairing());
+          }
+        }
+
+        if (hasCoords || state.hasMyRealLocation || state.session.isDemoMode) {
+          final includeAvatar =
+              _shouldIncludeAvatarInLiveLocation(updatedMe, now);
+          await _publishEventResilient(
+            category: 'location_live',
+            coalesceKey: 'location_live',
+            payload: updatedMe.toJson(includeAvatarImage: includeAvatar),
+          );
+          if (includeAvatar) {
+            _lastAvatarSyncedAt = now;
+            _lastAvatarSyncedB64 = updatedMe.avatarImageB64;
+          }
+        }
+
+        // Periodically upload compact daily encrypted snapshot every 10 minutes
+        if (_lastSnapshotUploadedAt == null ||
+            now.difference(_lastSnapshotUploadedAt!) >=
+                const Duration(minutes: 10)) {
+          await publishCurrentDeviceStateNow();
         }
       }
 
-      // Periodically upload compact daily encrypted snapshot every 10 minutes
-      if (_lastSnapshotUploadedAt == null ||
-          now.difference(_lastSnapshotUploadedAt!) >=
-              const Duration(minutes: 10)) {
-        await publishCurrentDeviceStateNow();
-      }
-
-      if (state.session.shareAutoReport) {
+      if (state.session.isSoloMode || state.session.shareAutoReport) {
         final generated = _reportEngine?.processSample(
               TelemetrySample(
                 timestamp: now,
@@ -1766,6 +2452,19 @@ class LvAppController extends Notifier<LvAppState> {
             partnerState: updatedPartner,
             lastCiphertextPreview: event.rawEnvelope,
           );
+          if (state.session.isPaired && state.session.coupleId.isNotEmpty) {
+            unawaited(
+              ref.read(localStoreProvider).saveCachedPartnerProfile(
+                    state.session.coupleId,
+                    LocalUserProfile(
+                      nickname: updatedPartner.nickname,
+                      avatarKey: updatedPartner.avatarKey,
+                      avatarEmoji: updatedPartner.avatarEmoji,
+                      avatarImageB64: updatedPartner.avatarImageB64,
+                    ),
+                  ),
+            );
+          }
         } else {
           var live = PartnerLiveState.fromJson(event.payload);
           if (avatarCleared) {
@@ -1789,6 +2488,19 @@ class LvAppController extends Notifier<LvAppState> {
             hasReceivedPartnerLocation: true,
             lastCiphertextPreview: event.rawEnvelope,
           );
+          if (state.session.isPaired && state.session.coupleId.isNotEmpty) {
+            unawaited(
+              ref.read(localStoreProvider).saveCachedPartnerProfile(
+                    state.session.coupleId,
+                    LocalUserProfile(
+                      nickname: live.nickname,
+                      avatarKey: live.avatarKey,
+                      avatarEmoji: live.avatarEmoji,
+                      avatarImageB64: live.avatarImageB64,
+                    ),
+                  ),
+            );
+          }
         }
         unawaited(_pushHomeWidgetUpdate());
         break;
@@ -1863,6 +2575,22 @@ class LvAppController extends Notifier<LvAppState> {
   }
 
   Future<void> _pushHomeWidgetUpdate() async {
+    if (state.session.isSoloMode) {
+      final me = state.myState;
+      final hh = me.updatedAt.hour.toString().padLeft(2, '0');
+      final mm = me.updatedAt.minute.toString().padLeft(2, '0');
+      await ref.read(telemetryBridgeProvider).updateHomeWidget(
+            partnerName: '${me.nickname} · 个人守护',
+            distanceText: '个人守护模式',
+            placeName: me.placeName,
+            batteryPct: me.batteryPct,
+            isCharging: me.isCharging,
+            statusText: '${me.motionMode.label} · ${me.networkDisplay}',
+            updatedTime: '$hh:$mm',
+          );
+      return;
+    }
+
     final partner = state.partnerState;
     final hh = partner.updatedAt.hour.toString().padLeft(2, '0');
     final mm = partner.updatedAt.minute.toString().padLeft(2, '0');
@@ -1888,7 +2616,14 @@ class LvAppController extends Notifier<LvAppState> {
   }
 
   Future<void> _appendAndPublishTimeline(TimelineItem item) async {
-    state = state.copyWith(timeline: [...state.timeline, item]);
+    final nextTimeline = [...state.timeline, item];
+    state = state.copyWith(timeline: nextTimeline);
+
+    if (state.session.isSoloMode) {
+      await ref.read(localStoreProvider).saveSoloTimeline(nextTimeline);
+      return;
+    }
+
     final category = switch (item.kind) {
       TimelineKind.chat => 'chat',
       TimelineKind.autoReport => 'auto_report',
@@ -1897,9 +2632,10 @@ class LvAppController extends Notifier<LvAppState> {
             ? 'sensitive'
             : 'auto_report',
     };
-    await _transport?.publishEvent(category: category, payload: item.toJson());
-    state = state.copyWith(
-      lastCiphertextPreview: _transport?.lastSentEnvelope,
+    await _publishEventResilient(
+      category: category,
+      payload: item.toJson(),
+      timelineItemId: item.id,
     );
   }
 
@@ -2014,10 +2750,6 @@ class LvAppController extends Notifier<LvAppState> {
       isIncoming: false,
       location: state.myState.point,
     );
-    await _transport?.publishEvent(
-      category: 'emergency',
-      payload: alert.toJson(),
-    );
     final feedItem = TimelineItem(
       id: _uuid.v4(),
       senderId: state.session.myUserId,
@@ -2031,7 +2763,11 @@ class LvAppController extends Notifier<LvAppState> {
     );
     state = state.copyWith(
       timeline: [...state.timeline, feedItem],
-      lastCiphertextPreview: _transport?.lastSentEnvelope,
+    );
+    await _publishEventResilient(
+      category: 'emergency',
+      payload: alert.toJson(),
+      timelineItemId: feedItem.id,
     );
   }
 
@@ -2073,7 +2809,7 @@ class LvAppController extends Notifier<LvAppState> {
       timeline: [...state.timeline, ackItem],
     );
     await ref.read(telemetryBridgeProvider).stopNativeEmergencyAlarm();
-    await _transport?.publishEvent(
+    await _publishEventResilient(
       category: 'emergency_ack',
       payload: {
         'alert_id': active.id,
@@ -2189,7 +2925,11 @@ class LvAppController extends Notifier<LvAppState> {
   }
 
   Future<String> generatePairingInviteCode() async {
-    final code = await _transport?.createInviteCode() ?? 'LV8899';
+    await _bootstrapFuture;
+    if (_transport == null) {
+      throw StateError('请先在「设置 → 云端 / 自托管后端配置」连接同步后端，再生成双人邀请码');
+    }
+    final code = await _transport!.createInviteCode();
     state = state.copyWith(
       session: state.session.copyWith(inviteCode: code),
     );
@@ -2198,16 +2938,28 @@ class LvAppController extends Notifier<LvAppState> {
 
   Future<void> redeemPairingInviteCode(String code) async {
     await _bootstrapFuture;
-    if (_transport == null) return;
+    if (_transport == null) {
+      throw StateError('请先在「设置 → 云端 / 自托管后端配置」连接同步后端，再输入邀请码配对');
+    }
     final paired = await _transport!.acceptInviteCode(code);
+    await ref.read(localStoreProvider).savePreferredMode(null);
     state = state.copyWith(
       session: state.session.copyWith(
         coupleId: paired.coupleId,
         partnerUserId: paired.partnerUserId,
         status: PairingStatus.active,
         safetyFingerprint: paired.safetyFingerprint,
+        isDemoMode: _transport!.isDemoMode,
+        isSoloMode: false,
+        clearInviteCode: true,
       ),
       statusBannerMessage: '双向配对成功！安全指纹 ${paired.safetyFingerprint}',
+    );
+    _reportEngine = AutoReportEngine(
+      senderId: state.session.myUserId,
+      isMe: true,
+      geofences: state.geofences,
+      useSelfPronoun: false,
     );
     await _syncAfterActivePairing();
     await refreshPermissionHealth();
@@ -2222,10 +2974,15 @@ class LvAppController extends Notifier<LvAppState> {
     }
   }
 
-  void requestTabNavigation(int tabIndex, {String? focusPlace}) {
+  void requestTabNavigation(
+    int tabIndex, {
+    String? focusPlace,
+    bool? focusIsPartner,
+  }) {
     state = state.copyWith(
       pendingTabIndex: tabIndex,
       pendingFocusPlace: focusPlace,
+      pendingFocusIsPartner: focusIsPartner,
     );
   }
 
@@ -2248,7 +3005,9 @@ class LvAppController extends Notifier<LvAppState> {
     final bridge = ref.read(telemetryBridgeProvider);
     if (enable) {
       await bridge.requestCorePermissions();
-      final started = await bridge.startBackgroundGuard();
+      final started = await bridge.startBackgroundGuard(
+        powerMode: state.session.locationPowerMode,
+      );
       state = state.copyWith(backgroundGuardRunning: started || enable);
       final snap = await bridge.fetchDeviceTelemetry();
       if (snap != null) {
@@ -2282,7 +3041,7 @@ class LvAppController extends Notifier<LvAppState> {
     if (shareLocation == false) disabledLabels.add('实时定位');
     if (sharePhoneReport == false) disabledLabels.add('手机使用报告');
     if (shareAutoReport == false) disabledLabels.add('自动报备');
-    if (disabledLabels.isNotEmpty) {
+    if (disabledLabels.isNotEmpty && state.session.hasPartner) {
       await _appendAndPublishTimeline(
         TimelineItem(
           id: _uuid.v4(),
@@ -2349,13 +3108,28 @@ class LvAppController extends Notifier<LvAppState> {
 
   Future<void> dissolvePairingAndWipe() async {
     _inactivityCheckTimer?.cancel();
+    _outboxRetryTimer?.cancel();
+    _outboxRetryStep = 0;
     _hasSyncedCloudTimeline = false;
+    _outbox.clearAll();
     await _transport?.dissolveAndWipe();
     await ref.read(keyStoreProvider).wipeCoupleSecret();
-    await ref.read(localStoreProvider).clearDailyData();
+    final localStore = ref.read(localStoreProvider);
+    await localStore.clearDailyData();
+    await localStore.clearSoloTimeline();
+    await localStore.clearCachedPartnerProfile();
+    await localStore.clearEncryptedOutbox();
+    await localStore.savePreferredMode(null);
     _hydrateTodayLocalBuffers(_dayKey(DateTime.now()), null);
     state = state.copyWith(
-      session: state.session.copyWith(status: PairingStatus.unpaired),
+      session: state.session.copyWith(
+        coupleId: '',
+        partnerUserId: '',
+        safetyFingerprint: '------',
+        status: PairingStatus.unpaired,
+        isSoloMode: false,
+        clearInviteCode: true,
+      ),
       timeline: const [],
       partnerDailyReports: const {},
       myDailyReports: const {},
@@ -2363,6 +3137,8 @@ class LvAppController extends Notifier<LvAppState> {
       hasReceivedPartnerReport: false,
       needsPermissionWizard: false,
       unreadTimelineCount: 0,
+      pendingOutboxCount: 0,
+      pendingTimelineItemIds: const {},
       statusBannerMessage: '已解除配对并销毁端侧密钥与云端密文',
     );
   }
@@ -2515,17 +3291,20 @@ class LvAppController extends Notifier<LvAppState> {
   static String _dayKey(DateTime dt) =>
       '${dt.year}-${dt.month.toString().padLeft(2, '0')}-${dt.day.toString().padLeft(2, '0')}';
 
-  /// Clean initial cloud state with ZERO fake demo data bleed.
+  /// Clean initial cloud / solo state with ZERO fake demo data bleed.
   LvAppState _buildCleanCloudState(
     DateTime now,
     String todayKey,
     AppConfig config, {
     LocalUserProfile? savedProfile,
+    LocalUserProfile? cachedPartnerProfile,
     List<GeofencePlace>? savedGeofences,
     Map<String, DailyPhoneReport> savedLocalReports = const {},
+    List<TimelineItem> savedSoloTimeline = const [],
     String? savedMoodId,
     DateTime? savedAnniversaryDate,
     CareReminderConfig savedCareReminders = const CareReminderConfig(),
+    bool isSoloMode = false,
   }) {
     final savedToday = savedLocalReports[todayKey];
     final lastLocalPoint =
@@ -2538,6 +3317,11 @@ class LvAppController extends Notifier<LvAppState> {
     final myAvatarEmoji = savedProfile?.avatarEmoji ?? '🐻';
     final myAvatarPhoto = savedProfile?.avatarImageB64;
 
+    final partnerNick = cachedPartnerProfile?.nickname ?? '另一半';
+    final partnerAvatarKey = cachedPartnerProfile?.avatarKey ?? 'avatar_cat';
+    final partnerAvatarEmoji = cachedPartnerProfile?.avatarEmoji ?? '🥑';
+    final partnerAvatarPhoto = cachedPartnerProfile?.avatarImageB64;
+
     return LvAppState(
       isInitialized: false,
       config: config,
@@ -2546,10 +3330,11 @@ class LvAppController extends Notifier<LvAppState> {
         myUserId: '',
         partnerUserId: '',
         myNickname: myNick,
-        partnerNickname: '另一半',
+        partnerNickname: partnerNick,
         status: PairingStatus.unpaired,
         safetyFingerprint: '------',
         isDemoMode: false,
+        isSoloMode: isSoloMode,
         anniversaryDate: savedAnniversaryDate,
         careReminders: savedCareReminders,
       ),
@@ -2575,9 +3360,10 @@ class LvAppController extends Notifier<LvAppState> {
       ),
       partnerState: PartnerLiveState(
         userId: '',
-        nickname: '另一半',
-        avatarEmoji: '🥑',
-        avatarKey: 'avatar_cat',
+        nickname: partnerNick,
+        avatarEmoji: partnerAvatarEmoji,
+        avatarKey: partnerAvatarKey,
+        avatarImageB64: partnerAvatarPhoto,
         point: lastLocalPoint?.point ?? const GeoPoint(30.6574, 104.0658),
         speedKmh: 0,
         motionMode: MotionMode.unknown,
@@ -2591,7 +3377,7 @@ class LvAppController extends Notifier<LvAppState> {
         placeName: '等待对方同步位置...',
         updatedAt: now,
       ),
-      timeline: const [],
+      timeline: savedSoloTimeline,
       geofences: savedGeofences ?? const [],
       partnerDailyReports: const {},
       myDailyReports: savedLocalReports,

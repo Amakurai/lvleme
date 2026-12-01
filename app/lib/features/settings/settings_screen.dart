@@ -55,9 +55,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     LvAppState app,
   ) async {
     final nameCtrl = TextEditingController(text: app.myState.nickname);
-    var selectedKey = LvBrandCatalog.normalizeAvatarKey(app.myState.avatarKey);
     var uploading = false;
-    var clearPhoto = false;
 
     await showModalBottomSheet<void>(
       context: context,
@@ -70,235 +68,266 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         builder: (ctx, modalRef, _) => StatefulBuilder(
           builder: (ctx, setSheetState) {
             final currentState = modalRef.watch(lvAppProvider);
-            final hasPhoto = !clearPhoto && currentState.myState.hasAvatarPhoto;
+            final hasPhoto = currentState.myState.hasAvatarPhoto;
+            final currentKey =
+                LvBrandCatalog.normalizeAvatarKey(currentState.myState.avatarKey);
+            final hasPartner = currentState.session.hasPartner;
 
-          Future<void> pickPhoto(ImageSource source) async {
-            if (uploading) return;
-            setSheetState(() => uploading = true);
-            try {
-              final picked = await _picker.pickImage(
-                source: source,
-                maxWidth: 320,
-                maxHeight: 320,
-                imageQuality: 68,
-              );
-              if (picked == null) return;
-              final bytes = await picked.readAsBytes();
-              if (bytes.length > LvAppController.maxAvatarPhotoBytes) {
+            Future<void> pickPhoto(ImageSource source) async {
+              if (uploading) return;
+              if (ctx.mounted) setSheetState(() => uploading = true);
+              try {
+                final picked = await _picker.pickImage(
+                  source: source,
+                  maxWidth: 256,
+                  maxHeight: 256,
+                  imageQuality: 62,
+                );
+                if (picked == null) return;
+                final bytes = await picked.readAsBytes();
+                if (bytes.length > LvAppController.maxAvatarPhotoBytes) {
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text('照片压缩后仍超过 45KB，换一张简洁些的照片试试吧'),
+                      ),
+                    );
+                  }
+                  return;
+                }
+                await ref
+                    .read(lvAppProvider.notifier)
+                    .updateMyAvatarPhoto(bytes);
                 if (context.mounted) {
                   ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                      content: Text('照片压缩后仍超过 45KB，换一张简洁些的照片试试吧'),
+                    SnackBar(
+                      content: Text(
+                        hasPartner ? '照片头像已更新并同步给对方' : '照片头像已更新',
+                      ),
+                      duration: const Duration(seconds: 2),
                     ),
                   );
                 }
-                return;
+              } on FormatException catch (e) {
+                if (context.mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text(e.message)),
+                  );
+                }
+              } catch (_) {
+                if (context.mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('无法读取相册或相机，请检查权限')),
+                  );
+                }
+              } finally {
+                if (ctx.mounted) setSheetState(() => uploading = false);
               }
-              await ref.read(lvAppProvider.notifier).updateMyAvatarPhoto(bytes);
-              setSheetState(() => clearPhoto = false);
-            } on FormatException catch (e) {
-              if (context.mounted) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(content: Text(e.message)),
-                );
-              }
-            } catch (_) {
-              if (context.mounted) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('无法读取相册或相机，请检查权限')),
-                );
-              }
-            } finally {
-              setSheetState(() => uploading = false);
             }
-          }
 
-          return SafeArea(
-            top: false,
-            child: Padding(
-              padding: EdgeInsets.fromLTRB(
-                20,
-                14,
-                20,
-                MediaQuery.of(ctx).viewInsets.bottom + 20,
-              ),
-              child: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Center(
-                      child: Container(
-                        width: 38,
-                        height: 4,
-                        decoration: BoxDecoration(
-                          color: LvColors.divider,
-                          borderRadius: BorderRadius.circular(99),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 14),
-                    const Text(
-                      '编辑我的资料与头像',
-                      style: TextStyle(
-                        fontSize: 17,
-                        fontWeight: FontWeight.w800,
-                      ),
-                    ),
-                    const SizedBox(height: 14),
-                    Row(
-                      children: [
-                        LvAvatarView(
-                          imageBase64: hasPhoto
-                              ? currentState.myState.avatarImageB64
-                              : null,
-                          avatarKey: selectedKey,
-                          size: 66,
-                          borderColor: LvColors.limePrimary,
-                          borderWidth: 2.5,
-                          showShadow: true,
-                        ),
-                        const SizedBox(width: 14),
-                        Expanded(
-                          child: Wrap(
-                            spacing: 8,
-                            runSpacing: 8,
-                            children: [
-                              LvTactileButton(
-                                label: '相册传照片',
-                                icon: Icons.photo_library_rounded,
-                                loading: uploading,
-                                backgroundColor: LvColors.limePrimary,
-                                foregroundColor: LvColors.charcoal,
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 12,
-                                  vertical: 8,
-                                ),
-                                onPressed: () => pickPhoto(ImageSource.gallery),
-                              ),
-                              LvTactileButton(
-                                label: '拍照',
-                                icon: Icons.photo_camera_rounded,
-                                loading: uploading,
-                                backgroundColor: LvColors.surfaceBg,
-                                foregroundColor: LvColors.charcoal,
-                                borderColor: LvColors.cardBorder,
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 12,
-                                  vertical: 8,
-                                ),
-                                onPressed: () => pickPhoto(ImageSource.camera),
-                              ),
-                            ],
+            Future<void> selectMascotImmediately(String mascotKey) async {
+              final trimmed = nameCtrl.text.trim();
+              await ref.read(lvAppProvider.notifier).updateMyIdentityProfile(
+                    nickname:
+                        trimmed.isEmpty ? currentState.myState.nickname : trimmed,
+                    avatarKey: mascotKey,
+                    avatarEmoji: emojiForAvatarKey(mascotKey),
+                    clearAvatarImage: true,
+                  );
+            }
+
+            return SafeArea(
+              top: false,
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(
+                  20,
+                  14,
+                  20,
+                  MediaQuery.of(ctx).viewInsets.bottom + 20,
+                ),
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Center(
+                        child: Container(
+                          width: 38,
+                          height: 4,
+                          decoration: BoxDecoration(
+                            color: LvColors.divider,
+                            borderRadius: BorderRadius.circular(99),
                           ),
                         ),
-                      ],
-                    ),
-                    const SizedBox(height: 14),
-                    const Text(
-                      '或选择插画萌宠头像',
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w700,
-                        color: LvColors.textSecondary,
                       ),
-                    ),
-                    const SizedBox(height: 8),
-                    SizedBox(
-                      height: 76,
-                      child: ListView.separated(
-                        scrollDirection: Axis.horizontal,
-                        itemCount: LvBrandCatalog.avatars.length,
-                        separatorBuilder: (_, _) => const SizedBox(width: 8),
-                        itemBuilder: (_, idx) {
-                          final preset = LvBrandCatalog.avatars[idx];
-                          final active = !hasPhoto && selectedKey == preset.key;
-                          return GestureDetector(
-                            onTap: () {
-                              setSheetState(() {
-                                selectedKey = preset.key;
-                                clearPhoto = true;
-                              });
-                            },
-                            child: AnimatedContainer(
-                              duration: const Duration(milliseconds: 150),
-                              width: 66,
-                              padding: const EdgeInsets.symmetric(vertical: 6),
-                              decoration: BoxDecoration(
-                                color: active
-                                    ? LvColors.limeTint
-                                    : LvColors.surfaceBg,
-                                borderRadius: BorderRadius.circular(16),
-                                border: Border.all(
+                      const SizedBox(height: 14),
+                      const Text(
+                        '编辑我的资料与头像',
+                        style: TextStyle(
+                          fontSize: 17,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                      const SizedBox(height: 14),
+                      Row(
+                        children: [
+                          LvAvatarView(
+                            imageBase64: hasPhoto
+                                ? currentState.myState.avatarImageB64
+                                : null,
+                            avatarKey: currentKey,
+                            size: 66,
+                            borderColor: LvColors.limePrimary,
+                            borderWidth: 2.5,
+                            showShadow: true,
+                          ),
+                          const SizedBox(width: 14),
+                          Expanded(
+                            child: Wrap(
+                              spacing: 8,
+                              runSpacing: 8,
+                              children: [
+                                LvTactileButton(
+                                  label: '相册传照片',
+                                  icon: Icons.photo_library_rounded,
+                                  loading: uploading,
+                                  backgroundColor: LvColors.limePrimary,
+                                  foregroundColor: LvColors.charcoal,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                    vertical: 8,
+                                  ),
+                                  onPressed: () =>
+                                      pickPhoto(ImageSource.gallery),
+                                ),
+                                LvTactileButton(
+                                  label: '拍照',
+                                  icon: Icons.photo_camera_rounded,
+                                  loading: uploading,
+                                  backgroundColor: LvColors.surfaceBg,
+                                  foregroundColor: LvColors.charcoal,
+                                  borderColor: LvColors.cardBorder,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                    vertical: 8,
+                                  ),
+                                  onPressed: () =>
+                                      pickPhoto(ImageSource.camera),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 14),
+                      const Text(
+                        '或点选插画萌宠头像（点选即生效）',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
+                          color: LvColors.textSecondary,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      SizedBox(
+                        height: 76,
+                        child: ListView.separated(
+                          scrollDirection: Axis.horizontal,
+                          itemCount: LvBrandCatalog.avatars.length,
+                          separatorBuilder: (_, _) => const SizedBox(width: 8),
+                          itemBuilder: (_, idx) {
+                            final preset = LvBrandCatalog.avatars[idx];
+                            final active =
+                                !hasPhoto && currentKey == preset.key;
+                            return GestureDetector(
+                              onTap: () => selectMascotImmediately(preset.key),
+                              child: AnimatedContainer(
+                                duration: const Duration(milliseconds: 150),
+                                width: 66,
+                                padding:
+                                    const EdgeInsets.symmetric(vertical: 6),
+                                decoration: BoxDecoration(
                                   color: active
-                                      ? LvColors.charcoal
-                                      : LvColors.cardBorder,
-                                  width: active ? 1.8 : 1.0,
+                                      ? LvColors.limeTint
+                                      : LvColors.surfaceBg,
+                                  borderRadius: BorderRadius.circular(16),
+                                  border: Border.all(
+                                    color: active
+                                        ? LvColors.charcoal
+                                        : LvColors.cardBorder,
+                                    width: active ? 1.8 : 1.0,
+                                  ),
+                                ),
+                                child: Column(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  children: [
+                                    LvAvatarView(
+                                      avatarKey: preset.key,
+                                      size: 38,
+                                    ),
+                                    const SizedBox(height: 4),
+                                    Text(
+                                      preset.label,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        fontSize: 10.5,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               ),
-                              child: Column(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                children: [
-                                  LvAvatarView(
-                                    avatarKey: preset.key,
-                                    size: 38,
-                                  ),
-                                  const SizedBox(height: 4),
-                                  Text(
-                                    preset.label,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                      fontSize: 10.5,
-                                      fontWeight: FontWeight.w700,
-                                    ),
-                                  ),
-                                ],
+                            );
+                          },
+                        ),
+                      ),
+                      const SizedBox(height: 14),
+                      TextField(
+                        controller: nameCtrl,
+                        maxLength: 12,
+                        decoration: const InputDecoration(
+                          labelText: '我的昵称',
+                          counterText: '',
+                        ),
+                      ),
+                      const SizedBox(height: 16),
+                      LvTactileButton(
+                        expanded: true,
+                        height: 48,
+                        label: hasPartner ? '保存并加密同步给对方' : '保存个人资料',
+                        backgroundColor: LvColors.charcoal,
+                        foregroundColor: LvColors.limePrimary,
+                        onPressed: () async {
+                          final trimmed = nameCtrl.text.trim();
+                          final latest = ref.read(lvAppProvider).myState;
+                          await ref
+                              .read(lvAppProvider.notifier)
+                              .updateMyIdentityProfile(
+                                nickname: trimmed.isEmpty ? '我' : trimmed,
+                                avatarKey: latest.avatarKey,
+                                avatarEmoji:
+                                    emojiForAvatarKey(latest.avatarKey),
+                                avatarImageB64: latest.avatarImageB64,
+                                clearAvatarImage: !latest.hasAvatarPhoto,
+                              );
+                          if (ctx.mounted) Navigator.pop(ctx);
+                          if (context.mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                content: Text(
+                                  hasPartner ? '个人资料已更新并同步' : '个人资料已保存',
+                                ),
                               ),
-                            ),
-                          );
+                            );
+                          }
                         },
                       ),
-                    ),
-                    const SizedBox(height: 14),
-                    TextField(
-                      controller: nameCtrl,
-                      maxLength: 12,
-                      decoration: const InputDecoration(
-                        labelText: '我的昵称',
-                        counterText: '',
-                      ),
-                    ),
-                    const SizedBox(height: 16),
-                    LvTactileButton(
-                      expanded: true,
-                      height: 48,
-                      label: '保存并加密同步给对方',
-                      backgroundColor: LvColors.charcoal,
-                      foregroundColor: LvColors.limePrimary,
-                      onPressed: () async {
-                        final trimmed = nameCtrl.text.trim();
-                        await ref
-                            .read(lvAppProvider.notifier)
-                            .updateMyIdentityProfile(
-                              nickname: trimmed.isEmpty ? '我' : trimmed,
-                              avatarKey: selectedKey,
-                              avatarEmoji: emojiForAvatarKey(selectedKey),
-                              clearAvatarImage: clearPhoto,
-                            );
-                        if (ctx.mounted) Navigator.pop(ctx);
-                        if (context.mounted) {
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(content: Text('个人资料已更新并同步')),
-                          );
-                        }
-                      },
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
-            ),
-          );
+            );
           },
         ),
       ),
@@ -479,6 +508,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     }
 
     final isPaused = app.session.status == PairingStatus.paused;
+    final isSolo = app.session.isSoloMode;
+    final isDemo = app.session.isDemoMode;
     final health = app.permissionHealth;
 
     return Scaffold(
@@ -574,54 +605,144 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
 
           const SizedBox(height: 12),
 
-          // 2. Pairing & E2EE Fingerprint entry
+          // 2. Pairing & Mode Switcher Card (Solo <-> Demo <-> Cloud Paired)
           LvSurfaceCard(
             radius: 22,
             padding: const EdgeInsets.all(15),
-            onTap: () => Navigator.push(
-              context,
-              MaterialPageRoute<void>(builder: (_) => const PairingScreen()),
-            ),
-            child: Row(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                LvAvatarView(
-                  imageBase64: app.partnerState.avatarImageB64,
-                  avatarKey: app.partnerState.avatarKey,
-                  size: 46,
-                  borderColor: LvColors.limePrimary,
-                  borderWidth: 2,
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+                InkWell(
+                  borderRadius: BorderRadius.circular(14),
+                  onTap: () => Navigator.push(
+                    context,
+                    MaterialPageRoute<void>(
+                      builder: (_) => const PairingScreen(),
+                    ),
+                  ),
+                  child: Row(
                     children: [
-                      Text(
-                        '已绑定：${app.partnerState.nickname} (${app.session.isDemoMode ? "本地演示" : "云端同步"})',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 14.5,
-                          fontWeight: FontWeight.w800,
+                      if (isSolo)
+                        LvAvatarView(
+                          imageBase64: app.myState.avatarImageB64,
+                          avatarKey: app.myState.avatarKey,
+                          size: 46,
+                          borderColor: LvColors.limePrimary,
+                          borderWidth: 2,
+                        )
+                      else
+                        LvCoupleAvatarStack(
+                          myAvatarKey: app.myState.avatarKey,
+                          myAvatarImageB64: app.myState.avatarImageB64,
+                          partnerAvatarKey: app.partnerState.avatarKey,
+                          partnerAvatarImageB64:
+                              app.partnerState.avatarImageB64,
+                          avatarSize: 38,
+                        ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              isSolo
+                                  ? '当前：单人守护模式（仅存本机）'
+                                  : '已绑定：${app.partnerState.nickname} (${isDemo ? "本地演示" : "云端同步"})',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 14.5,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              isSolo
+                                  ? '点此邀请另一半配对，随时升级双人加密守护'
+                                  : '安全指纹 ${app.session.safetyFingerprint} · 管理配对码',
+                              style: const TextStyle(
+                                fontSize: 12,
+                                color: LvColors.textSecondary,
+                              ),
+                            ),
+                          ],
                         ),
                       ),
-                      const SizedBox(height: 2),
-                      Text(
-                        '安全指纹 ${app.session.safetyFingerprint} · 管理配对码',
-                        style: const TextStyle(
-                          fontSize: 12,
-                          color: LvColors.textSecondary,
-                        ),
+                      const LvCoupleHeartsDoodle(size: 34),
+                      const SizedBox(width: 4),
+                      const Icon(
+                        Icons.chevron_right_rounded,
+                        color: LvColors.textMuted,
                       ),
                     ],
                   ),
                 ),
-                const LvCoupleHeartsDoodle(size: 36),
-                const SizedBox(width: 4),
-                const Icon(
-                  Icons.chevron_right_rounded,
-                  color: LvColors.textMuted,
-                ),
+                if (isSolo || isDemo) ...[
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 10),
+                    child: Divider(height: 1),
+                  ),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          isSolo
+                              ? '想预览双人互动与模拟报备效果？'
+                              : '想脱离演示数据，直接记录自己的真实位置与足迹？',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: LvColors.textSecondary,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      LvTactileButton(
+                        key: ValueKey(
+                          isSolo
+                              ? 'settings-switch-demo-btn'
+                              : 'settings-switch-solo-btn',
+                        ),
+                        height: 36,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 6,
+                        ),
+                        icon: isSolo
+                            ? Icons.auto_awesome_rounded
+                            : Icons.person_rounded,
+                        label: isSolo ? '切双人演示' : '切单人真实模式',
+                        backgroundColor:
+                            isSolo ? LvColors.surfaceBg : LvColors.limePrimary,
+                        foregroundColor: LvColors.charcoal,
+                        borderColor: isSolo ? LvColors.cardBorder : null,
+                        onPressed: () async {
+                          if (isSolo) {
+                            await ref
+                                .read(lvAppProvider.notifier)
+                                .enterLocalDemoMode();
+                          } else {
+                            await ref
+                                .read(lvAppProvider.notifier)
+                                .enterSoloMode();
+                          }
+                          if (context.mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                content: Text(
+                                  isSolo
+                                      ? '已切换到双人互动演示模式'
+                                      : '已进入单人真实守护模式，所有数据仅存本机',
+                                ),
+                                duration: const Duration(seconds: 2),
+                              ),
+                            );
+                          }
+                        },
+                      ),
+                    ],
+                  ),
+                ],
               ],
             ),
           ),
@@ -630,9 +751,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
 
           // 3. Prominent Permission Health Checkup Card + Background Guard Switch
           LvSurfaceCard(
-            radius: 24,
-            gradient: LvColors.warmPaperGradient,
-            borderColor: LvColors.limeDeep.withValues(alpha: 0.22),
+            radius: 20,
+            color: LvColors.cardWhite,
             padding: const EdgeInsets.all(16),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -650,16 +770,16 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                     child: Row(
                       children: [
                         Container(
-                          width: 44,
-                          height: 44,
+                          width: 42,
+                          height: 42,
                           decoration: BoxDecoration(
-                            color: LvColors.charcoal,
-                            borderRadius: BorderRadius.circular(14),
+                            color: LvColors.limeSoft,
+                            borderRadius: BorderRadius.circular(13),
                           ),
                           child: const Icon(
                             Icons.health_and_safety_rounded,
-                            color: LvColors.limePrimary,
-                            size: 22,
+                            color: LvColors.limeDeep,
+                            size: 21,
                           ),
                         ),
                         const SizedBox(width: 12),
@@ -672,8 +792,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                   const Text(
                                     '权限守护体检',
                                     style: TextStyle(
-                                      fontSize: 15.5,
-                                      fontWeight: FontWeight.w900,
+                                      fontSize: 15,
+                                      fontWeight: FontWeight.w700,
                                       color: LvColors.textPrimary,
                                     ),
                                   ),
@@ -682,15 +802,15 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                     label:
                                         '${health.grantedCount}/${health.totalCount}',
                                     backgroundColor: health.isAllGranted
-                                        ? LvColors.limePrimary
+                                        ? LvColors.limeSoft
                                         : LvColors.coralSoft,
                                     foregroundColor: health.isAllGranted
-                                        ? LvColors.charcoal
+                                        ? LvColors.limeDeep
                                         : LvColors.coral,
                                     fontSize: 11,
                                     padding: const EdgeInsets.symmetric(
-                                      horizontal: 9,
-                                      vertical: 3,
+                                      horizontal: 8,
+                                      vertical: 2.5,
                                     ),
                                   ),
                                 ],
@@ -703,7 +823,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                 style: const TextStyle(
                                   fontSize: 12,
                                   color: LvColors.textSecondary,
-                                  fontWeight: FontWeight.w600,
+                                  fontWeight: FontWeight.w500,
                                 ),
                               ),
                             ],
@@ -711,7 +831,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                         ),
                         const Icon(
                           Icons.chevron_right_rounded,
-                          color: LvColors.charcoal,
+                          color: LvColors.textMuted,
                         ),
                       ],
                     ),
@@ -739,6 +859,80 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   onChanged: (v) =>
                       ref.read(lvAppProvider.notifier).toggleBackgroundGuard(v),
                 ),
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 8),
+                  child: Divider(height: 1),
+                ),
+                Row(
+                  children: [
+                    const Expanded(
+                      child: Text(
+                        '后台定位省电策略',
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w700,
+                          color: LvColors.textPrimary,
+                        ),
+                      ),
+                    ),
+                    LvPillBadge(
+                      label: app.session.locationPowerMode.label,
+                      backgroundColor: LvColors.limeSoft,
+                      foregroundColor: LvColors.limeDeep,
+                      fontSize: 10.5,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 3,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  app.session.locationPowerMode.description,
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    height: 1.35,
+                    color: LvColors.textSecondary,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                SizedBox(
+                  width: double.infinity,
+                  child: SegmentedButton<LocationPowerMode>(
+                    key: const ValueKey('settings-power-mode-selector'),
+                    showSelectedIcon: false,
+                    segments: const [
+                      ButtonSegment(
+                        value: LocationPowerMode.adaptive,
+                        label: Text('智能自适应', style: TextStyle(fontSize: 12)),
+                      ),
+                      ButtonSegment(
+                        value: LocationPowerMode.powerSaver,
+                        label: Text('极致省电', style: TextStyle(fontSize: 12)),
+                      ),
+                      ButtonSegment(
+                        value: LocationPowerMode.highAccuracy,
+                        label: Text('高精度', style: TextStyle(fontSize: 12)),
+                      ),
+                    ],
+                    selected: {app.session.locationPowerMode},
+                    onSelectionChanged: (selected) async {
+                      final mode = selected.first;
+                      await ref
+                          .read(lvAppProvider.notifier)
+                          .updateLocationPowerMode(mode);
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content: Text('后台定位策略已切换为「${mode.label}」'),
+                            duration: const Duration(seconds: 2),
+                          ),
+                        );
+                      }
+                    },
+                  ),
+                ),
               ],
             ),
           ),
@@ -760,17 +954,17 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 ),
                 Material(
                   color: Colors.transparent,
-                  borderRadius: BorderRadius.circular(18),
+                  borderRadius: BorderRadius.circular(16),
                   child: Ink(
                     decoration: BoxDecoration(
-                      gradient: LvColors.limeBannerGradient,
-                      borderRadius: BorderRadius.circular(18),
+                      color: LvColors.limeSoft,
+                      borderRadius: BorderRadius.circular(16),
                       border: Border.all(
-                        color: LvColors.charcoal.withValues(alpha: 0.08),
+                        color: LvColors.limeDeep.withValues(alpha: 0.16),
                       ),
                     ),
                     child: InkWell(
-                      borderRadius: BorderRadius.circular(18),
+                      borderRadius: BorderRadius.circular(16),
                       onTap: () => _pickAnniversaryDate(context, app),
                       child: Padding(
                         padding: const EdgeInsets.symmetric(
@@ -780,16 +974,16 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                         child: Row(
                           children: [
                             Container(
-                              width: 40,
-                              height: 40,
+                              width: 38,
+                              height: 38,
                               decoration: BoxDecoration(
-                                color: Colors.white.withValues(alpha: 0.82),
-                                borderRadius: BorderRadius.circular(14),
+                                color: LvColors.cardWhite,
+                                borderRadius: BorderRadius.circular(12),
                               ),
                               child: const Icon(
                                 Icons.favorite_rounded,
                                 color: LvColors.coral,
-                                size: 20,
+                                size: 19,
                               ),
                             ),
                             const SizedBox(width: 12),
@@ -804,8 +998,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: const TextStyle(
-                                      fontSize: 15.5,
-                                      fontWeight: FontWeight.w900,
+                                      fontSize: 15,
+                                      fontWeight: FontWeight.w700,
                                       color: LvColors.charcoal,
                                     ),
                                   ),
@@ -818,7 +1012,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                     overflow: TextOverflow.ellipsis,
                                     style: const TextStyle(
                                       fontSize: 11.5,
-                                      fontWeight: FontWeight.w600,
+                                      fontWeight: FontWeight.w500,
                                       color: LvColors.charcoalSoft,
                                     ),
                                   ),
@@ -831,8 +1025,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                   ? '修改日期'
                                   : '选择日期',
                               icon: Icons.calendar_month_rounded,
-                              backgroundColor: LvColors.charcoal,
-                              foregroundColor: LvColors.limePrimary,
+                              backgroundColor: LvColors.cardWhite,
+                              foregroundColor: LvColors.charcoal,
+                              borderColor: LvColors.cardBorder,
                               fontSize: 10.5,
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 9,
@@ -1013,8 +1208,12 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   child: Row(
                     children: [
                       LvAvatarView(
-                        imageBase64: app.partnerState.avatarImageB64,
-                        avatarKey: app.partnerState.avatarKey,
+                        imageBase64: isSolo
+                            ? app.myState.avatarImageB64
+                            : app.partnerState.avatarImageB64,
+                        avatarKey: isSolo
+                            ? app.myState.avatarKey
+                            : app.partnerState.avatarKey,
                         size: 42,
                         borderColor: Colors.white,
                         borderWidth: 2,
@@ -1025,7 +1224,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
-                              '我们相距 ${app.formattedDistance}',
+                              isSolo
+                                  ? '个人守护 · ${app.myState.nickname}'
+                                  : '我们相距 ${app.formattedDistance}',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: const TextStyle(
@@ -1036,7 +1237,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                             ),
                             const SizedBox(height: 2),
                             Text(
-                              '${app.partnerState.nickname} · ${app.partnerState.placeName}',
+                              isSolo
+                                  ? app.myState.placeName
+                                  : '${app.partnerState.nickname} · ${app.partnerState.placeName}',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: const TextStyle(
@@ -1049,7 +1252,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                         ),
                       ),
                       LvPillBadge(
-                        label: '${app.partnerState.batteryPct}%',
+                        label: isSolo
+                            ? (app.myState.batteryPct > 0
+                                ? '${app.myState.batteryPct}%'
+                                : '--%')
+                            : '${app.partnerState.batteryPct}%',
                         icon: Icons.battery_charging_full_rounded,
                         backgroundColor: LvColors.charcoal,
                         foregroundColor: LvColors.limePrimary,
@@ -1231,10 +1438,12 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const LvSectionHeader(
-                  title: '双向透明共享开关',
-                  subtitle: '关闭任意开关都会诚实发送一条「敏感记录」通知对方',
-                  padding: EdgeInsets.only(bottom: 4),
+                LvSectionHeader(
+                  title: isSolo ? '本机数据记录开关' : '双向透明共享开关',
+                  subtitle: isSolo
+                      ? '单人模式下数据仅存本机；绑定另一半后将作为双向透明共享开关'
+                      : '关闭任意开关都会诚实发送一条「敏感记录」通知对方',
+                  padding: const EdgeInsets.only(bottom: 4),
                 ),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
@@ -1270,6 +1479,76 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                       .toggleSharingOption(sharePhoneReport: v),
                 ),
                 const Divider(height: 16),
+                if (app.pendingOutboxCount > 0 || !app.isRealtimeConnected) ...[
+                  Container(
+                    width: double.infinity,
+                    margin: const EdgeInsets.only(bottom: 10),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 10,
+                    ),
+                    decoration: BoxDecoration(
+                      color: LvColors.coralSoft,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(
+                        color: LvColors.coral.withValues(alpha: 0.25),
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(
+                          Icons.cloud_sync_rounded,
+                          size: 18,
+                          color: LvColors.coral,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            app.pendingOutboxCount > 0
+                                ? '弱网密文队列：有 ${app.pendingOutboxCount} 条加密数据等待补传'
+                                : '实时连接已断开，联网后将自动恢复同步',
+                            style: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: LvColors.textPrimary,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        LvTactileButton(
+                          label: '立即重试',
+                          height: 32,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 4,
+                          ),
+                          backgroundColor: LvColors.charcoal,
+                          foregroundColor: LvColors.limePrimary,
+                          onPressed: () async {
+                            final flushed = await ref
+                                .read(lvAppProvider.notifier)
+                                .flushPendingOutbox();
+                            await ref
+                                .read(lvAppProvider.notifier)
+                                .onAppResumed();
+                            if (context.mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                  content: Text(
+                                    flushed > 0
+                                        ? '已成功补传 $flushed 条加密记录'
+                                        : '已尝试重新连接并同步状态',
+                                  ),
+                                  duration: const Duration(seconds: 2),
+                                ),
+                              );
+                            }
+                          },
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
                 InkWell(
                   borderRadius: BorderRadius.circular(14),
                   onTap: () => _showE2eeAuditSheet(context, app),
@@ -1483,7 +1762,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                             Text(
                               app.config.hasSupabaseConfig
                                   ? '已连接自定义 Supabase 节点'
-                                  : '当前未填配置（本地演示模式）',
+                                  : (isSolo
+                                      ? '当前未填配置（单人本地模式）'
+                                      : '当前未填配置（本地演示模式）'),
                               style: const TextStyle(
                                 fontSize: 12,
                                 color: LvColors.textSecondary,
@@ -1577,62 +1858,129 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
 
           const SizedBox(height: 18),
 
-          // 10. Pause & Dissolve + Wipe actions
-          Row(
-            children: [
-              Expanded(
-                child: LvTactileButton(
-                  expanded: true,
-                  height: 48,
-                  backgroundColor: LvColors.cardWhite,
-                  foregroundColor: LvColors.charcoal,
-                  borderColor: LvColors.cardBorder,
-                  label: isPaused ? '恢复双向共享' : '暂停全部共享',
-                  onPressed: () =>
-                      ref.read(lvAppProvider.notifier).togglePauseAllSharing(),
-                ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: LvTactileButton(
-                  expanded: true,
-                  height: 48,
-                  backgroundColor: LvColors.dangerRed,
-                  foregroundColor: Colors.white,
-                  label: '解绑并销毁数据',
-                  onPressed: () async {
-                    final confirm = await showDialog<bool>(
-                      context: context,
-                      builder: (ctx) => AlertDialog(
-                        title: const Text('确认解绑并销毁密文？'),
-                        content: const Text(
-                          '将立即删除本地配对密钥并清除中继服务器上你们双方的全部密文记录，无法恢复。',
-                        ),
-                        actions: [
-                          TextButton(
-                            onPressed: () => Navigator.pop(ctx, false),
-                            child: const Text('取消'),
-                          ),
-                          ElevatedButton(
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: LvColors.dangerRed,
-                            ),
-                            onPressed: () => Navigator.pop(ctx, true),
-                            child: const Text('彻底销毁'),
-                          ),
-                        ],
+          // 10. Mode-aware bottom actions (Solo: Pair / Clear Local Data; Paired: Pause / Dissolve)
+          if (isSolo)
+            Row(
+              children: [
+                Expanded(
+                  child: LvTactileButton(
+                    expanded: true,
+                    height: 48,
+                    icon: Icons.favorite_rounded,
+                    backgroundColor: LvColors.limePrimary,
+                    foregroundColor: LvColors.charcoal,
+                    label: '绑定另一半',
+                    onPressed: () => Navigator.push(
+                      context,
+                      MaterialPageRoute<void>(
+                        builder: (_) => const PairingScreen(),
                       ),
-                    );
-                    if (confirm == true) {
-                      await ref
-                          .read(lvAppProvider.notifier)
-                          .dissolvePairingAndWipe();
-                    }
-                  },
+                    ),
+                  ),
                 ),
-              ),
-            ],
-          ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: LvTactileButton(
+                    expanded: true,
+                    height: 48,
+                    backgroundColor: LvColors.cardWhite,
+                    foregroundColor: LvColors.dangerRed,
+                    borderColor: LvColors.dangerRed.withValues(alpha: 0.35),
+                    label: '清空本地记录',
+                    onPressed: () async {
+                      final confirm = await showDialog<bool>(
+                        context: context,
+                        builder: (ctx) => AlertDialog(
+                          title: const Text('确认清空单人本地记录？'),
+                          content: const Text(
+                            '将清除本机的个人报备时间线与足迹统计，但会保留你的昵称、头像与电子围栏。',
+                          ),
+                          actions: [
+                            TextButton(
+                              onPressed: () => Navigator.pop(ctx, false),
+                              child: const Text('取消'),
+                            ),
+                            ElevatedButton(
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: LvColors.dangerRed,
+                              ),
+                              onPressed: () => Navigator.pop(ctx, true),
+                              child: const Text('确认清空'),
+                            ),
+                          ],
+                        ),
+                      );
+                      if (confirm == true) {
+                        await ref
+                            .read(lvAppProvider.notifier)
+                            .clearLocalSoloData();
+                        if (context.mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text('已清空本机个人记录')),
+                          );
+                        }
+                      }
+                    },
+                  ),
+                ),
+              ],
+            )
+          else
+            Row(
+              children: [
+                Expanded(
+                  child: LvTactileButton(
+                    expanded: true,
+                    height: 48,
+                    backgroundColor: LvColors.cardWhite,
+                    foregroundColor: LvColors.charcoal,
+                    borderColor: LvColors.cardBorder,
+                    label: isPaused ? '恢复双向共享' : '暂停全部共享',
+                    onPressed: () =>
+                        ref.read(lvAppProvider.notifier).togglePauseAllSharing(),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: LvTactileButton(
+                    expanded: true,
+                    height: 48,
+                    backgroundColor: LvColors.dangerRed,
+                    foregroundColor: Colors.white,
+                    label: '解绑并销毁数据',
+                    onPressed: () async {
+                      final confirm = await showDialog<bool>(
+                        context: context,
+                        builder: (ctx) => AlertDialog(
+                          title: const Text('确认解绑并销毁密文？'),
+                          content: const Text(
+                            '将立即删除本地配对密钥并清除中继服务器上你们双方的全部密文记录，无法恢复。',
+                          ),
+                          actions: [
+                            TextButton(
+                              onPressed: () => Navigator.pop(ctx, false),
+                              child: const Text('取消'),
+                            ),
+                            ElevatedButton(
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: LvColors.dangerRed,
+                              ),
+                              onPressed: () => Navigator.pop(ctx, true),
+                              child: const Text('彻底销毁'),
+                            ),
+                          ],
+                        ),
+                      );
+                      if (confirm == true) {
+                        await ref
+                            .read(lvAppProvider.notifier)
+                            .dissolvePairingAndWipe();
+                      }
+                    },
+                  ),
+                ),
+              ],
+            ),
         ],
       ),
     );

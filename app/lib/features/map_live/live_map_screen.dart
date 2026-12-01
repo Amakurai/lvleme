@@ -11,6 +11,8 @@ import '../../core/models/lv_models.dart';
 import '../../core/state/lv_app_controller.dart';
 import '../../core/theme/lv_illustrations.dart';
 import '../../core/theme/lv_theme.dart';
+import '../auth_pairing/pairing_screen.dart';
+import '../auth_pairing/permission_wizard_screen.dart';
 import 'map_provider_adapter.dart';
 
 /// Formats a warm, human-readable freshness subtitle for a partner GPS fix
@@ -52,6 +54,7 @@ class _LiveMapScreenState extends ConsumerState<LiveMapScreen>
   double? _currentSheetExtent;
   bool _demoStripExpanded = true;
   bool _isRefreshingPartner = false;
+  bool _isRefreshingSelf = false;
   bool _isPoking = false;
 
   @override
@@ -241,18 +244,48 @@ class _LiveMapScreenState extends ConsumerState<LiveMapScreen>
     if (_isPoking) return;
     setState(() => _isPoking = true);
     try {
+      final isSolo = ref.read(lvAppProvider).session.isSoloMode;
       await ref.read(lvAppProvider.notifier).pokePartner(stickerId);
       if (!mounted) return;
       final preset = LvBrandCatalog.stickerPresetFor(stickerId);
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('已向 $partnerName 发送「${preset.label}」'),
+          content: Text(
+            isSolo
+                ? '已记录「${preset.label}」到个人报备本'
+                : '已向 $partnerName 发送「${preset.label}」',
+          ),
           duration: const Duration(seconds: 2),
         ),
       );
     } finally {
       if (mounted) {
         setState(() => _isPoking = false);
+      }
+    }
+  }
+
+  Future<void> _refreshMyLocation() async {
+    if (_isRefreshingSelf) return;
+    setState(() => _isRefreshingSelf = true);
+    try {
+      await ref.read(lvAppProvider.notifier).refreshMyTelemetryNow();
+      if (!mounted) return;
+      final latest = ref.read(lvAppProvider);
+      _recenterTo(latest.myState.point, latest.session.mapEngine);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            latest.hasMyRealLocation
+                ? '已刷新本机定位与设备状态'
+                : '尚未获取到本机定位，可在「权限体检」中开启定位权限',
+          ),
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _isRefreshingSelf = false);
       }
     }
   }
@@ -332,14 +365,16 @@ class _LiveMapScreenState extends ConsumerState<LiveMapScreen>
                             const Text(
                               '更新我的此刻状态',
                               style: TextStyle(
-                                fontSize: 17,
-                                fontWeight: FontWeight.w900,
+                                fontSize: 16.5,
+                                fontWeight: FontWeight.w700,
                                 color: LvColors.charcoal,
                               ),
                             ),
                             const SizedBox(height: 2),
                             Text(
-                              '选一个小心情，加密同步给 $partnerName',
+                              currentApp.session.isSoloMode
+                                  ? '选一个小心情，记录到我的个人时间线'
+                                  : '选一个小心情，加密同步给 $partnerName',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: const TextStyle(
@@ -398,150 +433,208 @@ class _LiveMapScreenState extends ConsumerState<LiveMapScreen>
     );
   }
 
-  Future<void> _showSafetySheet(BuildContext context, LvAppState app) async {
+  Future<void> _showSafetySheet(BuildContext context) async {
     await showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
       backgroundColor: LvColors.surfaceBg,
-      builder: (ctx) {
-        final isDemo = app.session.isDemoMode;
-        return SafeArea(
-          top: false,
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(20, 4, 20, 22),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    LvAvatarView(
-                      imageBase64: app.myState.avatarImageB64,
-                      avatarKey: app.myState.avatarKey,
-                      size: 52,
-                      borderColor: LvColors.coral,
-                      borderWidth: 2.5,
-                      showShadow: true,
+      builder: (ctx) => Consumer(
+        builder: (ctx, modalRef, _) {
+          final currentApp = modalRef.watch(lvAppProvider);
+          final isDemo = currentApp.session.isDemoMode;
+          final isSolo = currentApp.session.isSoloMode;
+          return SafeArea(
+            top: false,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(20, 4, 20, 22),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (isSolo)
+                    Stack(
+                      clipBehavior: Clip.none,
+                      children: [
+                        LvAvatarView(
+                          imageBase64: currentApp.myState.avatarImageB64,
+                          avatarKey: currentApp.myState.avatarKey,
+                          size: 62,
+                          borderColor: LvColors.limePrimary,
+                          borderWidth: 3,
+                          showShadow: true,
+                        ),
+                        const Positioned(
+                          top: -4,
+                          right: -8,
+                          child: LvSparkleDoodle(
+                            size: 20,
+                            color: LvColors.coral,
+                          ),
+                        ),
+                      ],
+                    )
+                  else
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        LvAvatarView(
+                          imageBase64: currentApp.myState.avatarImageB64,
+                          avatarKey: currentApp.myState.avatarKey,
+                          size: 52,
+                          borderColor: LvColors.coral,
+                          borderWidth: 2.5,
+                          showShadow: true,
+                        ),
+                        const Padding(
+                          padding: EdgeInsets.symmetric(horizontal: 10),
+                          child: LvCoupleHeartsDoodle(size: 46),
+                        ),
+                        LvAvatarView(
+                          imageBase64: currentApp.partnerState.avatarImageB64,
+                          avatarKey: currentApp.partnerState.avatarKey,
+                          size: 52,
+                          borderColor: LvColors.limeBright,
+                          borderWidth: 2.5,
+                          showShadow: true,
+                        ),
+                      ],
                     ),
-                    const Padding(
-                      padding: EdgeInsets.symmetric(horizontal: 10),
-                      child: LvCoupleHeartsDoodle(size: 46),
+                  const SizedBox(height: 14),
+                  Text(
+                    isSolo
+                        ? '单人本地守护中'
+                        : (isDemo ? '本地体验空间' : '在一起守护中'),
+                    style: const TextStyle(
+                      fontSize: 18,
+                      fontWeight: FontWeight.w700,
+                      color: LvColors.charcoal,
                     ),
-                    LvAvatarView(
-                      imageBase64: app.partnerState.avatarImageB64,
-                      avatarKey: app.partnerState.avatarKey,
-                      size: 52,
-                      borderColor: LvColors.limeBright,
-                      borderWidth: 2.5,
-                      showShadow: true,
+                  ),
+                  if (!isSolo && currentApp.daysTogether != null) ...[
+                    const SizedBox(height: 6),
+                    LvPillBadge(
+                      label: '在一起第 ${currentApp.daysTogether} 天',
+                      icon: Icons.favorite_rounded,
+                      backgroundColor: LvColors.limeTint,
+                      foregroundColor: LvColors.charcoal,
+                      fontSize: 11.5,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 11,
+                        vertical: 4,
+                      ),
                     ),
                   ],
-                ),
-                const SizedBox(height: 14),
-                Text(
-                  isDemo ? '本地体验空间' : '在一起守护中',
-                  style: const TextStyle(
-                    fontSize: 19,
-                    fontWeight: FontWeight.w900,
-                    color: LvColors.charcoal,
-                  ),
-                ),
-                if (app.daysTogether != null) ...[
                   const SizedBox(height: 6),
-                  LvPillBadge(
-                    label: '在一起第 ${app.daysTogether} 天',
-                    icon: Icons.favorite_rounded,
-                    backgroundColor: LvColors.limeTint,
-                    foregroundColor: LvColors.charcoal,
-                    fontSize: 11.5,
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 11,
-                      vertical: 4,
+                  Text(
+                    isSolo
+                        ? '你的定位、足迹与手机使用记录均仅保存在本机，随时可绑定另一半开启端到端加密双人守护。'
+                        : (isDemo
+                            ? '当前为体验模式，随时可切为单人真实模式，或在设置中连接真实双人同步。'
+                            : '你们的位置、报备、聊天与照片均仅在彼此设备端加密与解密。'),
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      fontSize: 13,
+                      color: LvColors.textSecondary,
+                      height: 1.45,
                     ),
                   ),
+                  const SizedBox(height: 16),
+                  LvSurfaceCard(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 14,
+                    ),
+                    child: Row(
+                      children: [
+                        Container(
+                          width: 38,
+                          height: 38,
+                          decoration: BoxDecoration(
+                            color: LvColors.limeTint,
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Icon(
+                            isSolo
+                                ? Icons.shield_rounded
+                                : Icons.verified_user_rounded,
+                            color: LvColors.limeDeep,
+                            size: 20,
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                isSolo ? '本地隐私守护' : '双人安全核对码',
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                  color: LvColors.textSecondary,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                isSolo
+                                    ? '100% 本机存储'
+                                    : currentApp.session.safetyFingerprint,
+                                style: TextStyle(
+                                  fontSize: isSolo ? 16 : 18,
+                                  fontWeight: FontWeight.w900,
+                                  color: LvColors.charcoal,
+                                  letterSpacing: isSolo ? 0.2 : 2.2,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        LvPillBadge(
+                          label: isSolo ? '单人模式' : (isDemo ? '体验' : '已验证'),
+                          backgroundColor: LvColors.limeTint,
+                          foregroundColor: LvColors.limeDeep,
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  if (isSolo) ...[
+                    LvTactileButton(
+                      expanded: true,
+                      icon: Icons.favorite_rounded,
+                      label: '邀请另一半配对',
+                      backgroundColor: LvColors.limePrimary,
+                      foregroundColor: LvColors.charcoal,
+                      onPressed: () {
+                        Navigator.of(ctx).pop();
+                        Navigator.of(context).push(
+                          MaterialPageRoute(
+                            builder: (_) => const PairingScreen(),
+                          ),
+                        );
+                      },
+                    ),
+                    const SizedBox(height: 8),
+                  ],
+                  LvTactileButton(
+                    expanded: true,
+                    icon: Icons.tune_rounded,
+                    label: '前往设置与隐私管理',
+                    backgroundColor:
+                        isSolo ? LvColors.cardWhite : LvColors.charcoal,
+                    foregroundColor:
+                        isSolo ? LvColors.charcoal : Colors.white,
+                    borderColor: isSolo ? LvColors.cardBorder : null,
+                    onPressed: () {
+                      Navigator.of(ctx).pop();
+                      widget.onOpenSettings();
+                    },
+                  ),
                 ],
-                const SizedBox(height: 6),
-                Text(
-                  isDemo
-                      ? '当前为体验模式，随时可在设置中连接真实双人同步。'
-                      : '你们的位置、报备、聊天与照片均仅在彼此设备端加密与解密。',
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(
-                    fontSize: 13,
-                    color: LvColors.textSecondary,
-                    height: 1.45,
-                  ),
-                ),
-                const SizedBox(height: 16),
-                LvSurfaceCard(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 16,
-                    vertical: 14,
-                  ),
-                  child: Row(
-                    children: [
-                      Container(
-                        width: 38,
-                        height: 38,
-                        decoration: BoxDecoration(
-                          color: LvColors.limeTint,
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        child: const Icon(
-                          Icons.verified_user_rounded,
-                          color: LvColors.limeDeep,
-                          size: 20,
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            const Text(
-                              '双人安全核对码',
-                              style: TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w600,
-                                color: LvColors.textSecondary,
-                              ),
-                            ),
-                            const SizedBox(height: 2),
-                            Text(
-                              app.session.safetyFingerprint,
-                              style: const TextStyle(
-                                fontSize: 18,
-                                fontWeight: FontWeight.w900,
-                                color: LvColors.charcoal,
-                                letterSpacing: 2.2,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      LvPillBadge(
-                        label: isDemo ? '体验' : '已验证',
-                        backgroundColor: LvColors.limeTint,
-                        foregroundColor: LvColors.limeDeep,
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 16),
-                LvTactileButton(
-                  expanded: true,
-                  icon: Icons.tune_rounded,
-                  label: '前往设置与隐私管理',
-                  onPressed: () {
-                    Navigator.of(ctx).pop();
-                    widget.onOpenSettings();
-                  },
-                ),
-              ],
+              ),
             ),
-          ),
-        );
-      },
+          );
+        },
+      ),
     );
   }
 
@@ -616,11 +709,49 @@ class _LiveMapScreenState extends ConsumerState<LiveMapScreen>
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<LvAppState>(lvAppProvider, (previous, next) {
+      if (previous == null) return;
+      if (previous.session.mapEngine != next.session.mapEngine) {
+        final target = next.session.isSoloMode
+            ? next.myState.point
+            : (next.session.isDemoMode || next.hasReceivedPartnerLocation
+                ? next.partnerState.point
+                : next.myState.point);
+        _recenterTo(target, next.session.mapEngine, zoom: 15.0);
+        return;
+      }
+      if (previous.session.isSoloMode != next.session.isSoloMode) {
+        final target = next.session.isSoloMode
+            ? next.myState.point
+            : (next.session.isDemoMode || next.hasReceivedPartnerLocation
+                ? next.partnerState.point
+                : next.myState.point);
+        _recenterTo(target, next.session.mapEngine, zoom: 15.0);
+        return;
+      }
+      if (!previous.hasMyRealLocation &&
+          next.hasMyRealLocation &&
+          (next.session.isSoloMode || !next.hasReceivedPartnerLocation)) {
+        _recenterTo(next.myState.point, next.session.mapEngine, zoom: 15.5);
+        return;
+      }
+      if (!previous.hasReceivedPartnerLocation &&
+          next.hasReceivedPartnerLocation &&
+          !next.session.isSoloMode) {
+        _recenterTo(
+          next.partnerState.point,
+          next.session.mapEngine,
+          zoom: 15.2,
+        );
+      }
+    });
+
     final app = ref.watch(lvAppProvider);
     final adapter = MapProviderAdapter.forEngine(app.session.mapEngine);
+    final isSolo = app.session.isSoloMode;
     final isPartnerReady =
-        app.session.isDemoMode || app.hasReceivedPartnerLocation;
-    final showMyPin = app.session.isDemoMode || app.hasMyRealLocation;
+        !isSolo && (app.session.isDemoMode || app.hasReceivedPartnerLocation);
+    final showMyPin = isSolo || app.session.isDemoMode || app.hasMyRealLocation;
 
     final GeoPoint mapCenterWgs;
     final double mapZoom;
@@ -635,16 +766,18 @@ class _LiveMapScreenState extends ConsumerState<LiveMapScreen>
       mapZoom = 15.0;
     } else {
       mapCenterWgs = app.myState.point;
-      mapZoom = 14.5;
+      mapZoom = 14.8;
     }
 
     final topPadding = MediaQuery.of(context).padding.top;
-    final topStatusLabel = app.session.isDemoMode
-        ? '演示体验'
-        : (isPartnerReady ? '已守护' : '等待同步');
-    final liveDotColor = isPartnerReady
-        ? LvColors.limeBright
-        : LvColors.warningAmber;
+    final topStatusLabel = isSolo
+        ? '个人守护'
+        : (app.session.isDemoMode
+            ? '演示体验'
+            : (isPartnerReady ? '已守护' : '等待同步'));
+    final liveDotColor = isSolo
+        ? (app.hasMyRealLocation ? LvColors.limeBright : LvColors.warningAmber)
+        : (isPartnerReady ? LvColors.limeBright : LvColors.warningAmber);
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -664,8 +797,8 @@ class _LiveMapScreenState extends ConsumerState<LiveMapScreen>
           if (showMyPin)
             Marker(
               point: adapter.toDisplayLatLng(app.myState.point),
-              width: 124,
-              height: 128,
+              width: 152,
+              height: 132,
               child: LvPartnerMapPin(
                 state: app.myState,
                 isPartner: false,
@@ -679,8 +812,8 @@ class _LiveMapScreenState extends ConsumerState<LiveMapScreen>
           if (isPartnerReady)
             Marker(
               point: adapter.toDisplayLatLng(app.partnerState.point),
-              width: 124,
-              height: 128,
+              width: 152,
+              height: 132,
               child: LvPartnerMapPin(
                 state: app.partnerState,
                 isPartner: true,
@@ -716,11 +849,11 @@ class _LiveMapScreenState extends ConsumerState<LiveMapScreen>
               child: Row(
                 children: [
                   GestureDetector(
-                    onTap: () => _showSafetySheet(context, app),
+                    onTap: () => _showSafetySheet(context),
                     child: Container(
                       padding: const EdgeInsets.fromLTRB(6, 5, 12, 5),
                       decoration: BoxDecoration(
-                        color: Colors.white.withValues(alpha: 0.95),
+                        color: LvColors.cardWhite,
                         borderRadius: BorderRadius.circular(999),
                         border: Border.all(
                           color: LvColors.cardBorder,
@@ -728,47 +861,59 @@ class _LiveMapScreenState extends ConsumerState<LiveMapScreen>
                         ),
                         boxShadow: [
                           BoxShadow(
-                            color: LvColors.charcoal.withValues(alpha: 0.10),
-                            blurRadius: 12,
-                            offset: const Offset(0, 3),
+                            color: LvColors.charcoal.withValues(alpha: 0.08),
+                            blurRadius: 8,
+                            offset: const Offset(0, 2),
                           ),
                         ],
                       ),
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          LvAvatarView(
-                            imageBase64: app.partnerState.avatarImageB64,
-                            avatarKey: app.partnerState.avatarKey,
-                            size: 26,
-                            borderColor: LvColors.limePrimary,
-                            borderWidth: 1.5,
-                            badge: Container(
-                              width: 9,
-                              height: 9,
-                              decoration: BoxDecoration(
-                                color: liveDotColor,
-                                shape: BoxShape.circle,
-                                border: Border.all(
-                                  color: Colors.white,
-                                  width: 1.5,
+                          if (isSolo)
+                            LvAvatarView(
+                              imageBase64: app.myState.avatarImageB64,
+                              avatarKey: app.myState.avatarKey,
+                              size: 26,
+                              borderColor: LvColors.limeDeep,
+                              borderWidth: 1.5,
+                              badge: Container(
+                                width: 9,
+                                height: 9,
+                                decoration: BoxDecoration(
+                                  color: liveDotColor,
+                                  shape: BoxShape.circle,
+                                  border: Border.all(
+                                    color: Colors.white,
+                                    width: 1.5,
+                                  ),
                                 ),
                               ),
+                            )
+                          else
+                            LvCoupleAvatarStack(
+                              myAvatarKey: app.myState.avatarKey,
+                              myAvatarImageB64: app.myState.avatarImageB64,
+                              partnerAvatarKey: app.partnerState.avatarKey,
+                              partnerAvatarImageB64:
+                                  app.partnerState.avatarImageB64,
+                              avatarSize: 26,
+                              statusDotColor: liveDotColor,
                             ),
-                          ),
                           const SizedBox(width: 8),
                           Text(
                             topStatusLabel,
                             style: const TextStyle(
                               color: LvColors.charcoal,
                               fontSize: 13,
-                              fontWeight: FontWeight.w800,
-                              letterSpacing: -0.1,
+                              fontWeight: FontWeight.w700,
                             ),
                           ),
                           const SizedBox(width: 5),
-                          const Icon(
-                            Icons.verified_user_rounded,
+                          Icon(
+                            isSolo
+                                ? Icons.shield_rounded
+                                : Icons.verified_user_rounded,
                             color: LvColors.limeDeep,
                             size: 15,
                           ),
@@ -777,22 +922,35 @@ class _LiveMapScreenState extends ConsumerState<LiveMapScreen>
                     ),
                   ),
                   const Spacer(),
-                  _FloatingCircleBtn(
-                    icon: Icons.notifications_active_rounded,
-                    iconColor: LvColors.coral,
-                    tooltip: '紧急联系',
-                    onTap: () => _showEmergencyDialog(context),
-                  ),
+                  if (isSolo)
+                    _FloatingCircleBtn(
+                      key: const ValueKey('solo-map-pair-btn'),
+                      icon: Icons.favorite_rounded,
+                      iconColor: LvColors.coral,
+                      tooltip: '绑定另一半',
+                      onTap: () => Navigator.of(context).push(
+                        MaterialPageRoute(
+                          builder: (_) => const PairingScreen(),
+                        ),
+                      ),
+                    )
+                  else
+                    _FloatingCircleBtn(
+                      icon: Icons.notifications_active_rounded,
+                      iconColor: LvColors.coral,
+                      tooltip: '紧急联系',
+                      onTap: () => _showEmergencyDialog(context),
+                    ),
                   const SizedBox(width: 8),
                   _FloatingCircleBtn(
-                    icon: Icons.chat_bubble_rounded,
+                    icon: Icons.chat_bubble_outline_rounded,
                     badgeCount: app.unreadTimelineCount,
-                    tooltip: '报备与聊天',
+                    tooltip: isSolo ? '个人报备本' : '报备与聊天',
                     onTap: widget.onOpenChat,
                   ),
                   const SizedBox(width: 8),
                   _FloatingCircleBtn(
-                    icon: Icons.settings_rounded,
+                    icon: Icons.settings_outlined,
                     tooltip: '设置与隐私',
                     onTap: widget.onOpenSettings,
                   ),
@@ -814,11 +972,11 @@ class _LiveMapScreenState extends ConsumerState<LiveMapScreen>
                         ? Container(
                             key: const ValueKey('demo-expanded'),
                             padding: const EdgeInsets.symmetric(
-                              horizontal: 6,
-                              vertical: 5,
+                              horizontal: 5,
+                              vertical: 4,
                             ),
                             decoration: BoxDecoration(
-                              color: Colors.white.withValues(alpha: 0.93),
+                              color: LvColors.cardWhite,
                               borderRadius: BorderRadius.circular(999),
                               border: Border.all(
                                 color: LvColors.cardBorder,
@@ -827,9 +985,9 @@ class _LiveMapScreenState extends ConsumerState<LiveMapScreen>
                               boxShadow: [
                                 BoxShadow(
                                   color: LvColors.charcoal
-                                      .withValues(alpha: 0.08),
-                                  blurRadius: 10,
-                                  offset: const Offset(0, 3),
+                                      .withValues(alpha: 0.06),
+                                  blurRadius: 8,
+                                  offset: const Offset(0, 2),
                                 ),
                               ],
                             ),
@@ -841,7 +999,7 @@ class _LiveMapScreenState extends ConsumerState<LiveMapScreen>
                                   _DemoActionPill(
                                     icon: Icons.play_arrow_rounded,
                                     label: '模拟对方移动/报备',
-                                    backgroundColor: LvColors.limeTint,
+                                    backgroundColor: LvColors.surfaceBg,
                                     foregroundColor: LvColors.charcoal,
                                     iconColor: LvColors.limeDeep,
                                     onTap: () async {
@@ -856,16 +1014,28 @@ class _LiveMapScreenState extends ConsumerState<LiveMapScreen>
                                       );
                                     },
                                   ),
-                                  const SizedBox(width: 6),
+                                  const SizedBox(width: 5),
                                   _DemoActionPill(
-                                    icon: Icons.notifications_active_rounded,
+                                    icon: Icons.notifications_active_outlined,
                                     label: '测试收到紧急响铃',
-                                    backgroundColor: LvColors.coralSoft,
+                                    backgroundColor: LvColors.surfaceBg,
                                     foregroundColor: LvColors.charcoal,
                                     iconColor: LvColors.coral,
                                     onTap: () => ref
                                         .read(lvAppProvider.notifier)
                                         .simulateIncomingEmergency(),
+                                  ),
+                                  const SizedBox(width: 5),
+                                  _DemoActionPill(
+                                    key: const ValueKey('demo-switch-solo-pill'),
+                                    icon: Icons.person_outline_rounded,
+                                    label: '单人真实模式',
+                                    backgroundColor: LvColors.surfaceBg,
+                                    foregroundColor: LvColors.charcoal,
+                                    iconColor: LvColors.charcoalSoft,
+                                    onTap: () => ref
+                                        .read(lvAppProvider.notifier)
+                                        .enterSoloMode(),
                                   ),
                                   const SizedBox(width: 4),
                                   GestureDetector(
@@ -873,9 +1043,9 @@ class _LiveMapScreenState extends ConsumerState<LiveMapScreen>
                                       () => _demoStripExpanded = false,
                                     ),
                                     child: Container(
-                                      width: 26,
-                                      height: 26,
-                                      decoration: BoxDecoration(
+                                      width: 24,
+                                      height: 24,
+                                      decoration: const BoxDecoration(
                                         color: LvColors.surfaceBg,
                                         shape: BoxShape.circle,
                                       ),
@@ -900,7 +1070,7 @@ class _LiveMapScreenState extends ConsumerState<LiveMapScreen>
                                 vertical: 6,
                               ),
                               decoration: BoxDecoration(
-                                color: Colors.white.withValues(alpha: 0.93),
+                                color: LvColors.cardWhite,
                                 borderRadius: BorderRadius.circular(999),
                                 border: Border.all(
                                   color: LvColors.cardBorder,
@@ -909,8 +1079,8 @@ class _LiveMapScreenState extends ConsumerState<LiveMapScreen>
                                 boxShadow: [
                                   BoxShadow(
                                     color: LvColors.charcoal
-                                        .withValues(alpha: 0.08),
-                                    blurRadius: 8,
+                                        .withValues(alpha: 0.06),
+                                    blurRadius: 6,
                                     offset: const Offset(0, 2),
                                   ),
                                 ],
@@ -918,16 +1088,17 @@ class _LiveMapScreenState extends ConsumerState<LiveMapScreen>
                               child: const Row(
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
-                                  LvSparkleDoodle(
+                                  Icon(
+                                    Icons.tune_rounded,
                                     size: 13,
-                                    color: LvColors.coral,
+                                    color: LvColors.limeDeep,
                                   ),
                                   SizedBox(width: 5),
                                   Text(
                                     '互动演示',
                                     style: TextStyle(
                                       fontSize: 11.5,
-                                      fontWeight: FontWeight.w700,
+                                      fontWeight: FontWeight.w600,
                                       color: LvColors.charcoal,
                                     ),
                                   ),
@@ -952,39 +1123,47 @@ class _LiveMapScreenState extends ConsumerState<LiveMapScreen>
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  _FloatingCircleBtn(
-                    icon: Icons.people_alt_rounded,
-                    backgroundColor: Colors.white,
-                    iconColor: LvColors.charcoal,
-                    borderColor: LvColors.cardBorder,
-                    tooltip: '双人同框',
-                    onTap: () => _fitBothPartners(
-                      app: app,
-                      isPartnerReady: isPartnerReady,
-                      showMyPin: showMyPin,
-                      topPadding: topPadding,
-                      sheetHeight: effectiveExtent * maxHeight,
+                  if (!isSolo) ...[
+                    _FloatingCircleBtn(
+                      icon: Icons.people_alt_rounded,
+                      backgroundColor: Colors.white,
+                      iconColor: LvColors.charcoal,
+                      borderColor: LvColors.cardBorder,
+                      tooltip: '双人同框',
+                      onTap: () => _fitBothPartners(
+                        app: app,
+                        isPartnerReady: isPartnerReady,
+                        showMyPin: showMyPin,
+                        topPadding: topPadding,
+                        sheetHeight: effectiveExtent * maxHeight,
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 10),
+                    const SizedBox(height: 10),
+                  ],
                   _FloatingCircleBtn(
                     icon: Icons.my_location_rounded,
                     backgroundColor: Colors.white,
                     iconColor: LvColors.charcoal,
                     borderColor: LvColors.cardBorder,
                     tooltip: isPartnerReady ? '回到另一半位置' : '回到我的位置',
-                    onTap: () => _recenterTo(
-                      isPartnerReady
-                          ? app.partnerState.point
-                          : app.myState.point,
-                      app.session.mapEngine,
-                    ),
+                    onTap: () {
+                      if (isSolo && !app.hasMyRealLocation) {
+                        _refreshMyLocation();
+                      } else {
+                        _recenterTo(
+                          isPartnerReady
+                              ? app.partnerState.point
+                              : app.myState.point,
+                          app.session.mapEngine,
+                        );
+                      }
+                    },
                   ),
                 ],
               ),
             ),
 
-            // Silky DraggableScrollableSheet for Distance Banner, Partner Card & Quick Pokes
+            // Silky DraggableScrollableSheet for Distance Banner, Partner/Self Card & Quick Pokes
             NotificationListener<DraggableScrollableNotification>(
               onNotification: (notification) {
                 if ((_currentSheetExtent == null) ||
@@ -1006,19 +1185,19 @@ class _LiveMapScreenState extends ConsumerState<LiveMapScreen>
                     decoration: BoxDecoration(
                       color: LvColors.surfaceBg,
                       borderRadius: const BorderRadius.vertical(
-                        top: Radius.circular(28),
+                        top: Radius.circular(26),
                       ),
-                      border: Border(
+                      border: const Border(
                         top: BorderSide(
-                          color: LvColors.charcoal.withValues(alpha: 0.08),
+                          color: LvColors.cardBorder,
                           width: 1,
                         ),
                       ),
                       boxShadow: [
                         BoxShadow(
-                          color: LvColors.charcoal.withValues(alpha: 0.10),
-                          blurRadius: 22,
-                          offset: const Offset(0, -6),
+                          color: LvColors.charcoal.withValues(alpha: 0.07),
+                          blurRadius: 14,
+                          offset: const Offset(0, -4),
                         ),
                       ],
                     ),
@@ -1042,19 +1221,56 @@ class _LiveMapScreenState extends ConsumerState<LiveMapScreen>
                             ),
                           ),
 
-                          // Signature Neon-Lime Distance Banner + Anniversary Badge
-                          _DistanceBannerCard(
-                            distanceText: app.formattedDistance,
-                            statusLabel: app.session.isDemoMode
-                                ? '在一起守护中'
-                                : (isPartnerReady ? '在一起守护中' : '等待同步'),
-                            daysTogether: app.daysTogether,
-                            onTap: () => _showSafetySheet(context, app),
-                          ),
+                          // Signature Neon-Lime Banner (Solo Personal Guard vs Couple Distance)
+                          if (isSolo)
+                            _SoloBannerCard(
+                              myState: app.myState,
+                              hasRealLocation: app.hasMyRealLocation,
+                              onTapCard: () => _showSafetySheet(context),
+                              onPairPartner: () => Navigator.of(context).push(
+                                MaterialPageRoute(
+                                  builder: (_) => const PairingScreen(),
+                                ),
+                              ),
+                            )
+                          else
+                            _DistanceBannerCard(
+                              distanceText: app.formattedDistance,
+                              statusLabel: app.session.isDemoMode
+                                  ? '在一起守护中'
+                                  : (isPartnerReady ? '在一起守护中' : '等待同步'),
+                              daysTogether: app.daysTogether,
+                              onTap: () => _showSafetySheet(context),
+                            ),
                           const SizedBox(height: 10),
 
-                          // Partner Location & Device Card OR Warm Cloud Empty State
-                          if (isPartnerReady)
+                          // Solo Live Self Card OR Partner Location Card OR Warm Cloud Empty State
+                          if (isSolo)
+                            _SoloMyStatusCard(
+                              myState: app.myState,
+                              hasRealLocation: app.hasMyRealLocation,
+                              updatedAgo: formatLocationFreshness(
+                                app.myState.updatedAt,
+                              ),
+                              freshnessColor: _freshnessDotColor(
+                                app.myState.updatedAt,
+                              ),
+                              isRefreshing: _isRefreshingSelf,
+                              onRefresh: _refreshMyLocation,
+                              onOpenChat: widget.onOpenChat,
+                              onOpenPermissions: () =>
+                                  Navigator.of(context).push(
+                                MaterialPageRoute(
+                                  builder: (_) =>
+                                      const PermissionWizardScreen(),
+                                ),
+                              ),
+                              onFocusPin: () => _recenterTo(
+                                app.myState.point,
+                                app.session.mapEngine,
+                              ),
+                            )
+                          else if (isPartnerReady)
                             _PartnerStatusCard(
                               partner: app.partnerState,
                               updatedAgo: formatLocationFreshness(
@@ -1089,30 +1305,24 @@ class _LiveMapScreenState extends ConsumerState<LiveMapScreen>
                           // Expanded section: tactile "我的状态" live mood trigger
                           _MyMoodStripChip(
                             myState: app.myState,
+                            isSolo: isSolo,
                             onTap: () => _showMyMoodPickerSheet(context),
                           ),
 
                           const SizedBox(height: 14),
 
-                          // Expanded section: tactile quick-poke care strip
-                          const Padding(
-                            padding: EdgeInsets.only(left: 4, bottom: 8),
-                            child: Row(
-                              children: [
-                                LvSparkleDoodle(
-                                  size: 14,
-                                  color: LvColors.coral,
-                                ),
-                                SizedBox(width: 6),
-                                Text(
-                                  '戳一下 · 传递此刻的小关心',
-                                  style: TextStyle(
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.w800,
-                                    color: LvColors.charcoal,
-                                  ),
-                                ),
-                              ],
+                          // Expanded section: tactile quick-poke / personal check-in strip
+                          Padding(
+                            padding: const EdgeInsets.only(left: 4, bottom: 8),
+                            child: Text(
+                              isSolo
+                                  ? '记一笔 · 快速日常打卡'
+                                  : '戳一下 · 传递此刻的小关心',
+                              style: const TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w700,
+                                color: LvColors.charcoal,
+                              ),
                             ),
                           ),
                           SizedBox(
@@ -1139,7 +1349,13 @@ class _LiveMapScreenState extends ConsumerState<LiveMapScreen>
 
                           // Subtle privacy & fingerprint reassurance row
                           GestureDetector(
-                            onTap: () => _showSafetySheet(context, app),
+                            onTap: isSolo
+                                ? () => Navigator.of(context).push(
+                                      MaterialPageRoute(
+                                        builder: (_) => const PairingScreen(),
+                                      ),
+                                    )
+                                : () => _showSafetySheet(context),
                             child: Container(
                               width: double.infinity,
                               padding: const EdgeInsets.symmetric(
@@ -1156,15 +1372,21 @@ class _LiveMapScreenState extends ConsumerState<LiveMapScreen>
                               ),
                               child: Row(
                                 children: [
-                                  const Icon(
-                                    Icons.verified_user_outlined,
+                                  Icon(
+                                    isSolo
+                                        ? Icons.favorite_outline_rounded
+                                        : Icons.verified_user_outlined,
                                     size: 16,
-                                    color: LvColors.limeDeep,
+                                    color: isSolo
+                                        ? LvColors.coral
+                                        : LvColors.limeDeep,
                                   ),
                                   const SizedBox(width: 8),
                                   Expanded(
                                     child: Text(
-                                      '仅彼此可见 · 安全核对码 ${app.session.safetyFingerprint}',
+                                      isSolo
+                                          ? '单人本地模式 · 数据仅存本机，随时可绑定另一半'
+                                          : '仅彼此可见 · 安全核对码 ${app.session.safetyFingerprint}',
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: const TextStyle(
@@ -1197,6 +1419,353 @@ class _LiveMapScreenState extends ConsumerState<LiveMapScreen>
   }
 }
 
+class _SoloBannerCard extends StatelessWidget {
+  const _SoloBannerCard({
+    required this.myState,
+    required this.hasRealLocation,
+    required this.onTapCard,
+    required this.onPairPartner,
+  });
+
+  final PartnerLiveState myState;
+  final bool hasRealLocation;
+  final VoidCallback onTapCard;
+  final VoidCallback onPairPartner;
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onTap: onTapCard,
+      child: Container(
+        key: const ValueKey('solo-banner-card'),
+        width: double.infinity,
+        padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 12),
+        decoration: BoxDecoration(
+          gradient: LvColors.limeBannerGradient,
+          borderRadius: BorderRadius.circular(20),
+          border: Border.all(
+            color: LvColors.limeDeep.withValues(alpha: 0.18),
+            width: 1,
+          ),
+        ),
+        child: Row(
+          children: [
+            LvAvatarView(
+              imageBase64: myState.avatarImageB64,
+              avatarKey: myState.avatarKey,
+              size: 42,
+              borderColor: Colors.white,
+              borderWidth: 2,
+            ),
+            const SizedBox(width: 11),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Row(
+                    children: [
+                      Flexible(
+                        child: Text(
+                          '${myState.nickname} · 个人守护',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 15.5,
+                            fontWeight: FontWeight.w700,
+                            color: LvColors.charcoal,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    hasRealLocation
+                        ? myState.placeName
+                        : '单人本地模式 · 开启定位即可记录实时足迹',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w500,
+                      color: LvColors.charcoalSoft,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            GestureDetector(
+              onTap: onPairPartner,
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 11,
+                  vertical: 6,
+                ),
+                decoration: BoxDecoration(
+                  color: LvColors.charcoal,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: const Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.favorite_rounded,
+                      size: 12,
+                      color: LvColors.limePrimary,
+                    ),
+                    SizedBox(width: 4),
+                    Text(
+                      '绑定另一半',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _SoloMyStatusCard extends StatelessWidget {
+  const _SoloMyStatusCard({
+    required this.myState,
+    required this.hasRealLocation,
+    required this.updatedAgo,
+    required this.freshnessColor,
+    required this.isRefreshing,
+    required this.onRefresh,
+    required this.onOpenChat,
+    required this.onOpenPermissions,
+    required this.onFocusPin,
+  });
+
+  final PartnerLiveState myState;
+  final bool hasRealLocation;
+  final String updatedAgo;
+  final Color freshnessColor;
+  final bool isRefreshing;
+  final VoidCallback onRefresh;
+  final VoidCallback onOpenChat;
+  final VoidCallback onOpenPermissions;
+  final VoidCallback onFocusPin;
+
+  @override
+  Widget build(BuildContext context) {
+    return LvSurfaceCard(
+      padding: const EdgeInsets.fromLTRB(14, 13, 14, 13),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          GestureDetector(
+            onTap: onFocusPin,
+            behavior: HitTestBehavior.opaque,
+            child: Row(
+              children: [
+                LvAvatarView(
+                  imageBase64: myState.avatarImageB64,
+                  avatarKey: myState.avatarKey,
+                  size: 42,
+                  borderColor: LvColors.coral,
+                  borderWidth: 2,
+                ),
+                const SizedBox(width: 11),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Flexible(
+                            child: Text(
+                              hasRealLocation ? '我的实时位置' : '我的本机状态',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 15.5,
+                                fontWeight: FontWeight.w800,
+                                color: LvColors.textPrimary,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          LvPillBadge(
+                            label: myState.motionMode.label,
+                            backgroundColor: LvColors.limeTint,
+                            foregroundColor: LvColors.limeDeep,
+                            fontSize: 10,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 7,
+                              vertical: 2.5,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 3),
+                      Row(
+                        children: [
+                          const Icon(
+                            Icons.location_on_rounded,
+                            size: 13,
+                            color: LvColors.coral,
+                          ),
+                          const SizedBox(width: 3),
+                          Expanded(
+                            child: Text(
+                              myState.placeName,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w500,
+                                color: LvColors.textSecondary,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      Row(
+                        children: [
+                          Container(
+                            width: 6,
+                            height: 6,
+                            decoration: BoxDecoration(
+                              color: freshnessColor,
+                              shape: BoxShape.circle,
+                            ),
+                          ),
+                          const SizedBox(width: 5),
+                          Expanded(
+                            child: Text(
+                              updatedAgo,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                                color: LvColors.textMuted,
+                                height: 1.1,
+                              ),
+                            ),
+                          ),
+                          if (myState.moodId != null &&
+                              myState.moodId!.isNotEmpty) ...[
+                            const SizedBox(width: 8),
+                            LvMoodBadge(
+                              moodId: myState.moodId!,
+                              size: 22,
+                              showLabel: true,
+                            ),
+                          ],
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 11),
+
+          // 3-column device metrics strip: Model | Network | Battery
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: LvColors.surfaceBg,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: LvColors.cardBorder, width: 1),
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: _DeviceMetricChip(
+                    icon: Icons.phone_iphone_rounded,
+                    text: myState.deviceModel,
+                  ),
+                ),
+                Container(width: 1, height: 14, color: LvColors.divider),
+                Expanded(
+                  child: _DeviceMetricChip(
+                    icon: myState.networkKind == NetworkKind.wifi
+                        ? Icons.wifi_rounded
+                        : Icons.signal_cellular_alt_rounded,
+                    text: myState.networkDisplay,
+                  ),
+                ),
+                Container(width: 1, height: 14, color: LvColors.divider),
+                Expanded(
+                  child: _DeviceMetricChip(
+                    icon: myState.isCharging
+                        ? Icons.battery_charging_full_rounded
+                        : Icons.battery_std_rounded,
+                    iconColor: myState.batteryPct > 0 && myState.batteryPct <= 20
+                        ? LvColors.dangerRed
+                        : LvColors.limeDeep,
+                    text: myState.batteryPct > 0
+                        ? '${myState.batteryPct}%'
+                        : '--%',
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+
+          // Action row: Refresh GPS + Personal Report Diary + Permission Health
+          Row(
+            children: [
+              LvTactileButton(
+                height: 41,
+                padding: const EdgeInsets.symmetric(horizontal: 13),
+                icon: Icons.my_location_rounded,
+                label: '刷新定位',
+                backgroundColor: LvColors.surfaceBg,
+                foregroundColor: LvColors.charcoal,
+                borderColor: LvColors.cardBorder,
+                loading: isRefreshing,
+                onPressed: onRefresh,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: LvTactileButton(
+                  height: 41,
+                  expanded: true,
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  icon: Icons.auto_stories_rounded,
+                  label: '个人报备本',
+                  backgroundColor: LvColors.charcoal,
+                  foregroundColor: Colors.white,
+                  onPressed: onOpenChat,
+                ),
+              ),
+              const SizedBox(width: 8),
+              LvTactileButton(
+                height: 41,
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                icon: Icons.health_and_safety_outlined,
+                label: '权限体检',
+                backgroundColor: LvColors.surfaceBg,
+                foregroundColor: LvColors.charcoal,
+                borderColor: LvColors.cardBorder,
+                onPressed: onOpenPermissions,
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _DistanceBannerCard extends StatelessWidget {
   const _DistanceBannerCard({
     required this.distanceText,
@@ -1216,25 +1785,18 @@ class _DistanceBannerCard extends StatelessWidget {
       onTap: onTap,
       child: Container(
         width: double.infinity,
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+        padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 12),
         decoration: BoxDecoration(
           gradient: LvColors.limeBannerGradient,
-          borderRadius: BorderRadius.circular(22),
+          borderRadius: BorderRadius.circular(20),
           border: Border.all(
-            color: LvColors.charcoal.withValues(alpha: 0.08),
+            color: LvColors.limeDeep.withValues(alpha: 0.18),
             width: 1,
           ),
-          boxShadow: [
-            BoxShadow(
-              color: LvColors.limeDeep.withValues(alpha: 0.16),
-              blurRadius: 14,
-              offset: const Offset(0, 5),
-            ),
-          ],
         ),
         child: Row(
           children: [
-            const LvCoupleHeartsDoodle(size: 42),
+            const LvCoupleHeartsDoodle(size: 38),
             const SizedBox(width: 10),
             Expanded(
               child: Column(
@@ -1248,22 +1810,21 @@ class _DistanceBannerCard extends StatelessWidget {
                       const Text(
                         '我们相距',
                         style: TextStyle(
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w700,
-                          color: LvColors.charcoal,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                          color: LvColors.charcoalSoft,
                         ),
                       ),
-                      const SizedBox(width: 7),
+                      const SizedBox(width: 6),
                       Flexible(
                         child: Text(
                           distanceText,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
-                            fontSize: 22,
-                            fontWeight: FontWeight.w900,
+                            fontSize: 21,
+                            fontWeight: FontWeight.w800,
                             color: LvColors.charcoal,
-                            letterSpacing: 0.2,
                           ),
                         ),
                       ),
@@ -1277,10 +1838,10 @@ class _DistanceBannerCard extends StatelessWidget {
                         vertical: 2.5,
                       ),
                       decoration: BoxDecoration(
-                        color: Colors.white.withValues(alpha: 0.72),
+                        color: LvColors.cardWhite,
                         borderRadius: BorderRadius.circular(999),
                         border: Border.all(
-                          color: LvColors.charcoal.withValues(alpha: 0.07),
+                          color: LvColors.limeDeep.withValues(alpha: 0.14),
                           width: 0.8,
                         ),
                       ),
@@ -1300,9 +1861,9 @@ class _DistanceBannerCard extends StatelessWidget {
                               overflow: TextOverflow.ellipsis,
                               style: const TextStyle(
                                 fontSize: 11,
-                                fontWeight: FontWeight.w800,
+                                fontWeight: FontWeight.w600,
                                 color: LvColors.charcoal,
-                                height: 1.1,
+                                height: 1.15,
                               ),
                             ),
                           ),
@@ -1317,19 +1878,30 @@ class _DistanceBannerCard extends StatelessWidget {
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
               decoration: BoxDecoration(
-                color: Colors.white.withValues(alpha: 0.72),
+                color: LvColors.cardWhite,
                 borderRadius: BorderRadius.circular(999),
+                border: Border.all(
+                  color: LvColors.limeDeep.withValues(alpha: 0.14),
+                  width: 0.8,
+                ),
               ),
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  const LvSparkleDoodle(size: 12, color: LvColors.coral),
-                  const SizedBox(width: 4),
+                  Container(
+                    width: 6,
+                    height: 6,
+                    decoration: const BoxDecoration(
+                      color: LvColors.limeDeep,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                  const SizedBox(width: 5),
                   Text(
                     statusLabel,
                     style: const TextStyle(
                       fontSize: 11,
-                      fontWeight: FontWeight.w800,
+                      fontWeight: FontWeight.w600,
                       color: LvColors.charcoal,
                     ),
                   ),
@@ -1528,36 +2100,37 @@ class _PartnerStatusCard extends StatelessWidget {
           Row(
             children: [
               LvTactileButton(
-                height: 42,
+                height: 41,
                 padding: const EdgeInsets.symmetric(horizontal: 14),
-                icon: Icons.near_me_rounded,
+                icon: Icons.near_me_outlined,
                 label: '导航',
-                backgroundColor: LvColors.charcoal,
-                foregroundColor: Colors.white,
+                backgroundColor: LvColors.surfaceBg,
+                foregroundColor: LvColors.charcoal,
+                borderColor: LvColors.cardBorder,
                 onPressed: onNavigate,
               ),
               const SizedBox(width: 8),
               Expanded(
                 child: LvTactileButton(
-                  height: 42,
+                  height: 41,
                   expanded: true,
                   padding: const EdgeInsets.symmetric(horizontal: 12),
                   icon: Icons.chat_bubble_outline_rounded,
                   label: '报备 & 聊天',
-                  backgroundColor: LvColors.limePrimary,
-                  foregroundColor: LvColors.charcoal,
+                  backgroundColor: LvColors.charcoal,
+                  foregroundColor: Colors.white,
                   onPressed: onOpenChat,
                 ),
               ),
               const SizedBox(width: 8),
               LvTactileButton(
-                height: 42,
+                height: 41,
                 padding: const EdgeInsets.symmetric(horizontal: 12),
-                leading: const LvSparkleDoodle(size: 14, color: LvColors.coral),
+                icon: Icons.favorite_border_rounded,
                 label: '戳一戳',
-                backgroundColor: LvColors.coralSoft,
+                backgroundColor: LvColors.surfaceBg,
                 foregroundColor: LvColors.charcoal,
-                borderColor: LvColors.coral.withValues(alpha: 0.25),
+                borderColor: LvColors.cardBorder,
                 loading: isPoking,
                 onPressed: onPoke,
               ),
@@ -1673,19 +2246,12 @@ class _QuickPokeTile extends StatelessWidget {
     return GestureDetector(
       onTap: onTap,
       child: Container(
-        width: 78,
+        width: 76,
         padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 7),
         decoration: BoxDecoration(
           color: LvColors.cardWhite,
-          borderRadius: BorderRadius.circular(18),
+          borderRadius: BorderRadius.circular(16),
           border: Border.all(color: LvColors.cardBorder, width: 1),
-          boxShadow: [
-            BoxShadow(
-              color: LvColors.charcoal.withValues(alpha: 0.03),
-              blurRadius: 6,
-              offset: const Offset(0, 2),
-            ),
-          ],
         ),
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
@@ -1698,7 +2264,7 @@ class _QuickPokeTile extends StatelessWidget {
               overflow: TextOverflow.ellipsis,
               style: const TextStyle(
                 fontSize: 11,
-                fontWeight: FontWeight.w700,
+                fontWeight: FontWeight.w600,
                 color: LvColors.charcoal,
               ),
             ),
@@ -1711,6 +2277,7 @@ class _QuickPokeTile extends StatelessWidget {
 
 class _DemoActionPill extends StatelessWidget {
   const _DemoActionPill({
+    super.key,
     required this.icon,
     required this.label,
     required this.backgroundColor,
@@ -1732,10 +2299,11 @@ class _DemoActionPill extends StatelessWidget {
       onTap: onTap,
       behavior: HitTestBehavior.opaque,
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5.5),
         decoration: BoxDecoration(
           color: backgroundColor,
           borderRadius: BorderRadius.circular(999),
+          border: Border.all(color: LvColors.cardBorder, width: 0.8),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
@@ -1746,7 +2314,7 @@ class _DemoActionPill extends StatelessWidget {
               label,
               style: TextStyle(
                 fontSize: 11.5,
-                fontWeight: FontWeight.w800,
+                fontWeight: FontWeight.w600,
                 color: foregroundColor,
               ),
             ),
@@ -1759,12 +2327,13 @@ class _DemoActionPill extends StatelessWidget {
 
 class _FloatingCircleBtn extends StatelessWidget {
   const _FloatingCircleBtn({
+    super.key,
     required this.icon,
     required this.onTap,
     this.tooltip,
-    this.backgroundColor = LvColors.charcoal,
-    this.iconColor = Colors.white,
-    this.borderColor,
+    this.backgroundColor = LvColors.cardWhite,
+    this.iconColor = LvColors.charcoal,
+    this.borderColor = LvColors.cardBorder,
     this.badgeCount = 0,
   });
 
@@ -1786,23 +2355,23 @@ class _FloatingCircleBtn extends StatelessWidget {
           clipBehavior: Clip.none,
           children: [
             Container(
-              width: 42,
-              height: 42,
+              width: 40,
+              height: 40,
               decoration: BoxDecoration(
-                color: backgroundColor.withValues(alpha: 0.94),
+                color: backgroundColor,
                 shape: BoxShape.circle,
                 border: borderColor != null
                     ? Border.all(color: borderColor!, width: 1)
                     : null,
                 boxShadow: [
                   BoxShadow(
-                    color: LvColors.charcoal.withValues(alpha: 0.14),
-                    blurRadius: 10,
-                    offset: const Offset(0, 3),
+                    color: LvColors.charcoal.withValues(alpha: 0.08),
+                    blurRadius: 8,
+                    offset: const Offset(0, 2),
                   ),
                 ],
               ),
-              child: Icon(icon, color: iconColor, size: 20),
+              child: Icon(icon, color: iconColor, size: 19),
             ),
             if (badgeCount > 0)
               Positioned(
@@ -1864,7 +2433,7 @@ class _DeviceMetricChip extends StatelessWidget {
             overflow: TextOverflow.ellipsis,
             style: const TextStyle(
               fontSize: 12,
-              fontWeight: FontWeight.w700,
+              fontWeight: FontWeight.w600,
               color: LvColors.textPrimary,
             ),
           ),
@@ -1878,10 +2447,12 @@ class _MyMoodStripChip extends StatelessWidget {
   const _MyMoodStripChip({
     required this.myState,
     required this.onTap,
+    this.isSolo = false,
   });
 
   final PartnerLiveState myState;
   final VoidCallback onTap;
+  final bool isSolo;
 
   @override
   Widget build(BuildContext context) {
@@ -1901,12 +2472,12 @@ class _MyMoodStripChip extends StatelessWidget {
             borderWidth: 1.8,
           ),
           const SizedBox(width: 10),
-          const Expanded(
+          Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
               children: [
-                Text(
+                const Text(
                   '我的状态',
                   style: TextStyle(
                     fontSize: 13.5,
@@ -1915,10 +2486,12 @@ class _MyMoodStripChip extends StatelessWidget {
                   ),
                 ),
                 Text(
-                  '点此更新此刻心情，让 Ta 一眼看见',
+                  isSolo
+                      ? '点此更新此刻心情，记录到个人报备本'
+                      : '点此更新此刻心情，让 Ta 一眼看见',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
+                  style: const TextStyle(
                     fontSize: 11,
                     fontWeight: FontWeight.w500,
                     color: LvColors.textSecondary,
@@ -1978,18 +2551,11 @@ class _MoodPickerTile extends StatelessWidget {
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 12),
         decoration: BoxDecoration(
           color: selected ? preset.tintColor : LvColors.cardWhite,
-          borderRadius: BorderRadius.circular(20),
+          borderRadius: BorderRadius.circular(18),
           border: Border.all(
             color: selected ? LvColors.charcoal : LvColors.cardBorder,
-            width: selected ? 1.8 : 1.0,
+            width: selected ? 1.5 : 1.0,
           ),
-          boxShadow: [
-            BoxShadow(
-              color: LvColors.charcoal.withValues(alpha: selected ? 0.08 : 0.03),
-              blurRadius: selected ? 10 : 6,
-              offset: const Offset(0, 3),
-            ),
-          ],
         ),
         child: Stack(
           clipBehavior: Clip.none,
@@ -2000,7 +2566,7 @@ class _MoodPickerTile extends StatelessWidget {
               children: [
                 LvMoodBadge(
                   moodId: preset.id,
-                  size: 40,
+                  size: 38,
                   showLabel: false,
                 ),
                 const SizedBox(height: 7),
@@ -2010,7 +2576,7 @@ class _MoodPickerTile extends StatelessWidget {
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     fontSize: 12.5,
-                    fontWeight: selected ? FontWeight.w900 : FontWeight.w700,
+                    fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
                     color: LvColors.charcoal,
                   ),
                 ),

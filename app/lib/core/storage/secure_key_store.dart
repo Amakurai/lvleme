@@ -74,7 +74,16 @@ class SecureKeyStore {
 
   Future<AppConfig> loadRuntimeConfig() async {
     var config = AppConfig.fromEnvironment;
-    if (inMemoryOnly) return config;
+    if (inMemoryOnly) {
+      final url = _memoryFallback[_kSupabaseUrl];
+      final anon = _memoryFallback[_kSupabaseAnonKey];
+      final amap = _memoryFallback[_kAmapWebKey];
+      return config.copyWith(
+        supabaseUrl: url,
+        supabaseAnonKey: anon,
+        amapWebKey: amap,
+      );
+    }
     try {
       final prefs = await SharedPreferences.getInstance();
       final url = prefs.getString(_kSupabaseUrl);
@@ -96,11 +105,18 @@ class SecureKeyStore {
     required String supabaseAnonKey,
     required String amapWebKey,
   }) async {
+    final cleanUrl = supabaseUrl.trim();
+    final cleanAnon = supabaseAnonKey.trim();
+    final cleanAmap = amapWebKey.trim();
+    _memoryFallback[_kSupabaseUrl] = cleanUrl;
+    _memoryFallback[_kSupabaseAnonKey] = cleanAnon;
+    _memoryFallback[_kAmapWebKey] = cleanAmap;
+    if (inMemoryOnly) return;
     try {
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(_kSupabaseUrl, supabaseUrl.trim());
-      await prefs.setString(_kSupabaseAnonKey, supabaseAnonKey.trim());
-      await prefs.setString(_kAmapWebKey, amapWebKey.trim());
+      await prefs.setString(_kSupabaseUrl, cleanUrl);
+      await prefs.setString(_kSupabaseAnonKey, cleanAnon);
+      await prefs.setString(_kAmapWebKey, cleanAmap);
     } catch (_) {
       // Ignore in headless tests.
     }

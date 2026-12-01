@@ -12,6 +12,7 @@ import '../../core/models/lv_models.dart';
 import '../../core/state/lv_app_controller.dart';
 import '../../core/theme/lv_illustrations.dart';
 import '../../core/theme/lv_theme.dart';
+import '../auth_pairing/permission_wizard_screen.dart';
 import '../map_live/map_provider_adapter.dart';
 
 /// Footprints / Route History timeline with real dual-partner switching,
@@ -235,7 +236,8 @@ class _FootprintsScreenState extends ConsumerState<FootprintsScreen>
     });
     ref.read(lvAppProvider.notifier).selectDayKey(dayKey);
 
-    final nextReport = app.reportFor(partner: _viewingPartner, dayKey: dayKey);
+    final viewingPartner = app.session.hasPartner ? _viewingPartner : false;
+    final nextReport = app.reportFor(partner: viewingPartner, dayKey: dayKey);
     if (nextReport.trackPoints.isNotEmpty) {
       final mid = nextReport.trackPoints[nextReport.trackPoints.length ~/ 2];
       _moveCameraTo(mid.point, app.session.mapEngine, zoom: 13.4);
@@ -246,12 +248,17 @@ class _FootprintsScreenState extends ConsumerState<FootprintsScreen>
     if (_isRefreshing) return;
     setState(() => _isRefreshing = true);
     try {
-      await ref.read(lvAppProvider.notifier).refreshPartnerSnapshots();
+      final isSolo = ref.read(lvAppProvider).session.isSoloMode;
+      if (isSolo) {
+        await ref.read(lvAppProvider.notifier).refreshMyTelemetryNow();
+      } else {
+        await ref.read(lvAppProvider.notifier).refreshPartnerSnapshots();
+      }
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('已同步最新足迹记录'),
-          duration: Duration(seconds: 2),
+        SnackBar(
+          content: Text(isSolo ? '已刷新本机足迹与位置' : '已同步最新足迹记录'),
+          duration: const Duration(seconds: 2),
         ),
       );
     } finally {
@@ -319,20 +326,37 @@ class _FootprintsScreenState extends ConsumerState<FootprintsScreen>
 
   @override
   Widget build(BuildContext context) {
-    // Handle deep-link focus requests from Auto-Report cards (e.g. "查看轨迹")
+    // Handle deep-link focus requests (e.g. "查看轨迹") & map engine projection changes
     ref.listen<LvAppState>(lvAppProvider, (previous, next) {
+      if (previous != null &&
+          previous.session.mapEngine != next.session.mapEngine) {
+        final viewingPartner =
+            next.session.hasPartner ? _viewingPartner : false;
+        final report = next.reportFor(partner: viewingPartner);
+        final target = report.trackPoints.isNotEmpty
+            ? report.trackPoints[
+                    _playbackIndex.clamp(0, report.trackPoints.length - 1)]
+                .point
+            : (viewingPartner ? next.partnerState.point : next.myState.point);
+        _moveCameraTo(target, next.session.mapEngine, zoom: 13.6);
+      }
+
       final focus = next.pendingFocusPlace;
       if (focus != null &&
           focus.isNotEmpty &&
-          focus != previous?.pendingFocusPlace) {
+          (focus != previous?.pendingFocusPlace ||
+              next.pendingFocusIsPartner != previous?.pendingFocusIsPartner)) {
+        final targetPartner = next.session.hasPartner
+            ? (next.pendingFocusIsPartner ?? true)
+            : false;
         final clusterer = ref.read(stayClustererProvider);
-        final report = next.reportFor(partner: true);
+        final report = next.reportFor(partner: targetPartner);
         final segs = clusterer.extractSegments(report.trackPoints);
         for (var i = 0; i < segs.length; i++) {
           final seg = segs[i];
           if (seg.placeLabel.contains(focus) || focus.contains(seg.placeLabel)) {
             setState(() {
-              _viewingPartner = true;
+              _viewingPartner = targetPartner;
               _highlightedSegmentIndex = i;
             });
             _moveCameraTo(seg.startPoint, next.session.mapEngine, zoom: 15.0);
@@ -344,13 +368,15 @@ class _FootprintsScreenState extends ConsumerState<FootprintsScreen>
 
     final app = ref.watch(lvAppProvider);
     final clusterer = ref.watch(stayClustererProvider);
+    final hasPartner = app.session.hasPartner;
+    final viewingPartner = hasPartner ? _viewingPartner : false;
 
-    final dayKeys = app.sortedDayKeysFor(partner: _viewingPartner);
+    final dayKeys = app.sortedDayKeysFor(partner: viewingPartner);
     final effectiveDayKey = dayKeys.contains(app.selectedDayKey)
         ? app.selectedDayKey
         : dayKeys.last;
     final report =
-        app.reportFor(partner: _viewingPartner, dayKey: effectiveDayKey);
+        app.reportFor(partner: viewingPartner, dayKey: effectiveDayKey);
     final points = report.trackPoints;
     final segments = clusterer.extractSegments(points);
     final placeCallouts = _buildPlaceCallouts(
@@ -359,7 +385,7 @@ class _FootprintsScreenState extends ConsumerState<FootprintsScreen>
       engine: app.session.mapEngine,
     );
 
-    final activePerson = _viewingPartner ? app.partnerState : app.myState;
+    final activePerson = viewingPartner ? app.partnerState : app.myState;
     final adapter = MapProviderAdapter.forEngine(app.session.mapEngine);
     final safePlaybackIdx =
         points.isEmpty ? 0 : _playbackIndex.clamp(0, points.length - 1);
@@ -379,7 +405,7 @@ class _FootprintsScreenState extends ConsumerState<FootprintsScreen>
                   color: Colors.white,
                   shape: BoxShape.circle,
                   border: Border.all(
-                    color: _viewingPartner
+                    color: viewingPartner
                         ? LvColors.limeBright
                         : LvColors.coral,
                     width: 3,
@@ -432,7 +458,7 @@ class _FootprintsScreenState extends ConsumerState<FootprintsScreen>
                   ),
                 ),
 
-                // Top floating header: title pill + dual-partner LvAvatarView toggle + play CTA
+                // Top floating header: title pill + avatar toggle + play CTA
                 Positioned(
                   top: MediaQuery.of(context).padding.top + 10,
                   left: 16,
@@ -442,56 +468,99 @@ class _FootprintsScreenState extends ConsumerState<FootprintsScreen>
                       const LvPillBadge(
                         label: '足迹时光轴',
                         icon: Icons.route_rounded,
-                        backgroundColor: LvColors.charcoal,
-                        foregroundColor: Colors.white,
+                        backgroundColor: LvColors.cardWhite,
+                        foregroundColor: LvColors.charcoal,
+                        borderColor: LvColors.cardBorder,
+                        elevated: true,
                         fontSize: 13,
                         padding: EdgeInsets.symmetric(
-                          horizontal: 13,
+                          horizontal: 12,
                           vertical: 8,
                         ),
                       ),
                       const Spacer(),
-                      // Couple avatar switcher (actually switches partner vs self!)
-                      Container(
-                        padding: const EdgeInsets.all(4),
-                        decoration: BoxDecoration(
-                          color: Colors.white.withValues(alpha: 0.95),
-                          borderRadius: BorderRadius.circular(999),
-                          border: Border.all(
-                            color: LvColors.cardBorder,
-                            width: 1,
+                      if (hasPartner)
+                        // Couple avatar switcher (actually switches partner vs self!)
+                        Container(
+                          padding: const EdgeInsets.all(3),
+                          decoration: BoxDecoration(
+                            color: LvColors.cardWhite,
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(
+                              color: LvColors.cardBorder,
+                              width: 1,
+                            ),
+                            boxShadow: [
+                              BoxShadow(
+                                color: LvColors.charcoal.withValues(alpha: 0.08),
+                                blurRadius: 8,
+                                offset: const Offset(0, 2),
+                              ),
+                            ],
                           ),
-                          boxShadow: [
-                            BoxShadow(
-                              color: LvColors.charcoal.withValues(alpha: 0.10),
-                              blurRadius: 10,
-                              offset: const Offset(0, 3),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              _AvatarToggleChip(
+                                imageBase64: app.partnerState.avatarImageB64,
+                                avatarKey: app.partnerState.avatarKey,
+                                label: 'Ta',
+                                selected: viewingPartner,
+                                activeColor: LvColors.limeSoft,
+                                onTap: () => _switchViewingPerson(true, app),
+                              ),
+                              const SizedBox(width: 4),
+                              _AvatarToggleChip(
+                                imageBase64: app.myState.avatarImageB64,
+                                avatarKey: app.myState.avatarKey,
+                                label: '我',
+                                selected: !viewingPartner,
+                                activeColor: LvColors.coralSoft,
+                                onTap: () => _switchViewingPerson(false, app),
+                              ),
+                            ],
+                          ),
+                        )
+                      else
+                        Container(
+                          padding: const EdgeInsets.fromLTRB(4, 4, 11, 4),
+                          decoration: BoxDecoration(
+                            color: LvColors.cardWhite,
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(
+                              color: LvColors.cardBorder,
+                              width: 1,
                             ),
-                          ],
+                            boxShadow: [
+                              BoxShadow(
+                                color: LvColors.charcoal.withValues(alpha: 0.08),
+                                blurRadius: 8,
+                                offset: const Offset(0, 2),
+                              ),
+                            ],
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              LvAvatarView(
+                                imageBase64: app.myState.avatarImageB64,
+                                avatarKey: app.myState.avatarKey,
+                                size: 28,
+                                borderColor: LvColors.limeDeep,
+                                borderWidth: 1.5,
+                              ),
+                              const SizedBox(width: 6),
+                              const Text(
+                                '我的足迹',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w700,
+                                  color: LvColors.charcoal,
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            _AvatarToggleChip(
-                              imageBase64: app.partnerState.avatarImageB64,
-                              avatarKey: app.partnerState.avatarKey,
-                              label: 'Ta',
-                              selected: _viewingPartner,
-                              activeColor: LvColors.limePrimary,
-                              onTap: () => _switchViewingPerson(true, app),
-                            ),
-                            const SizedBox(width: 4),
-                            _AvatarToggleChip(
-                              imageBase64: app.myState.avatarImageB64,
-                              avatarKey: app.myState.avatarKey,
-                              label: '我',
-                              selected: !_viewingPartner,
-                              activeColor: LvColors.coralSoft,
-                              onTap: () => _switchViewingPerson(false, app),
-                            ),
-                          ],
-                        ),
-                      ),
                       const SizedBox(width: 8),
                       // Trajectory playback trigger
                       GestureDetector(
@@ -503,27 +572,29 @@ class _FootprintsScreenState extends ConsumerState<FootprintsScreen>
                             : null,
                         child: AnimatedContainer(
                           duration: const Duration(milliseconds: 180),
-                          width: 42,
-                          height: 42,
+                          width: 40,
+                          height: 40,
                           decoration: BoxDecoration(
-                            gradient:
-                                canPlay ? LvColors.limeBannerGradient : null,
                             color: canPlay
-                                ? null
-                                : Colors.white.withValues(alpha: 0.85),
+                                ? (_isPlaying
+                                    ? LvColors.limeSoft
+                                    : LvColors.charcoal)
+                                : LvColors.cardWhite,
                             shape: BoxShape.circle,
                             border: Border.all(
                               color: canPlay
-                                  ? Colors.white.withValues(alpha: 0.8)
+                                  ? (_isPlaying
+                                      ? LvColors.limeDeep.withValues(alpha: 0.35)
+                                      : LvColors.charcoal)
                                   : LvColors.cardBorder,
-                              width: 1.5,
+                              width: 1,
                             ),
                             boxShadow: [
                               BoxShadow(
                                 color: LvColors.charcoal
-                                    .withValues(alpha: canPlay ? 0.16 : 0.08),
-                                blurRadius: 10,
-                                offset: const Offset(0, 3),
+                                    .withValues(alpha: canPlay ? 0.12 : 0.06),
+                                blurRadius: 8,
+                                offset: const Offset(0, 2),
                               ),
                             ],
                           ),
@@ -532,9 +603,11 @@ class _FootprintsScreenState extends ConsumerState<FootprintsScreen>
                                 ? Icons.pause_rounded
                                 : Icons.play_arrow_rounded,
                             color: canPlay
-                                ? LvColors.charcoal
+                                ? (_isPlaying
+                                    ? LvColors.charcoal
+                                    : Colors.white)
                                 : LvColors.textMuted,
-                            size: 24,
+                            size: 22,
                           ),
                         ),
                       ),
@@ -588,7 +661,7 @@ class _FootprintsScreenState extends ConsumerState<FootprintsScreen>
                           vertical: 7,
                         ),
                         decoration: BoxDecoration(
-                          color: Colors.white.withValues(alpha: 0.94),
+                          color: LvColors.cardWhite,
                           borderRadius: BorderRadius.circular(999),
                           border: Border.all(
                             color: LvColors.cardBorder,
@@ -596,22 +669,26 @@ class _FootprintsScreenState extends ConsumerState<FootprintsScreen>
                           ),
                           boxShadow: [
                             BoxShadow(
-                              color: LvColors.charcoal.withValues(alpha: 0.08),
-                              blurRadius: 10,
-                              offset: const Offset(0, 3),
+                              color: LvColors.charcoal.withValues(alpha: 0.06),
+                              blurRadius: 6,
+                              offset: const Offset(0, 2),
                             ),
                           ],
                         ),
                         child: const Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            LvSparkleDoodle(size: 13, color: LvColors.coral),
+                            Icon(
+                              Icons.info_outline_rounded,
+                              size: 14,
+                              color: LvColors.textSecondary,
+                            ),
                             SizedBox(width: 6),
                             Text(
                               '这一天还没有采集到轨迹点',
                               style: TextStyle(
                                 fontSize: 12,
-                                fontWeight: FontWeight.w700,
+                                fontWeight: FontWeight.w600,
                                 color: LvColors.charcoal,
                               ),
                             ),
@@ -715,11 +792,20 @@ class _FootprintsScreenState extends ConsumerState<FootprintsScreen>
               ),
               child: points.isEmpty
                   ? _EmptyFootprintsState(
-                      isPartner: _viewingPartner,
-                      personName: activePerson.nickname,
+                      isPartner: viewingPartner,
+                      isSolo: app.session.isSoloMode,
+                      person: activePerson,
                       isDemoMode: app.session.isDemoMode,
                       isRefreshing: _isRefreshing,
                       onRefresh: _refreshFootprints,
+                      onOpenPermissions: app.session.isSoloMode
+                          ? () => Navigator.of(context).push(
+                                MaterialPageRoute(
+                                  builder: (_) =>
+                                      const PermissionWizardScreen(),
+                                ),
+                              )
+                          : null,
                     )
                   : Column(
                       children: [
@@ -732,14 +818,14 @@ class _FootprintsScreenState extends ConsumerState<FootprintsScreen>
                                 imageBase64: activePerson.avatarImageB64,
                                 avatarKey: activePerson.avatarKey,
                                 size: 24,
-                                borderColor: _viewingPartner
+                                borderColor: viewingPartner
                                     ? LvColors.limeBright
                                     : LvColors.coral,
                                 borderWidth: 1.5,
                               ),
                               const SizedBox(width: 8),
                               Text(
-                                '${_viewingPartner ? activePerson.nickname : "我"}的当日轨迹',
+                                '${viewingPartner ? activePerson.nickname : "我"}的当日轨迹',
                                 style: const TextStyle(
                                   fontSize: 14,
                                   fontWeight: FontWeight.w800,
@@ -797,13 +883,12 @@ class _FootprintsScreenState extends ConsumerState<FootprintsScreen>
 
                               return LvSurfaceCard(
                                 padding: const EdgeInsets.all(13),
-                                color: isStay
-                                    ? LvColors.cardWhite
-                                    : LvColors.moveGreenSoft,
+                                radius: 18,
+                                color: LvColors.cardWhite,
                                 borderColor: isSelected
                                     ? LvColors.limeDeep
                                     : LvColors.cardBorder,
-                                borderWidth: isSelected ? 1.6 : 1.0,
+                                borderWidth: isSelected ? 1.5 : 1.0,
                                 onTap: () {
                                   setState(
                                     () => _highlightedSegmentIndex = idx,
@@ -819,25 +904,25 @@ class _FootprintsScreenState extends ConsumerState<FootprintsScreen>
                                     if (isStay)
                                       LvPlaceCategoryIcon(
                                         category: category,
-                                        size: 42,
+                                        size: 40,
                                       )
                                     else
                                       Container(
-                                        width: 42,
-                                        height: 42,
+                                        width: 40,
+                                        height: 40,
                                         decoration: BoxDecoration(
-                                          color: LvColors.limePrimary,
+                                          color: LvColors.limeSoft,
                                           borderRadius:
-                                              BorderRadius.circular(13),
+                                              BorderRadius.circular(12),
                                           border: Border.all(
-                                            color: LvColors.charcoal
-                                                .withValues(alpha: 0.08),
+                                            color: LvColors.limeDeep
+                                                .withValues(alpha: 0.16),
                                           ),
                                         ),
                                         child: const Icon(
                                           Icons.directions_run_rounded,
-                                          color: LvColors.charcoal,
-                                          size: 22,
+                                          color: LvColors.limeDeep,
+                                          size: 20,
                                         ),
                                       ),
                                     const SizedBox(width: 12),
@@ -853,11 +938,11 @@ class _FootprintsScreenState extends ConsumerState<FootprintsScreen>
                                                     ? '停留 ${seg.formattedDuration}'
                                                     : '移动 ${seg.formattedDuration}',
                                                 backgroundColor: isStay
-                                                    ? LvColors.coral
-                                                    : LvColors.charcoal,
+                                                    ? LvColors.coralSoft
+                                                    : LvColors.limeSoft,
                                                 foregroundColor: isStay
-                                                    ? Colors.white
-                                                    : LvColors.limePrimary,
+                                                    ? LvColors.coral
+                                                    : LvColors.limeDeep,
                                                 fontSize: 10.5,
                                                 padding:
                                                     const EdgeInsets.symmetric(
@@ -874,7 +959,7 @@ class _FootprintsScreenState extends ConsumerState<FootprintsScreen>
                                                   ),
                                                   style: const TextStyle(
                                                     fontSize: 11.5,
-                                                    fontWeight: FontWeight.w700,
+                                                    fontWeight: FontWeight.w600,
                                                     color:
                                                         LvColors.textSecondary,
                                                   ),
@@ -886,7 +971,7 @@ class _FootprintsScreenState extends ConsumerState<FootprintsScreen>
                                                 style: const TextStyle(
                                                   fontSize: 11,
                                                   color: LvColors.textMuted,
-                                                  fontWeight: FontWeight.w600,
+                                                  fontWeight: FontWeight.w500,
                                                 ),
                                               ),
                                             ],
@@ -900,7 +985,7 @@ class _FootprintsScreenState extends ConsumerState<FootprintsScreen>
                                             overflow: TextOverflow.ellipsis,
                                             style: const TextStyle(
                                               fontSize: 14,
-                                              fontWeight: FontWeight.w800,
+                                              fontWeight: FontWeight.w700,
                                               color: LvColors.textPrimary,
                                             ),
                                           ),
@@ -1066,22 +1151,26 @@ class _CompactPlaybackBar extends StatelessWidget {
 class _EmptyFootprintsState extends StatelessWidget {
   const _EmptyFootprintsState({
     required this.isPartner,
-    required this.personName,
+    required this.isSolo,
+    required this.person,
     required this.isDemoMode,
     required this.isRefreshing,
     required this.onRefresh,
+    this.onOpenPermissions,
   });
 
   final bool isPartner;
-  final String personName;
+  final bool isSolo;
+  final PartnerLiveState person;
   final bool isDemoMode;
   final bool isRefreshing;
   final VoidCallback onRefresh;
+  final VoidCallback? onOpenPermissions;
 
   @override
   Widget build(BuildContext context) {
     final title =
-        isPartner ? '$personName 这天还没有足迹记录' : '你这天还没有足迹记录';
+        isPartner ? '${person.nickname} 这天还没有足迹记录' : '你这天还没有足迹记录';
 
     return SingleChildScrollView(
       padding: const EdgeInsets.fromLTRB(20, 22, 20, 20),
@@ -1090,17 +1179,37 @@ class _EmptyFootprintsState extends StatelessWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            const Stack(
-              clipBehavior: Clip.none,
-              children: [
-                LvCoupleHeartsDoodle(size: 62),
-                Positioned(
-                  top: -6,
-                  right: -12,
-                  child: LvSparkleDoodle(size: 18, color: LvColors.coral),
-                ),
-              ],
-            ),
+            if (isSolo)
+              Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  LvAvatarView(
+                    imageBase64: person.avatarImageB64,
+                    avatarKey: person.avatarKey,
+                    size: 56,
+                    borderColor: LvColors.limePrimary,
+                    borderWidth: 2.5,
+                    showShadow: true,
+                  ),
+                  const Positioned(
+                    top: -4,
+                    right: -10,
+                    child: LvSparkleDoodle(size: 18, color: LvColors.coral),
+                  ),
+                ],
+              )
+            else
+              const Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  LvCoupleHeartsDoodle(size: 62),
+                  Positioned(
+                    top: -6,
+                    right: -12,
+                    child: LvSparkleDoodle(size: 18, color: LvColors.coral),
+                  ),
+                ],
+              ),
             const SizedBox(height: 14),
             Text(
               title,
@@ -1112,10 +1221,12 @@ class _EmptyFootprintsState extends StatelessWidget {
               ),
             ),
             const SizedBox(height: 6),
-            const Text(
-              '开启实时定位守护后，当天去过的地点与停留时光会自动整理成专属轨迹。',
+            Text(
+              isSolo
+                  ? '开启实时定位权限后，你当天去过的地点、停留时长与移动路线会自动整理保存在本机。'
+                  : '开启实时定位守护后，当天去过的地点与停留时光会自动整理成专属轨迹。',
               textAlign: TextAlign.center,
-              style: TextStyle(
+              style: const TextStyle(
                 fontSize: 12.5,
                 color: LvColors.textSecondary,
                 height: 1.45,
@@ -1123,15 +1234,33 @@ class _EmptyFootprintsState extends StatelessWidget {
             ),
             if (!isDemoMode) ...[
               const SizedBox(height: 16),
-              LvTactileButton(
-                height: 40,
-                padding: const EdgeInsets.symmetric(horizontal: 18),
-                icon: Icons.refresh_rounded,
-                label: '刷新最新足迹',
-                backgroundColor: LvColors.limePrimary,
-                foregroundColor: LvColors.charcoal,
-                loading: isRefreshing,
-                onPressed: onRefresh,
+              Wrap(
+                spacing: 10,
+                runSpacing: 8,
+                alignment: WrapAlignment.center,
+                children: [
+                  LvTactileButton(
+                    height: 40,
+                    padding: const EdgeInsets.symmetric(horizontal: 18),
+                    icon: Icons.refresh_rounded,
+                    label: isSolo ? '刷新我的定位' : '刷新最新足迹',
+                    backgroundColor: LvColors.limePrimary,
+                    foregroundColor: LvColors.charcoal,
+                    loading: isRefreshing,
+                    onPressed: onRefresh,
+                  ),
+                  if (onOpenPermissions != null)
+                    LvTactileButton(
+                      height: 40,
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      icon: Icons.health_and_safety_rounded,
+                      label: '权限守护体检',
+                      backgroundColor: LvColors.cardWhite,
+                      foregroundColor: LvColors.charcoal,
+                      borderColor: LvColors.cardBorder,
+                      onPressed: onOpenPermissions,
+                    ),
+                ],
               ),
             ],
           ],

@@ -123,11 +123,31 @@ class TelemetryBridge {
     return _cachedStream!;
   }
 
-  Future<bool> startBackgroundGuard() async {
+  Future<bool> startBackgroundGuard({
+    LocationPowerMode powerMode = LocationPowerMode.adaptive,
+  }) async {
     if (!enablePlatformChannels) return false;
     try {
-      final ok = await _methodChannel.invokeMethod<bool>('startGuard');
+      final ok = await _methodChannel.invokeMethod<bool>('startGuard', {
+        'power_profile': powerMode.name,
+      });
       return ok ?? false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  /// Updates the native background location sampling profile (`adaptive`,
+  /// `powerSaver`, `highAccuracy`) on Android ForegroundService & iOS CoreLocation.
+  Future<bool> setLocationPowerMode(LocationPowerMode mode) async {
+    if (!enablePlatformChannels) return false;
+    try {
+      final ok = await _methodChannel.invokeMethod<bool>('setPowerProfile', {
+        'power_profile': mode.name,
+      });
+      return ok ?? true;
     } on MissingPluginException {
       return false;
     } on PlatformException {

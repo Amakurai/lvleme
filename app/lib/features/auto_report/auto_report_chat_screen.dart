@@ -1,8 +1,7 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:math' as math;
-import 'dart:typed_data';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:intl/intl.dart';
@@ -13,6 +12,7 @@ import '../../core/state/lv_app_controller.dart';
 import '../../core/theme/lv_illustrations.dart';
 import '../../core/theme/lv_theme.dart';
 import '../../native_bridge/media_bridge.dart';
+import '../auth_pairing/pairing_screen.dart';
 
 /// Auto-Report & Private Encrypted Couple Chat chronological feed with
 /// E2EE voice notes, photo bubbles, illustrated sticker tray, typing indicator,
@@ -25,16 +25,28 @@ class AutoReportChatScreen extends ConsumerStatefulWidget {
       _AutoReportChatScreenState();
 }
 
+enum _TimelineFilter {
+  all('全部'),
+  chat('对话'),
+  autoReport('自动报备'),
+  highlight('重点提醒');
+
+  const _TimelineFilter(this.label);
+  final String label;
+}
+
 class _AutoReportChatScreenState extends ConsumerState<AutoReportChatScreen> {
   final TextEditingController _inputCtrl = TextEditingController();
   final ScrollController _scrollCtrl = ScrollController();
   final ImagePicker _picker = ImagePicker();
   late final MediaBridge _mediaBridge;
 
+  _TimelineFilter _selectedFilter = _TimelineFilter.all;
   bool _showStickerTray = false;
   bool _isVoiceMode = false;
   bool _sendingPhoto = false;
   bool _isTypingSent = false;
+  bool _retryingOutbox = false;
   Timer? _typingIdleTimer;
 
   // Voice recording state
@@ -290,8 +302,8 @@ class _AutoReportChatScreenState extends ConsumerState<AutoReportChatScreen> {
     try {
       final picked = await _picker.pickImage(
         source: ImageSource.gallery,
-        maxWidth: 960,
-        imageQuality: 72,
+        maxWidth: 800,
+        imageQuality: 65,
       );
       if (picked == null) return;
       final bytes = await picked.readAsBytes();
@@ -341,22 +353,193 @@ class _AutoReportChatScreenState extends ConsumerState<AutoReportChatScreen> {
     final targetTab =
         item.linkedTabIndex ?? (item.linkedPlace != null ? 2 : null);
     if (targetTab == null) return;
+    final isSolo = ref.read(lvAppProvider).session.isSoloMode;
     ref.read(lvAppProvider.notifier).requestTabNavigation(
           targetTab,
           focusPlace: item.linkedPlace,
+          focusIsPartner: isSolo ? false : !item.isMe,
         );
+  }
+
+  bool _matchesFilter(TimelineItem item) {
+    return switch (_selectedFilter) {
+      _TimelineFilter.all => true,
+      _TimelineFilter.chat => item.kind == TimelineKind.chat,
+      _TimelineFilter.autoReport => item.kind == TimelineKind.autoReport,
+      _TimelineFilter.highlight => item.kind == TimelineKind.highlightCard,
+    };
+  }
+
+  Future<void> _handleRetryOutbox() async {
+    if (_retryingOutbox) return;
+    setState(() => _retryingOutbox = true);
+    try {
+      final flushed =
+          await ref.read(lvAppProvider.notifier).flushPendingOutbox();
+      if (!mounted) return;
+      _showHintSnackBar(
+        flushed > 0 ? '已补传 $flushed 条加密消息' : '当前网络仍不稳定，联网后会自动继续补传',
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _retryingOutbox = false);
+      }
+    }
+  }
+
+  Future<void> _showBubbleActions(
+    BuildContext context,
+    TimelineItem item, {
+    required bool isSolo,
+  }) async {
+    final hasCopyableText =
+        item.text.trim().isNotEmpty && !item.hasAudio && item.text != '[加密照片]';
+    if (!hasCopyableText && !isSolo) return;
+
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: LvColors.cardWhite,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (ctx) => SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 36,
+                height: 4,
+                margin: const EdgeInsets.only(bottom: 10),
+                decoration: BoxDecoration(
+                  color: LvColors.divider,
+                  borderRadius: BorderRadius.circular(99),
+                ),
+              ),
+              if (hasCopyableText)
+                ListTile(
+                  leading: const Icon(
+                    Icons.copy_rounded,
+                    color: LvColors.charcoal,
+                  ),
+                  title: const Text(
+                    '复制文字内容',
+                    style: TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                  onTap: () async {
+                    await Clipboard.setData(ClipboardData(text: item.text));
+                    if (ctx.mounted) Navigator.pop(ctx);
+                    _showHintSnackBar('已复制到剪贴板');
+                  },
+                ),
+              if (isSolo)
+                ListTile(
+                  leading: const Icon(
+                    Icons.delete_outline_rounded,
+                    color: LvColors.dangerRed,
+                  ),
+                  title: const Text(
+                    '删除这条本地记录',
+                    style: TextStyle(
+                      fontWeight: FontWeight.w700,
+                      color: LvColors.dangerRed,
+                    ),
+                  ),
+                  onTap: () async {
+                    Navigator.pop(ctx);
+                    await ref
+                        .read(lvAppProvider.notifier)
+                        .deleteSoloTimelineItem(item.id);
+                    _showHintSnackBar('已删除该条本地记录');
+                  },
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   void _scrollToBottom() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (_scrollCtrl.hasClients) {
         _scrollCtrl.animateTo(
-          _scrollCtrl.position.maxScrollExtent + 160,
-          duration: const Duration(milliseconds: 280),
+          _scrollCtrl.position.maxScrollExtent,
+          duration: const Duration(milliseconds: 260),
           curve: Curves.easeOutCubic,
         );
       }
     });
+  }
+
+  Future<void> _confirmSendEmergency(BuildContext context) async {
+    final ctrl = TextEditingController(text: '在干嘛呢？请马上回复我！');
+    try {
+      final send = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(24),
+          ),
+          title: const Row(
+            children: [
+              LvRingingBellIllustration(size: 36),
+              SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  '发起紧急响铃联系',
+                  style: TextStyle(fontWeight: FontWeight.w900, fontSize: 17.5),
+                ),
+              ),
+            ],
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                '对方手机即使处于静音状态，也会收到全屏响铃提醒，确认现在呼叫吗？',
+                style: TextStyle(
+                  fontSize: 13,
+                  color: LvColors.textSecondary,
+                  height: 1.45,
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: ctrl,
+                maxLength: 40,
+                decoration: const InputDecoration(hintText: '写一句简短的紧急留言...'),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('先不发'),
+            ),
+            LvTactileButton(
+              backgroundColor: LvColors.limePrimary,
+              foregroundColor: LvColors.charcoal,
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
+              label: '立即呼叫',
+              onPressed: () => Navigator.pop(ctx, true),
+            ),
+          ],
+        ),
+      );
+      if (send == true) {
+        await ref.read(lvAppProvider.notifier).sendEmergencyAlert(ctrl.text);
+        _scrollToBottom();
+        if (context.mounted) {
+          _showHintSnackBar('已向对方发出紧急强提醒');
+        }
+      }
+    } finally {
+      ctrl.dispose();
+    }
   }
 
   void _openPhotoLightbox(
@@ -455,8 +638,22 @@ class _AutoReportChatScreenState extends ConsumerState<AutoReportChatScreen> {
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<LvAppState>(lvAppProvider, (previous, next) {
+      if (previous != null &&
+          next.timeline.length > previous.timeline.length &&
+          _scrollCtrl.hasClients) {
+        final distanceFromBottom =
+            _scrollCtrl.position.maxScrollExtent - _scrollCtrl.position.pixels;
+        if (distanceFromBottom < 140) {
+          _scrollToBottom();
+        }
+      }
+    });
+
     final app = ref.watch(lvAppProvider);
+    final isSolo = app.session.isSoloMode;
     final fmt = DateFormat('HH:mm');
+    final visibleTimeline = app.timeline.where(_matchesFilter).toList();
 
     return Scaffold(
       backgroundColor: LvColors.surfaceBg,
@@ -465,14 +662,25 @@ class _AutoReportChatScreenState extends ConsumerState<AutoReportChatScreen> {
         titleSpacing: 16,
         title: Row(
           children: [
-            LvAvatarView(
-              imageBase64: app.partnerState.avatarImageB64,
-              avatarKey: app.partnerState.avatarKey,
-              size: 38,
-              borderColor: LvColors.limePrimary,
-              borderWidth: 2,
-              showShadow: true,
-            ),
+            if (isSolo)
+              LvAvatarView(
+                imageBase64: app.myState.avatarImageB64,
+                avatarKey: app.myState.avatarKey,
+                size: 38,
+                borderColor: LvColors.limePrimary,
+                borderWidth: 2,
+                showShadow: true,
+              )
+            else
+              LvCoupleAvatarStack(
+                myAvatarKey: app.myState.avatarKey,
+                myAvatarImageB64: app.myState.avatarImageB64,
+                partnerAvatarKey: app.partnerState.avatarKey,
+                partnerAvatarImageB64: app.partnerState.avatarImageB64,
+                avatarSize: 34,
+                statusDotColor:
+                    app.isPartnerTyping ? LvColors.coral : LvColors.limeBright,
+              ),
             const SizedBox(width: 10),
             Expanded(
               child: Column(
@@ -480,7 +688,9 @@ class _AutoReportChatScreenState extends ConsumerState<AutoReportChatScreen> {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Text(
-                    '${app.partnerState.nickname} · 自动报备',
+                    isSolo
+                        ? '${app.myState.nickname} · 个人报备本'
+                        : '${app.partnerState.nickname} · 自动报备',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
@@ -496,7 +706,7 @@ class _AutoReportChatScreenState extends ConsumerState<AutoReportChatScreen> {
                         width: 6,
                         height: 6,
                         decoration: BoxDecoration(
-                          color: app.isPartnerTyping
+                          color: !isSolo && app.isPartnerTyping
                               ? LvColors.coral
                               : LvColors.limeDeep,
                           shape: BoxShape.circle,
@@ -505,14 +715,16 @@ class _AutoReportChatScreenState extends ConsumerState<AutoReportChatScreen> {
                       const SizedBox(width: 5),
                       Flexible(
                         child: Text(
-                          app.isPartnerTyping
-                              ? '对方正在打字...'
-                              : '你们俩的私密加密对话',
+                          isSolo
+                              ? '本地日常手账 · 绑定另一半后开启双人私聊'
+                              : (app.isPartnerTyping
+                                  ? '对方正在打字...'
+                                  : '你们俩的私密加密对话'),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
                             fontSize: 11,
-                            color: app.isPartnerTyping
+                            color: !isSolo && app.isPartnerTyping
                                 ? LvColors.coral
                                 : LvColors.textSecondary,
                             fontWeight: FontWeight.w600,
@@ -527,47 +739,171 @@ class _AutoReportChatScreenState extends ConsumerState<AutoReportChatScreen> {
           ],
         ),
         actions: [
-          IconButton(
-            tooltip: '查看加密审计',
-            icon: const Icon(
-              Icons.lock_outline_rounded,
-              size: 21,
-              color: LvColors.textSecondary,
-            ),
-            onPressed: () => _showE2eeInspector(context, app),
-          ),
-          Padding(
-            padding: const EdgeInsets.only(right: 8),
-            child: IconButton(
-              tooltip: '紧急联系对方',
-              icon: Container(
-                width: 34,
-                height: 34,
-                decoration: BoxDecoration(
-                  color: LvColors.coralSoft,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(
-                    color: LvColors.coral.withValues(alpha: 0.25),
+          if (isSolo)
+            Padding(
+              padding: const EdgeInsets.only(right: 12),
+              child: Center(
+                child: GestureDetector(
+                  onTap: () => Navigator.of(context).push(
+                    MaterialPageRoute(builder: (_) => const PairingScreen()),
+                  ),
+                  child: const LvPillBadge(
+                    label: '绑定另一半',
+                    icon: Icons.favorite_rounded,
+                    backgroundColor: LvColors.limeTint,
+                    foregroundColor: LvColors.charcoal,
+                    padding: EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                   ),
                 ),
-                child: const Icon(
-                  Icons.notifications_active_rounded,
-                  size: 18,
-                  color: LvColors.coral,
-                ),
               ),
-              onPressed: () {
-                ref
-                    .read(lvAppProvider.notifier)
-                    .sendEmergencyAlert('在干嘛呢？请马上回复我！');
-                _scrollToBottom();
-              },
+            )
+          else ...[
+            IconButton(
+              tooltip: '查看加密审计',
+              icon: const Icon(
+                Icons.lock_outline_rounded,
+                size: 21,
+                color: LvColors.textSecondary,
+              ),
+              onPressed: () => _showE2eeInspector(context, app),
             ),
-          ),
+            Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: IconButton(
+                tooltip: '紧急联系对方',
+                icon: Container(
+                  width: 34,
+                  height: 34,
+                  decoration: BoxDecoration(
+                    color: LvColors.coralSoft,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                      color: LvColors.coral.withValues(alpha: 0.25),
+                    ),
+                  ),
+                  child: const Icon(
+                    Icons.notifications_active_rounded,
+                    size: 18,
+                    color: LvColors.coral,
+                  ),
+                ),
+                onPressed: () => _confirmSendEmergency(context),
+              ),
+            ),
+          ],
         ],
       ),
       body: Column(
         children: [
+          // Compact timeline filter chips (All / Chat / Auto-Report / Highlights)
+          if (app.timeline.isNotEmpty)
+            SizedBox(
+              height: 32,
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
+                child: Row(
+                  children: [
+                    for (var idx = 0; idx < _TimelineFilter.values.length; idx++) ...[
+                      if (idx > 0) const SizedBox(width: 8),
+                      Builder(
+                        builder: (context) {
+                          final filter = _TimelineFilter.values[idx];
+                          final selected = _selectedFilter == filter;
+                          return Semantics(
+                            button: true,
+                            selected: selected,
+                            label: '筛选${filter.label}',
+                            child: GestureDetector(
+                              key: ValueKey('chat-filter-${filter.name}'),
+                              onTap: () =>
+                                  setState(() => _selectedFilter = filter),
+                              child: AnimatedContainer(
+                                duration: const Duration(milliseconds: 160),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 11,
+                                  vertical: 4,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: selected
+                                      ? LvColors.charcoal
+                                      : LvColors.cardWhite,
+                                  borderRadius: BorderRadius.circular(999),
+                                  border: Border.all(
+                                    color: selected
+                                        ? LvColors.charcoal
+                                        : LvColors.cardBorder,
+                                  ),
+                                ),
+                                alignment: Alignment.center,
+                                child: Text(
+                                  filter.label,
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w700,
+                                    color: selected
+                                        ? LvColors.limePrimary
+                                        : LvColors.textSecondary,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+
+          // Weak-network / offline encrypted outbox retry banner
+          if (!isSolo && app.pendingOutboxCount > 0)
+            Container(
+              key: const ValueKey('chat-outbox-banner'),
+              width: double.infinity,
+              margin: const EdgeInsets.fromLTRB(16, 2, 16, 6),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                color: LvColors.coralSoft,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: LvColors.coral.withValues(alpha: 0.25),
+                ),
+              ),
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.cloud_upload_outlined,
+                    size: 16,
+                    color: LvColors.coral,
+                  ),
+                  const SizedBox(width: 7),
+                  Expanded(
+                    child: Text(
+                      '待补传 ${app.pendingOutboxCount} 条加密消息 · 联网后自动补传',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: LvColors.textPrimary,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  LvTactileButton(
+                    label: '立即重试',
+                    loading: _retryingOutbox,
+                    backgroundColor: LvColors.charcoal,
+                    foregroundColor: LvColors.limePrimary,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 11,
+                      vertical: 5,
+                    ),
+                    onPressed: _handleRetryOutbox,
+                  ),
+                ],
+              ),
+            ),
+
           // Compact demo helper bar (visible only in demo showcase mode)
           if (app.session.isDemoMode)
             Container(
@@ -575,33 +911,36 @@ class _AutoReportChatScreenState extends ConsumerState<AutoReportChatScreen> {
               margin: const EdgeInsets.fromLTRB(16, 2, 16, 6),
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
               decoration: BoxDecoration(
-                color: LvColors.limeTint,
-                borderRadius: BorderRadius.circular(16),
-                border: Border.all(
-                  color: LvColors.limeDeep.withValues(alpha: 0.16),
-                ),
+                color: LvColors.cardWhite,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: LvColors.cardBorder),
               ),
               child: Row(
                 children: [
-                  const LvSparkleDoodle(size: 16, color: LvColors.limeDeep),
-                  const SizedBox(width: 8),
+                  const Icon(
+                    Icons.bolt_rounded,
+                    size: 16,
+                    color: LvColors.limeDeep,
+                  ),
+                  const SizedBox(width: 7),
                   const Expanded(
                     child: Text(
                       '体验模式：点右侧体验对方到达、充电或通话报备',
                       style: TextStyle(
                         fontSize: 12,
-                        color: LvColors.charcoal,
-                        fontWeight: FontWeight.w600,
+                        color: LvColors.textSecondary,
+                        fontWeight: FontWeight.w500,
                       ),
                     ),
                   ),
                   LvTactileButton(
                     label: '触发一条',
-                    backgroundColor: LvColors.charcoal,
-                    foregroundColor: LvColors.limePrimary,
+                    backgroundColor: LvColors.surfaceBg,
+                    foregroundColor: LvColors.charcoal,
+                    borderColor: LvColors.cardBorder,
                     padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 6,
+                      horizontal: 11,
+                      vertical: 5,
                     ),
                     onPressed: () async {
                       await ref
@@ -620,63 +959,128 @@ class _AutoReportChatScreenState extends ConsumerState<AutoReportChatScreen> {
                 RefreshIndicator(
                   color: LvColors.charcoal,
                   backgroundColor: LvColors.limePrimary,
-                  onRefresh: () =>
-                      ref.read(lvAppProvider.notifier).refreshPartnerSnapshots(),
+                  onRefresh: () => isSolo
+                      ? ref
+                          .read(lvAppProvider.notifier)
+                          .refreshMyTelemetryNow()
+                      : ref
+                          .read(lvAppProvider.notifier)
+                          .refreshPartnerSnapshots(),
                   child: app.timeline.isEmpty
                       ? _EmptyChatPlaceholder(
+                          isSolo: isSolo,
+                          myState: app.myState,
                           partnerName: app.partnerState.nickname,
                           onPickSticker: _handleSendSticker,
+                          onPairPartner: isSolo
+                              ? () => Navigator.of(context).push(
+                                    MaterialPageRoute(
+                                      builder: (_) => const PairingScreen(),
+                                    ),
+                                  )
+                              : null,
                         )
-                      : ListView.separated(
-                          controller: _scrollCtrl,
-                          physics: const AlwaysScrollableScrollPhysics(),
-                          padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
-                          itemCount: app.timeline.length,
-                          separatorBuilder: (_, _) =>
-                              const SizedBox(height: 12),
-                          itemBuilder: (ctx, idx) {
-                            final item = app.timeline[idx];
-                            final timeLabel = fmt.format(item.timestamp);
+                      : visibleTimeline.isEmpty
+                          ? Center(
+                              child: Padding(
+                                padding: const EdgeInsets.all(28),
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    const Icon(
+                                      Icons.filter_list_off_rounded,
+                                      size: 32,
+                                      color: LvColors.textMuted,
+                                    ),
+                                    const SizedBox(height: 10),
+                                    Text(
+                                      '当前「${_selectedFilter.label}」下还没有记录',
+                                      style: const TextStyle(
+                                        fontSize: 13.5,
+                                        fontWeight: FontWeight.w700,
+                                        color: LvColors.textSecondary,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 10),
+                                    LvTactileButton(
+                                      label: '查看全部',
+                                      backgroundColor: LvColors.cardWhite,
+                                      foregroundColor: LvColors.charcoal,
+                                      borderColor: LvColors.cardBorder,
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 14,
+                                        vertical: 7,
+                                      ),
+                                      onPressed: () => setState(
+                                        () => _selectedFilter =
+                                            _TimelineFilter.all,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            )
+                          : ListView.separated(
+                              controller: _scrollCtrl,
+                              physics: const AlwaysScrollableScrollPhysics(),
+                              padding:
+                                  const EdgeInsets.fromLTRB(16, 12, 16, 20),
+                              itemCount: visibleTimeline.length,
+                              separatorBuilder: (_, _) =>
+                                  const SizedBox(height: 12),
+                              itemBuilder: (ctx, idx) {
+                                final item = visibleTimeline[idx];
+                                final timeLabel = fmt.format(item.timestamp);
+                                final isPending =
+                                    app.pendingTimelineItemIds.contains(item.id);
 
-                            return switch (item.kind) {
-                              TimelineKind.highlightCard => _HighlightEventCard(
-                                  item: item,
-                                  timeLabel: timeLabel,
-                                  onDeepLink: item.hasDeepLink
-                                      ? () => _handleDeepLink(item)
-                                      : null,
-                                ),
-                              TimelineKind.autoReport => _SystemAutoReportPill(
-                                  item: item,
-                                  timeLabel: timeLabel,
-                                  onDeepLink: item.hasDeepLink
-                                      ? () => _handleDeepLink(item)
-                                      : null,
-                                ),
-                              TimelineKind.chat => _ChatMessageBubble(
-                                  item: item,
-                                  timeLabel: timeLabel,
-                                  avatarKey: item.isMe
-                                      ? app.myState.avatarKey
-                                      : app.partnerState.avatarKey,
-                                  avatarImageB64: item.isMe
-                                      ? app.myState.avatarImageB64
-                                      : app.partnerState.avatarImageB64,
-                                  isPlayingAudio: _playingItemId == item.id,
-                                  onTogglePlayAudio: item.hasAudio
-                                      ? () => _handleTogglePlayVoice(item)
-                                      : null,
-                                  onOpenPhoto: (bytes, caption) =>
-                                      _openPhotoLightbox(
-                                    context,
-                                    bytes: bytes,
-                                    timeLabel: timeLabel,
-                                    caption: caption,
-                                  ),
-                                ),
-                            };
-                          },
-                        ),
+                                return switch (item.kind) {
+                                  TimelineKind.highlightCard =>
+                                    _HighlightEventCard(
+                                      item: item,
+                                      timeLabel: timeLabel,
+                                      onDeepLink: item.hasDeepLink
+                                          ? () => _handleDeepLink(item)
+                                          : null,
+                                    ),
+                                  TimelineKind.autoReport =>
+                                    _SystemAutoReportPill(
+                                      item: item,
+                                      timeLabel: timeLabel,
+                                      onDeepLink: item.hasDeepLink
+                                          ? () => _handleDeepLink(item)
+                                          : null,
+                                    ),
+                                  TimelineKind.chat => _ChatMessageBubble(
+                                      item: item,
+                                      timeLabel: timeLabel,
+                                      avatarKey: item.isMe
+                                          ? app.myState.avatarKey
+                                          : app.partnerState.avatarKey,
+                                      avatarImageB64: item.isMe
+                                          ? app.myState.avatarImageB64
+                                          : app.partnerState.avatarImageB64,
+                                      isPlayingAudio: _playingItemId == item.id,
+                                      isPendingUpload: isPending,
+                                      onLongPress: () => _showBubbleActions(
+                                        context,
+                                        item,
+                                        isSolo: isSolo,
+                                      ),
+                                      onTogglePlayAudio: item.hasAudio
+                                          ? () => _handleTogglePlayVoice(item)
+                                          : null,
+                                      onOpenPhoto: (bytes, caption) =>
+                                          _openPhotoLightbox(
+                                        context,
+                                        bytes: bytes,
+                                        timeLabel: timeLabel,
+                                        caption: caption,
+                                      ),
+                                    ),
+                                };
+                              },
+                            ),
                 ),
                 if (_isRecording)
                   Positioned(
@@ -699,24 +1103,20 @@ class _AutoReportChatScreenState extends ConsumerState<AutoReportChatScreen> {
             duration: const Duration(milliseconds: 220),
             curve: Curves.easeOutCubic,
             child: _showStickerTray
-                ? _StickerPokeTray(onSelect: _handleSendSticker)
+                ? _StickerPokeTray(
+                    isSolo: isSolo,
+                    onSelect: _handleSendSticker,
+                  )
                 : const SizedBox.shrink(),
           ),
 
           // Tactile bottom composer dock
           Container(
-            decoration: BoxDecoration(
+            decoration: const BoxDecoration(
               color: LvColors.cardWhite,
-              border: const Border(
+              border: Border(
                 top: BorderSide(color: LvColors.cardBorder),
               ),
-              boxShadow: [
-                BoxShadow(
-                  color: LvColors.charcoal.withValues(alpha: 0.04),
-                  blurRadius: 12,
-                  offset: const Offset(0, -3),
-                ),
-              ],
             ),
             child: SafeArea(
               top: false,
@@ -817,7 +1217,9 @@ class _AutoReportChatScreenState extends ConsumerState<AutoReportChatScreen> {
                               },
                               onSubmitted: (_) => _handleSend(),
                               decoration: InputDecoration(
-                                hintText: '和 Ta 说句悄悄话...',
+                                hintText: isSolo
+                                    ? '记录此刻心情、动态，或发照片/语音...'
+                                    : '和 Ta 说句悄悄话...',
                                 fillColor: LvColors.surfaceBg,
                                 isDense: true,
                                 contentPadding: const EdgeInsets.symmetric(
@@ -849,9 +1251,9 @@ class _AutoReportChatScreenState extends ConsumerState<AutoReportChatScreen> {
                           const SizedBox(width: 8),
                           LvTactileButton(
                             label: '发送',
-                            height: 42,
-                            backgroundColor: LvColors.limePrimary,
-                            foregroundColor: LvColors.charcoal,
+                            height: 41,
+                            backgroundColor: LvColors.charcoal,
+                            foregroundColor: Colors.white,
                             padding: const EdgeInsets.symmetric(horizontal: 16),
                             onPressed: _handleSend,
                           ),
@@ -895,11 +1297,13 @@ class _ComposerIconButton extends StatelessWidget {
           width: 38,
           height: 38,
           decoration: BoxDecoration(
-            color: active ? LvColors.limePrimary : LvColors.surfaceBg,
-            borderRadius: BorderRadius.circular(13),
+            color: active ? LvColors.limeSoft : LvColors.surfaceBg,
+            borderRadius: BorderRadius.circular(12),
             border: Border.all(
-              color: active ? LvColors.charcoal : LvColors.cardBorder,
-              width: active ? 1.3 : 1.0,
+              color: active
+                  ? LvColors.limeDeep.withValues(alpha: 0.35)
+                  : LvColors.cardBorder,
+              width: 1.0,
             ),
           ),
           alignment: Alignment.center,
@@ -1219,9 +1623,13 @@ class _VoiceRecordingOverlayPillState extends State<_VoiceRecordingOverlayPill>
 }
 
 class _StickerPokeTray extends StatelessWidget {
-  const _StickerPokeTray({required this.onSelect});
+  const _StickerPokeTray({
+    required this.onSelect,
+    this.isSolo = false,
+  });
 
   final Future<void> Function(LvStickerPreset sticker) onSelect;
+  final bool isSolo;
 
   @override
   Widget build(BuildContext context) {
@@ -1236,22 +1644,22 @@ class _StickerPokeTray extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
-          const Row(
+          Row(
             children: [
-              LvSparkleDoodle(size: 16, color: LvColors.coral),
-              SizedBox(width: 6),
+              const LvSparkleDoodle(size: 16, color: LvColors.coral),
+              const SizedBox(width: 6),
               Text(
-                '轻点送出贴心小贴纸',
-                style: TextStyle(
+                isSolo ? '轻点记录此刻小状态' : '轻点送出贴心小贴纸',
+                style: const TextStyle(
                   fontSize: 12.5,
                   fontWeight: FontWeight.w800,
                   color: LvColors.textPrimary,
                 ),
               ),
-              Spacer(),
+              const Spacer(),
               Text(
-                '端到端加密直达',
-                style: TextStyle(
+                isSolo ? '仅存本机' : '端到端加密直达',
+                style: const TextStyle(
                   fontSize: 11,
                   color: LvColors.textMuted,
                   fontWeight: FontWeight.w600,
@@ -1311,12 +1719,18 @@ class _StickerPokeTray extends StatelessWidget {
 
 class _EmptyChatPlaceholder extends StatelessWidget {
   const _EmptyChatPlaceholder({
+    required this.isSolo,
+    required this.myState,
     required this.partnerName,
     required this.onPickSticker,
+    this.onPairPartner,
   });
 
+  final bool isSolo;
+  final PartnerLiveState myState;
   final String partnerName;
   final Future<void> Function(LvStickerPreset sticker) onPickSticker;
+  final VoidCallback? onPairPartner;
 
   @override
   Widget build(BuildContext context) {
@@ -1334,10 +1748,35 @@ class _EmptyChatPlaceholder extends StatelessWidget {
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  const LvCoupleHeartsDoodle(size: 70),
+                  if (isSolo)
+                    Stack(
+                      clipBehavior: Clip.none,
+                      children: [
+                        LvAvatarView(
+                          imageBase64: myState.avatarImageB64,
+                          avatarKey: myState.avatarKey,
+                          size: 62,
+                          borderColor: LvColors.limePrimary,
+                          borderWidth: 2.5,
+                          showShadow: true,
+                        ),
+                        const Positioned(
+                          top: -4,
+                          right: -8,
+                          child: LvSparkleDoodle(
+                            size: 18,
+                            color: LvColors.coral,
+                          ),
+                        ),
+                      ],
+                    )
+                  else
+                    const LvCoupleHeartsDoodle(size: 70),
                   const SizedBox(height: 14),
                   Text(
-                    '和 $partnerName 的私密报备时间线',
+                    isSolo
+                        ? '${myState.nickname} 的个人报备手账'
+                        : '和 $partnerName 的私密报备时间线',
                     textAlign: TextAlign.center,
                     style: const TextStyle(
                       fontSize: 16,
@@ -1346,10 +1785,12 @@ class _EmptyChatPlaceholder extends StatelessWidget {
                     ),
                   ),
                   const SizedBox(height: 6),
-                  const Text(
-                    '到达地点、开始充电、通话结束都会自动轻声报备，现在也可以先发个贴纸打声招呼。',
+                  Text(
+                    isSolo
+                        ? '到达常去地点、开始充电或切换网络时会自动记录在本地；你也可以随时发照片、语音或小贴纸打卡。'
+                        : '到达地点、开始充电、通话结束都会自动轻声报备，现在也可以先发个贴纸打声招呼。',
                     textAlign: TextAlign.center,
-                    style: TextStyle(
+                    style: const TextStyle(
                       fontSize: 12.5,
                       height: 1.45,
                       color: LvColors.textSecondary,
@@ -1398,6 +1839,18 @@ class _EmptyChatPlaceholder extends StatelessWidget {
                         ),
                     ],
                   ),
+                  if (isSolo && onPairPartner != null) ...[
+                    const SizedBox(height: 16),
+                    LvTactileButton(
+                      height: 40,
+                      padding: const EdgeInsets.symmetric(horizontal: 18),
+                      icon: Icons.favorite_rounded,
+                      label: '邀请另一半开启双人私聊',
+                      backgroundColor: LvColors.limePrimary,
+                      foregroundColor: LvColors.charcoal,
+                      onPressed: onPairPartner,
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -1419,6 +1872,7 @@ String _friendlyReportSubLabel(TimelineItem item) {
   return switch (item.reportType) {
     AutoReportType.callEnded => '通话提醒',
     AutoReportType.lateNightUnlock => '熬夜关心',
+    AutoReportType.lowBattery => '低电量提醒',
     AutoReportType.walkingUsingPhone => '走路看手机提醒',
     AutoReportType.inactivityAlert => '久未上线关心',
     AutoReportType.sensitiveAlert => '状态变动提醒',
@@ -1454,6 +1908,7 @@ class _HighlightEventCard extends StatelessWidget {
     final isCall = item.reportType == AutoReportType.callEnded;
     final isSensitive = item.reportType == AutoReportType.sensitiveAlert;
     final isLateNight = item.reportType == AutoReportType.lateNightUnlock;
+    final isLowBattery = item.reportType == AutoReportType.lowBattery;
     final isCare = item.reportType == AutoReportType.inactivityAlert ||
         item.reportType == AutoReportType.walkingUsingPhone;
 
@@ -1461,52 +1916,54 @@ class _HighlightEventCard extends StatelessWidget {
         ? Icons.call_rounded
         : isSensitive
             ? Icons.shield_outlined
-            : isLateNight
-                ? Icons.nightlight_round
-                : isCare
-                    ? Icons.favorite_rounded
-                    : Icons.auto_awesome_rounded;
+            : isLowBattery
+                ? Icons.battery_alert_rounded
+                : isLateNight
+                    ? Icons.nightlight_round
+                    : isCare
+                        ? Icons.favorite_rounded
+                        : Icons.auto_awesome_rounded;
 
-    final Color bgColor = isCall
-        ? LvColors.limeSoft
-        : isSensitive
-            ? LvColors.dangerSoft
-            : LvColors.cardWhite;
+    final Color bgColor = isSensitive
+        ? LvColors.dangerSoft
+        : LvColors.cardWhite;
 
     final Color iconBg = isCall
-        ? LvColors.charcoal
+        ? LvColors.limeSoft
+        : isSensitive
+            ? LvColors.dangerRed.withValues(alpha: 0.14)
+            : LvColors.coralSoft;
+
+    final Color iconFg = isCall
+        ? LvColors.limeDeep
         : isSensitive
             ? LvColors.dangerRed
             : LvColors.coral;
-
-    final Color iconFg = isCall ? LvColors.limePrimary : Colors.white;
 
     return Center(
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 356),
         child: LvSurfaceCard(
           color: bgColor,
-          radius: 22,
-          padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 13),
+          radius: 18,
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
           borderColor: isSensitive
               ? LvColors.dangerRed.withValues(alpha: 0.22)
-              : isCall
-                  ? LvColors.limeDeep.withValues(alpha: 0.22)
-                  : LvColors.cardBorder,
+              : LvColors.cardBorder,
           onTap: onDeepLink,
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Container(
-                width: 38,
-                height: 38,
+                width: 36,
+                height: 36,
                 decoration: BoxDecoration(
                   color: iconBg,
-                  borderRadius: BorderRadius.circular(14),
+                  borderRadius: BorderRadius.circular(11),
                 ),
-                child: Icon(icon, color: iconFg, size: 19),
+                child: Icon(icon, color: iconFg, size: 18),
               ),
-              const SizedBox(width: 12),
+              const SizedBox(width: 11),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -1517,7 +1974,7 @@ class _HighlightEventCard extends StatelessWidget {
                           _friendlyReportSubLabel(item),
                           style: TextStyle(
                             fontSize: 11.5,
-                            fontWeight: FontWeight.w700,
+                            fontWeight: FontWeight.w600,
                             color: isSensitive
                                 ? LvColors.dangerRed
                                 : LvColors.textSecondary,
@@ -1529,7 +1986,7 @@ class _HighlightEventCard extends StatelessWidget {
                           style: const TextStyle(
                             fontSize: 11,
                             color: LvColors.textMuted,
-                            fontWeight: FontWeight.w600,
+                            fontWeight: FontWeight.w500,
                           ),
                         ),
                       ],
@@ -1538,9 +1995,9 @@ class _HighlightEventCard extends StatelessWidget {
                     Text(
                       item.text,
                       style: const TextStyle(
-                        fontSize: 14,
-                        height: 1.35,
-                        fontWeight: FontWeight.w800,
+                        fontSize: 13.5,
+                        height: 1.4,
+                        fontWeight: FontWeight.w600,
                         color: LvColors.textPrimary,
                       ),
                     ),
@@ -1551,20 +2008,20 @@ class _HighlightEventCard extends StatelessWidget {
                         child: Container(
                           padding: const EdgeInsets.symmetric(
                             horizontal: 10,
-                            vertical: 4,
+                            vertical: 3.5,
                           ),
                           decoration: BoxDecoration(
-                            color: LvColors.cardWhite.withValues(alpha: 0.85),
+                            color: LvColors.surfaceBg,
                             borderRadius: BorderRadius.circular(999),
                             border: Border.all(
-                              color: LvColors.charcoal.withValues(alpha: 0.09),
+                              color: LvColors.cardBorder,
                             ),
                           ),
                           child: Text(
                             _deepLinkChipLabel(item),
                             style: const TextStyle(
                               fontSize: 11,
-                              fontWeight: FontWeight.w800,
+                              fontWeight: FontWeight.w600,
                               color: LvColors.charcoal,
                             ),
                           ),
@@ -1600,6 +2057,7 @@ class _SystemAutoReportPill extends StatelessWidget {
         Icons.place_rounded,
       AutoReportType.chargingStarted || AutoReportType.chargingEnded =>
         Icons.battery_charging_full_rounded,
+      AutoReportType.lowBattery => Icons.battery_alert_rounded,
       AutoReportType.wifiConnected => Icons.wifi_rounded,
       AutoReportType.mobileNetwork => Icons.signal_cellular_alt_rounded,
       AutoReportType.exitedVehicle || AutoReportType.boardedVehicle =>
@@ -1680,6 +2138,8 @@ class _ChatMessageBubble extends StatelessWidget {
     required this.isPlayingAudio,
     required this.onTogglePlayAudio,
     required this.onOpenPhoto,
+    this.isPendingUpload = false,
+    this.onLongPress,
   });
 
   final TimelineItem item;
@@ -1687,22 +2147,46 @@ class _ChatMessageBubble extends StatelessWidget {
   final String avatarKey;
   final String? avatarImageB64;
   final bool isPlayingAudio;
+  final bool isPendingUpload;
   final VoidCallback? onTogglePlayAudio;
+  final VoidCallback? onLongPress;
   final void Function(Uint8List bytes, String? caption) onOpenPhoto;
 
-  Uint8List? _decodePhoto(String? b64) {
-    if (b64 == null || b64.isEmpty) return null;
-    try {
-      final bytes = base64Decode(b64);
-      return bytes.isEmpty ? null : bytes;
-    } catch (_) {
-      return null;
-    }
+  Widget _buildMetaRow(Color mutedColor) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (isPendingUpload) ...[
+          const Icon(
+            Icons.schedule_rounded,
+            size: 11,
+            color: LvColors.coral,
+          ),
+          const SizedBox(width: 2),
+          const Text(
+            '待补传 · ',
+            style: TextStyle(
+              fontSize: 10,
+              fontWeight: FontWeight.w700,
+              color: LvColors.coral,
+            ),
+          ),
+        ],
+        Text(
+          timeLabel,
+          style: TextStyle(
+            fontSize: 10,
+            color: mutedColor,
+          ),
+        ),
+      ],
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    final photoBytes = item.hasImage ? _decodePhoto(item.imageB64) : null;
+    final photoBytes =
+        item.hasImage ? LvDecodedImageCache.decode(item.imageB64) : null;
     final caption =
         item.text.trim().isNotEmpty && item.text.trim() != '[加密照片]'
             ? item.text.trim()
@@ -1716,15 +2200,17 @@ class _ChatMessageBubble extends StatelessWidget {
         child: Container(
           padding: const EdgeInsets.fromLTRB(14, 12, 14, 10),
           decoration: BoxDecoration(
-            color: item.isMe ? LvColors.limeTint : LvColors.cardWhite,
+            color: item.isMe ? LvColors.limeBubble : LvColors.cardWhite,
             borderRadius: BorderRadius.only(
-              topLeft: const Radius.circular(22),
-              topRight: const Radius.circular(22),
-              bottomLeft: Radius.circular(item.isMe ? 22 : 8),
-              bottomRight: Radius.circular(item.isMe ? 8 : 22),
+              topLeft: const Radius.circular(20),
+              topRight: const Radius.circular(20),
+              bottomLeft: Radius.circular(item.isMe ? 20 : 6),
+              bottomRight: Radius.circular(item.isMe ? 6 : 20),
             ),
             border: Border.all(
-              color: LvColors.charcoal.withValues(alpha: 0.08),
+              color: item.isMe
+                  ? LvColors.limeDeep.withValues(alpha: 0.16)
+                  : LvColors.cardBorder,
             ),
           ),
           child: Column(
@@ -1734,37 +2220,27 @@ class _ChatMessageBubble extends StatelessWidget {
               Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  LvStickerBadge(stickerId: preset.id, size: 64),
+                  LvStickerBadge(stickerId: preset.id, size: 60),
                   const SizedBox(width: 10),
                   Flexible(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Text(
-                              preset.label,
-                              style: const TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.w900,
-                                color: LvColors.charcoal,
-                              ),
-                            ),
-                            const SizedBox(width: 4),
-                            const LvSparkleDoodle(
-                              size: 14,
-                              color: LvColors.coral,
-                            ),
-                          ],
+                        Text(
+                          preset.label,
+                          style: const TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                            color: LvColors.charcoal,
+                          ),
                         ),
-                        const SizedBox(height: 4),
+                        const SizedBox(height: 3),
                         Text(
                           item.text,
                           style: const TextStyle(
                             fontSize: 13,
-                            height: 1.35,
-                            fontWeight: FontWeight.w600,
+                            height: 1.38,
+                            fontWeight: FontWeight.w500,
                             color: LvColors.textPrimary,
                           ),
                         ),
@@ -1774,13 +2250,7 @@ class _ChatMessageBubble extends StatelessWidget {
                 ],
               ),
               const SizedBox(height: 5),
-              Text(
-                timeLabel,
-                style: const TextStyle(
-                  fontSize: 10,
-                  color: LvColors.textSecondary,
-                ),
-              ),
+              _buildMetaRow(LvColors.textSecondary),
             ],
           ),
         ),
@@ -1789,7 +2259,7 @@ class _ChatMessageBubble extends StatelessWidget {
       content = Flexible(
         child: _VoiceMessageBubble(
           item: item,
-          timeLabel: timeLabel,
+          timeLabel: isPendingUpload ? '待补传 · $timeLabel' : timeLabel,
           isPlaying: isPlayingAudio,
           onTogglePlay: onTogglePlayAudio,
         ),
@@ -1798,19 +2268,22 @@ class _ChatMessageBubble extends StatelessWidget {
       content = Flexible(
         child: GestureDetector(
           onTap: () => onOpenPhoto(photoBytes, caption),
+          onLongPress: onLongPress,
           child: Container(
             constraints: const BoxConstraints(maxWidth: 236),
             padding: const EdgeInsets.all(6),
             decoration: BoxDecoration(
-              color: item.isMe ? LvColors.limePrimary : LvColors.cardWhite,
+              color: item.isMe ? LvColors.limeBubble : LvColors.cardWhite,
               borderRadius: BorderRadius.only(
-                topLeft: const Radius.circular(20),
-                topRight: const Radius.circular(20),
-                bottomLeft: Radius.circular(item.isMe ? 20 : 6),
-                bottomRight: Radius.circular(item.isMe ? 6 : 20),
+                topLeft: const Radius.circular(18),
+                topRight: const Radius.circular(18),
+                bottomLeft: Radius.circular(item.isMe ? 18 : 6),
+                bottomRight: Radius.circular(item.isMe ? 6 : 18),
               ),
               border: Border.all(
-                color: LvColors.charcoal.withValues(alpha: 0.08),
+                color: item.isMe
+                    ? LvColors.limeDeep.withValues(alpha: 0.16)
+                    : LvColors.cardBorder,
               ),
             ),
             child: Column(
@@ -1820,12 +2293,16 @@ class _ChatMessageBubble extends StatelessWidget {
                 Stack(
                   children: [
                     ClipRRect(
-                      borderRadius: BorderRadius.circular(14),
+                      borderRadius: BorderRadius.circular(12),
                       child: Image.memory(
                         photoBytes,
+                        key: ValueKey(
+                          'chat_photo_${item.id}_${LvDecodedImageCache.cacheSignature(item.imageB64!)}',
+                        ),
                         width: 222,
                         height: 186,
                         fit: BoxFit.cover,
+                        filterQuality: FilterQuality.medium,
                         gaplessPlayback: true,
                       ),
                     ),
@@ -1855,7 +2332,7 @@ class _ChatMessageBubble extends StatelessWidget {
                               style: const TextStyle(
                                 fontSize: 10,
                                 color: Colors.white,
-                                fontWeight: FontWeight.w700,
+                                fontWeight: FontWeight.w600,
                               ),
                             ),
                           ],
@@ -1871,7 +2348,7 @@ class _ChatMessageBubble extends StatelessWidget {
                       caption,
                       style: const TextStyle(
                         fontSize: 13.5,
-                        fontWeight: FontWeight.w600,
+                        fontWeight: FontWeight.w500,
                         color: LvColors.textPrimary,
                       ),
                     ),
@@ -1884,42 +2361,41 @@ class _ChatMessageBubble extends StatelessWidget {
       );
     } else {
       content = Flexible(
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
-          decoration: BoxDecoration(
-            color: item.isMe ? LvColors.limePrimary : LvColors.cardWhite,
-            borderRadius: BorderRadius.only(
-              topLeft: const Radius.circular(18),
-              topRight: const Radius.circular(18),
-              bottomLeft: Radius.circular(item.isMe ? 18 : 6),
-              bottomRight: Radius.circular(item.isMe ? 6 : 18),
-            ),
-            border: Border.all(
-              color: LvColors.charcoal.withValues(alpha: 0.07),
-            ),
-          ),
-          child: Column(
-            crossAxisAlignment:
-                item.isMe ? CrossAxisAlignment.end : CrossAxisAlignment.start,
-            children: [
-              Text(
-                item.text,
-                style: const TextStyle(
-                  fontSize: 14.5,
-                  height: 1.35,
-                  fontWeight: FontWeight.w600,
-                  color: LvColors.textPrimary,
-                ),
+        child: GestureDetector(
+          onLongPress: onLongPress,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            decoration: BoxDecoration(
+              color: item.isMe ? LvColors.limeBubble : LvColors.cardWhite,
+              borderRadius: BorderRadius.only(
+                topLeft: const Radius.circular(18),
+                topRight: const Radius.circular(18),
+                bottomLeft: Radius.circular(item.isMe ? 18 : 6),
+                bottomRight: Radius.circular(item.isMe ? 6 : 18),
               ),
-              const SizedBox(height: 3),
-              Text(
-                timeLabel,
-                style: const TextStyle(
-                  fontSize: 10,
-                  color: LvColors.textSecondary,
-                ),
+              border: Border.all(
+                color: item.isMe
+                    ? LvColors.limeDeep.withValues(alpha: 0.16)
+                    : LvColors.cardBorder,
               ),
-            ],
+            ),
+            child: Column(
+              crossAxisAlignment:
+                  item.isMe ? CrossAxisAlignment.end : CrossAxisAlignment.start,
+              children: [
+                Text(
+                  item.text,
+                  style: const TextStyle(
+                    fontSize: 14.5,
+                    height: 1.4,
+                    fontWeight: FontWeight.w500,
+                    color: LvColors.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 3),
+                _buildMetaRow(LvColors.textMuted),
+              ],
+            ),
           ),
         ),
       );
@@ -1930,8 +2406,7 @@ class _ChatMessageBubble extends StatelessWidget {
       avatarKey: avatarKey,
       size: 36,
       borderColor: item.isMe ? LvColors.limeDeep : LvColors.cardWhite,
-      borderWidth: 1.5,
-      showShadow: true,
+      borderWidth: 1.2,
     );
 
     return Row(
@@ -2007,19 +2482,19 @@ class _VoiceMessageBubbleState extends State<_VoiceMessageBubble>
       244.0,
     );
 
-    final Color bgColor = isMe ? LvColors.limePrimary : LvColors.cardWhite;
+    final Color bgColor = isMe ? LvColors.limeBubble : LvColors.cardWhite;
     final Color buttonBg = widget.isPlaying
         ? (isMe ? LvColors.charcoal : LvColors.coral)
-        : (isMe ? LvColors.charcoal : LvColors.limeTint);
+        : (isMe ? LvColors.charcoal : LvColors.limeSoft);
     final Color buttonFg = widget.isPlaying
-        ? (isMe ? LvColors.limePrimary : Colors.white)
-        : (isMe ? LvColors.limePrimary : LvColors.charcoal);
+        ? Colors.white
+        : (isMe ? Colors.white : LvColors.charcoal);
     final Color activeBarColor = widget.isPlaying
         ? (isMe ? LvColors.charcoal : LvColors.coral)
         : (isMe ? LvColors.charcoal : LvColors.limeDeep);
     final Color inactiveBarColor = isMe
-        ? LvColors.charcoal.withValues(alpha: 0.36)
-        : LvColors.charcoal.withValues(alpha: 0.22);
+        ? LvColors.charcoal.withValues(alpha: 0.30)
+        : LvColors.charcoal.withValues(alpha: 0.20);
 
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
@@ -2034,28 +2509,21 @@ class _VoiceMessageBubbleState extends State<_VoiceMessageBubble>
           decoration: BoxDecoration(
             color: bgColor,
             borderRadius: BorderRadius.only(
-              topLeft: const Radius.circular(20),
-              topRight: const Radius.circular(20),
-              bottomLeft: Radius.circular(isMe ? 20 : 6),
-              bottomRight: Radius.circular(isMe ? 6 : 20),
+              topLeft: const Radius.circular(18),
+              topRight: const Radius.circular(18),
+              bottomLeft: Radius.circular(isMe ? 18 : 6),
+              bottomRight: Radius.circular(isMe ? 6 : 18),
             ),
             border: Border.all(
               color: widget.isPlaying
                   ? (isMe
-                      ? LvColors.charcoal.withValues(alpha: 0.35)
+                      ? LvColors.charcoal.withValues(alpha: 0.30)
                       : LvColors.coral.withValues(alpha: 0.45))
-                  : LvColors.charcoal.withValues(alpha: 0.08),
-              width: widget.isPlaying ? 1.3 : 1.0,
+                  : (isMe
+                      ? LvColors.limeDeep.withValues(alpha: 0.16)
+                      : LvColors.cardBorder),
+              width: widget.isPlaying ? 1.2 : 1.0,
             ),
-            boxShadow: [
-              BoxShadow(
-                color: LvColors.charcoal.withValues(
-                  alpha: widget.isPlaying ? 0.07 : 0.03,
-                ),
-                blurRadius: widget.isPlaying ? 10 : 5,
-                offset: const Offset(0, 2),
-              ),
-            ],
           ),
           child: Column(
             crossAxisAlignment:

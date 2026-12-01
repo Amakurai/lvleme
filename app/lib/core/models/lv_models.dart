@@ -124,6 +124,32 @@ extension NetworkKindX on NetworkKind {
 
 enum MapEngineType { amap, osm }
 
+/// Background GPS sampling & battery preservation strategy.
+enum LocationPowerMode { adaptive, powerSaver, highAccuracy }
+
+extension LocationPowerModeX on LocationPowerMode {
+  String get label => switch (this) {
+        LocationPowerMode.adaptive => '智能自适应',
+        LocationPowerMode.powerSaver => '极致省电',
+        LocationPowerMode.highAccuracy => '高精度实时',
+      };
+
+  String get description => switch (this) {
+        LocationPowerMode.adaptive =>
+          '静止自动降频省电，步行/乘车自动提高采样频率（推荐）',
+        LocationPowerMode.powerSaver =>
+          '大幅降低后台 GPS 唤醒频次，适合国产机型全天长续航',
+        LocationPowerMode.highAccuracy =>
+          '更高频轨迹更新，适合约会汇合或外出旅途实时追踪',
+      };
+
+  static LocationPowerMode fromName(String? raw) =>
+      LocationPowerMode.values.firstWhere(
+        (e) => e.name == raw,
+        orElse: () => LocationPowerMode.adaptive,
+      );
+}
+
 enum PairingStatus { unpaired, pending, active, paused }
 
 /// Locally persisted user identity profile (real photo synced strictly via E2EE).
@@ -416,6 +442,7 @@ enum AutoReportType {
   exitedVehicle,
   chargingStarted,
   chargingEnded,
+  lowBattery,
   wifiConnected,
   mobileNetwork,
   lateNightUnlock,
@@ -1053,11 +1080,13 @@ class CoupleSession {
     required this.status,
     required this.safetyFingerprint,
     required this.isDemoMode,
+    this.isSoloMode = false,
     this.inviteCode,
     this.shareLocation = true,
     this.sharePhoneReport = true,
     this.shareAutoReport = true,
     this.mapEngine = MapEngineType.amap,
+    this.locationPowerMode = LocationPowerMode.adaptive,
     this.anniversaryDate,
     this.careReminders = const CareReminderConfig(),
   });
@@ -1070,13 +1099,28 @@ class CoupleSession {
   final PairingStatus status;
   final String safetyFingerprint;
   final bool isDemoMode;
+
+  /// True when the user chose to enter and use the app alone (real local GPS,
+  /// footprints, phone report & personal diary) before pairing with a partner.
+  final bool isSoloMode;
+
   final String? inviteCode;
   final bool shareLocation;
   final bool sharePhoneReport;
   final bool shareAutoReport;
   final MapEngineType mapEngine;
+  final LocationPowerMode locationPowerMode;
   final DateTime? anniversaryDate;
   final CareReminderConfig careReminders;
+
+  /// True when paired with a real cloud partner (`active` or `paused`).
+  bool get isPaired =>
+      !isDemoMode &&
+      !isSoloMode &&
+      (status == PairingStatus.active || status == PairingStatus.paused);
+
+  /// True whenever a partner persona is active (either real paired or demo).
+  bool get hasPartner => isDemoMode || isPaired;
 
   CoupleSession copyWith({
     String? coupleId,
@@ -1087,11 +1131,14 @@ class CoupleSession {
     PairingStatus? status,
     String? safetyFingerprint,
     bool? isDemoMode,
+    bool? isSoloMode,
     String? inviteCode,
+    bool clearInviteCode = false,
     bool? shareLocation,
     bool? sharePhoneReport,
     bool? shareAutoReport,
     MapEngineType? mapEngine,
+    LocationPowerMode? locationPowerMode,
     DateTime? anniversaryDate,
     bool clearAnniversaryDate = false,
     CareReminderConfig? careReminders,
@@ -1105,11 +1152,13 @@ class CoupleSession {
       status: status ?? this.status,
       safetyFingerprint: safetyFingerprint ?? this.safetyFingerprint,
       isDemoMode: isDemoMode ?? this.isDemoMode,
-      inviteCode: inviteCode ?? this.inviteCode,
+      isSoloMode: isSoloMode ?? this.isSoloMode,
+      inviteCode: clearInviteCode ? null : (inviteCode ?? this.inviteCode),
       shareLocation: shareLocation ?? this.shareLocation,
       sharePhoneReport: sharePhoneReport ?? this.sharePhoneReport,
       shareAutoReport: shareAutoReport ?? this.shareAutoReport,
       mapEngine: mapEngine ?? this.mapEngine,
+      locationPowerMode: locationPowerMode ?? this.locationPowerMode,
       anniversaryDate: clearAnniversaryDate
           ? null
           : (anniversaryDate ?? this.anniversaryDate),

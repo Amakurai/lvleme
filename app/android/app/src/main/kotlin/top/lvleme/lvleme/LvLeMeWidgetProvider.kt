@@ -91,7 +91,10 @@ class LvLeMeWidgetProvider : AppWidgetProvider() {
 
             val formattedDistance = when {
                 rawDistance == null -> "等待定位同步"
-                rawDistance.contains("相距") -> rawDistance
+                rawDistance.contains("相距") ||
+                    rawDistance.contains("个人") ||
+                    rawDistance.contains("等待") ||
+                    rawDistance.contains("守护") -> rawDistance
                 else -> "我们相距 $rawDistance"
             }
 

@@ -17,7 +17,10 @@ final class LocationTelemetryManager: NSObject, CLLocationManagerDelegate, Flutt
 
   private var eventSink: FlutterEventSink?
   private var lastLocation: CLLocation?
+  private var lastAccurateLocation: CLLocation?
+  private var lastAccurateLocationAt: Date?
   private var lastMotion: String = "still"
+  private var powerProfile: String = "adaptive"
   private var isWalkingWithPhone: Bool = false
 
   private var currentNetworkType: String = "wifi"
@@ -47,9 +50,9 @@ final class LocationTelemetryManager: NSObject, CLLocationManagerDelegate, Flutt
   override init() {
     super.init()
     locationManager.delegate = self
-    locationManager.desiredAccuracy = kCLLocationAccuracyBest
-    locationManager.distanceFilter = 20
+    powerProfile = UserDefaults.standard.string(forKey: Self.powerProfileKey) ?? "adaptive"
     UIDevice.current.isBatteryMonitoringEnabled = true
+    applyAdaptiveLocationConfig()
 
     loadDailyPersistedState()
     startNetworkMonitor()
@@ -78,9 +81,56 @@ final class LocationTelemetryManager: NSObject, CLLocationManagerDelegate, Flutt
     UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
   }
 
+  func setPowerProfile(_ profile: String) {
+    let normalized: String
+    switch profile {
+    case "powerSaver", "highAccuracy", "adaptive":
+      normalized = profile
+    default:
+      normalized = "adaptive"
+    }
+    powerProfile = normalized
+    UserDefaults.standard.set(normalized, forKey: Self.powerProfileKey)
+    applyAdaptiveLocationConfig()
+  }
+
+  private func applyAdaptiveLocationConfig() {
+    let batteryLevel = UIDevice.current.batteryLevel
+    let pct = batteryLevel >= 0 ? Int(batteryLevel * 100) : 100
+    let charging =
+      UIDevice.current.batteryState == .charging
+      || UIDevice.current.batteryState == .full
+    let isLowBattery = pct > 0 && pct <= 15 && !charging
+
+    if powerProfile == "powerSaver" || isLowBattery {
+      locationManager.desiredAccuracy = kCLLocationAccuracyHundredMeters
+      locationManager.distanceFilter = 90
+      return
+    }
+    if powerProfile == "highAccuracy" {
+      locationManager.desiredAccuracy = kCLLocationAccuracyBest
+      locationManager.distanceFilter = 10
+      return
+    }
+
+    // Adaptive default: scale accuracy and distance filter by motion mode.
+    switch lastMotion {
+    case "driving":
+      locationManager.desiredAccuracy = kCLLocationAccuracyBest
+      locationManager.distanceFilter = 20
+    case "cycling", "walking":
+      locationManager.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
+      locationManager.distanceFilter = 18
+    default:
+      locationManager.desiredAccuracy = kCLLocationAccuracyHundredMeters
+      locationManager.distanceFilter = 60
+    }
+  }
+
   func startGuard() {
     locationManager.allowsBackgroundLocationUpdates = true
     locationManager.pausesLocationUpdatesAutomatically = false
+    applyAdaptiveLocationConfig()
     locationManager.startUpdatingLocation()
     locationManager.startMonitoringSignificantLocationChanges()
 
@@ -91,6 +141,7 @@ final class LocationTelemetryManager: NSObject, CLLocationManagerDelegate, Flutt
     if CMMotionActivityManager.isActivityAvailable() {
       motionManager.startActivityUpdates(to: .main) { [weak self] activity in
         guard let self = self, let act = activity else { return }
+        let previousMotion = self.lastMotion
         if act.automotive {
           self.lastMotion = "driving"
           self.isWalkingWithPhone = false
@@ -108,6 +159,9 @@ final class LocationTelemetryManager: NSObject, CLLocationManagerDelegate, Flutt
         } else {
           self.lastMotion = "still"
           self.isWalkingWithPhone = false
+        }
+        if self.lastMotion != previousMotion {
+          self.applyAdaptiveLocationConfig()
         }
       }
     }
@@ -188,7 +242,7 @@ final class LocationTelemetryManager: NSObject, CLLocationManagerDelegate, Flutt
     if let unlockIso = lastUnlockAtIso {
       map["last_unlock_at"] = unlockIso
     }
-    if let loc = lastLocation {
+    if let loc = lastLocation ?? (hasLoc ? locationManager.location : nil) {
       map["lat"] = loc.coordinate.latitude
       map["lng"] = loc.coordinate.longitude
       map["speed_kmh"] = max(0, loc.speed) * 3.6
@@ -370,11 +424,25 @@ final class LocationTelemetryManager: NSObject, CLLocationManagerDelegate, Flutt
   }
 
   @objc private func handleBatteryChange() {
+    applyAdaptiveLocationConfig()
     emitCurrentEvent(justUnlocked: false)
   }
 
   func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
     guard let latest = locations.last else { return }
+    let now = Date()
+    if latest.horizontalAccuracy < 0 || latest.horizontalAccuracy > 120 {
+      if let prevGood = lastAccurateLocation,
+         let prevAt = lastAccurateLocationAt,
+         now.timeIntervalSince(prevAt) < 180,
+         prevGood.horizontalAccuracy <= 60 {
+        return
+      }
+    }
+    if latest.horizontalAccuracy >= 0 && latest.horizontalAccuracy <= 60 {
+      lastAccurateLocation = latest
+      lastAccurateLocationAt = now
+    }
     lastLocation = latest
     emitCurrentEvent(justUnlocked: false)
   }
@@ -382,6 +450,7 @@ final class LocationTelemetryManager: NSObject, CLLocationManagerDelegate, Flutt
   private func emitCurrentEvent(justUnlocked: Bool) {
     var data = snapshotMap()
     data["motion"] = isWalkingWithPhone ? "walking" : lastMotion
+    data["power_tier"] = powerProfile
     data["just_unlocked"] = justUnlocked
     data["is_screen_on"] = UIApplication.shared.applicationState == .active
     eventSink?(data)
@@ -402,5 +471,6 @@ final class LocationTelemetryManager: NSObject, CLLocationManagerDelegate, Flutt
   private static let lastUnlockAtKey = "lvleme_daily_last_unlock_at"
   private static let networkIntervalsKey = "lvleme_daily_network_intervals"
   private static let widgetSnapshotKey = "lvleme_home_widget_snapshot"
+  private static let powerProfileKey = "lvleme_location_power_profile"
   private static let maxIntervalsPerDay = 200
 }

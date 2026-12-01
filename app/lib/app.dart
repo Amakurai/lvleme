@@ -39,8 +39,28 @@ class LvHomeShell extends ConsumerStatefulWidget {
   ConsumerState<LvHomeShell> createState() => _LvHomeShellState();
 }
 
-class _LvHomeShellState extends ConsumerState<LvHomeShell> {
+class _LvHomeShellState extends ConsumerState<LvHomeShell>
+    with WidgetsBindingObserver {
   int _tabIndex = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      ref.read(lvAppProvider.notifier).onAppResumed();
+    }
+  }
 
   void _selectTab(int idx) {
     if (idx < 0 || idx > 3) return;
@@ -50,7 +70,10 @@ class _LvHomeShellState extends ConsumerState<LvHomeShell> {
 
   void _openSettings() {
     Navigator.of(context).push(
-      MaterialPageRoute<void>(builder: (_) => const SettingsScreen()),
+      MaterialPageRoute<void>(
+        builder: (_) =>
+            SettingsScreen(enableNetworkTiles: widget.enableNetworkTiles),
+      ),
     );
   }
 
@@ -75,9 +98,11 @@ class _LvHomeShellState extends ConsumerState<LvHomeShell> {
 
     final app = ref.watch(lvAppProvider);
 
-    // When connected to a live Supabase backend before pairing completes,
-    // show the dedicated mutual-pairing onboarding flow.
+    // When connected to a live Supabase backend before pairing completes
+    // (and the user has not chosen to enter Solo mode), show the dedicated
+    // mutual-pairing onboarding flow.
     if (!app.session.isDemoMode &&
+        !app.session.isSoloMode &&
         app.session.status == PairingStatus.unpaired) {
       return const OnboardingPairingScreen();
     }
@@ -193,10 +218,10 @@ class _FloatingPillDock extends StatelessWidget {
         child: Padding(
           padding: const EdgeInsets.fromLTRB(16, 6, 16, 10),
           child: Container(
-            height: 62,
-            padding: const EdgeInsets.all(5),
+            height: 60,
+            padding: const EdgeInsets.all(4),
             decoration: BoxDecoration(
-              color: Colors.white.withValues(alpha: 0.96),
+              color: LvColors.cardWhite,
               borderRadius: BorderRadius.circular(999),
               border: Border.all(
                 color: LvColors.cardBorder,
@@ -204,14 +229,9 @@ class _FloatingPillDock extends StatelessWidget {
               ),
               boxShadow: [
                 BoxShadow(
-                  color: LvColors.charcoal.withValues(alpha: 0.08),
-                  blurRadius: 18,
-                  offset: const Offset(0, 6),
-                ),
-                BoxShadow(
-                  color: LvColors.charcoal.withValues(alpha: 0.03),
-                  blurRadius: 3,
-                  offset: const Offset(0, 1),
+                  color: LvColors.charcoal.withValues(alpha: 0.05),
+                  blurRadius: 10,
+                  offset: const Offset(0, 3),
                 ),
               ],
             ),
@@ -253,26 +273,24 @@ class _FloatingDockItem extends StatelessWidget {
     return Semantics(
       button: true,
       selected: selected,
-      label: destination.label,
+      label: unreadCount > 0
+          ? '${destination.label}，$unreadCount条未读'
+          : destination.label,
       child: GestureDetector(
         onTap: onTap,
         behavior: HitTestBehavior.opaque,
         child: AnimatedContainer(
-          duration: const Duration(milliseconds: 220),
+          duration: const Duration(milliseconds: 200),
           curve: Curves.easeOutCubic,
           height: double.infinity,
           decoration: BoxDecoration(
-            gradient: selected ? LvColors.limeBannerGradient : null,
-            color: selected ? null : Colors.transparent,
+            color: selected ? LvColors.limeSoft : Colors.transparent,
             borderRadius: BorderRadius.circular(999),
-            boxShadow: selected
-                ? [
-                    BoxShadow(
-                      color: LvColors.limeDeep.withValues(alpha: 0.16),
-                      blurRadius: 10,
-                      offset: const Offset(0, 3),
-                    ),
-                  ]
+            border: selected
+                ? Border.all(
+                    color: LvColors.limeDeep.withValues(alpha: 0.18),
+                    width: 1,
+                  )
                 : null,
           ),
           child: Column(
@@ -313,7 +331,7 @@ class _FloatingDockItem extends StatelessWidget {
                           style: const TextStyle(
                             color: Colors.white,
                             fontSize: 9,
-                            fontWeight: FontWeight.w800,
+                            fontWeight: FontWeight.w700,
                             height: 1.0,
                           ),
                         ),
@@ -328,9 +346,9 @@ class _FloatingDockItem extends StatelessWidget {
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
                   fontSize: 10.5,
-                  fontWeight: selected ? FontWeight.w800 : FontWeight.w600,
+                  fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
                   color: selected ? LvColors.charcoal : LvColors.textSecondary,
-                  height: 1.1,
+                  height: 1.15,
                 ),
               ),
             ],

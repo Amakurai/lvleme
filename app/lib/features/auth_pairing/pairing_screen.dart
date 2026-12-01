@@ -36,9 +36,9 @@ class _PairingScreenState extends ConsumerState<PairingScreen> {
     try {
       final picked = await _picker.pickImage(
         source: source,
-        maxWidth: 320,
-        maxHeight: 320,
-        imageQuality: 68,
+        maxWidth: 256,
+        maxHeight: 256,
+        imageQuality: 62,
       );
       if (picked == null) return;
       final bytes = await picked.readAsBytes();
@@ -50,10 +50,15 @@ class _PairingScreenState extends ConsumerState<PairingScreen> {
         }
         return;
       }
+      final hasPartner = ref.read(lvAppProvider).session.hasPartner;
       await ref.read(lvAppProvider.notifier).updateMyAvatarPhoto(bytes);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('头像已加密更新给另一半')),
+          SnackBar(
+            content: Text(
+              hasPartner ? '头像已加密更新给另一半' : '头像已更新，已同步到地图与本地记录',
+            ),
+          ),
         );
       }
     } on FormatException catch (e) {
@@ -86,6 +91,9 @@ class _PairingScreenState extends ConsumerState<PairingScreen> {
   Widget build(BuildContext context) {
     final app = ref.watch(lvAppProvider);
     final inviteCode = app.session.inviteCode;
+    final hasPartner = app.session.hasPartner;
+    final canPairOnline =
+        app.session.isDemoMode || app.config.hasSupabaseConfig;
 
     return Scaffold(
       backgroundColor: LvColors.surfaceBg,
@@ -116,60 +124,162 @@ class _PairingScreenState extends ConsumerState<PairingScreen> {
                       padding: EdgeInsets.symmetric(horizontal: 12),
                       child: LvCoupleHeartsDoodle(size: 52),
                     ),
-                    LvAvatarView(
-                      imageBase64: app.partnerState.avatarImageB64,
-                      avatarKey: app.partnerState.avatarKey,
-                      size: 54,
-                      borderColor: Colors.white,
-                      borderWidth: 2.5,
-                      showShadow: true,
-                    ),
+                    if (hasPartner)
+                      LvAvatarView(
+                        imageBase64: app.partnerState.avatarImageB64,
+                        avatarKey: app.partnerState.avatarKey,
+                        size: 54,
+                        borderColor: Colors.white,
+                        borderWidth: 2.5,
+                        showShadow: true,
+                      )
+                    else
+                      Container(
+                        width: 54,
+                        height: 54,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: Colors.white.withValues(alpha: 0.78),
+                          border: Border.all(
+                            color: LvColors.charcoal.withValues(alpha: 0.18),
+                            width: 2,
+                          ),
+                        ),
+                        child: const Icon(
+                          Icons.person_add_alt_1_rounded,
+                          size: 24,
+                          color: LvColors.charcoalSoft,
+                        ),
+                      ),
                   ],
                 ),
                 const SizedBox(height: 14),
-                const Row(
-                  children: [
-                    Icon(
-                      Icons.verified_user_rounded,
-                      size: 18,
+                if (hasPartner) ...[
+                  const Row(
+                    children: [
+                      Icon(
+                        Icons.verified_user_rounded,
+                        size: 18,
+                        color: LvColors.limeDeep,
+                      ),
+                      SizedBox(width: 6),
+                      Text(
+                        '端到端加密安全指纹',
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w700,
+                          color: LvColors.charcoal,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    app.session.safetyFingerprint,
+                    style: const TextStyle(
+                      fontSize: 30,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: 3.0,
                       color: LvColors.charcoal,
                     ),
-                    SizedBox(width: 6),
-                    Text(
-                      '端到端加密安全指纹',
-                      style: TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w800,
-                        color: LvColors.charcoal,
-                      ),
+                  ),
+                  const SizedBox(height: 6),
+                  const Text(
+                    '当面或语音核对这 6 位数字。两台手机完全一致，就说明云端中继无法偷看或篡改你们的任何数据。',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      height: 1.45,
+                      color: LvColors.charcoalSoft,
+                      fontWeight: FontWeight.w500,
                     ),
-                    SizedBox(width: 6),
-                    LvSparkleDoodle(size: 16, color: LvColors.coral),
-                  ],
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  app.session.safetyFingerprint,
-                  style: const TextStyle(
-                    fontSize: 32,
-                    fontWeight: FontWeight.w900,
-                    letterSpacing: 3.5,
-                    color: LvColors.charcoal,
                   ),
-                ),
-                const SizedBox(height: 6),
-                const Text(
-                  '当面或语音核对这 6 位数字。两台手机完全一致，就说明云端中继无法偷看或篡改你们的任何数据。',
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    height: 1.4,
-                    color: LvColors.charcoalSoft,
-                    fontWeight: FontWeight.w600,
+                ] else ...[
+                  const Row(
+                    children: [
+                      Icon(
+                        Icons.favorite_rounded,
+                        size: 18,
+                        color: LvColors.coral,
+                      ),
+                      SizedBox(width: 6),
+                      Text(
+                        '单人守护中 · 随时升级双人模式',
+                        style: TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w900,
+                          color: LvColors.charcoal,
+                        ),
+                      ),
+                    ],
                   ),
-                ),
+                  const SizedBox(height: 6),
+                  const Text(
+                    '你正在使用本地单人模式。配对后，将自动通过 ECDH 协商专属端到端密钥，无需丢失已设置的个人资料与地理围栏。',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      height: 1.45,
+                      color: LvColors.charcoalSoft,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
+
+          if (!canPairOnline) ...[
+            const SizedBox(height: 14),
+            LvSurfaceCard(
+              radius: 22,
+              color: LvColors.coralSoft.withValues(alpha: 0.45),
+              borderColor: LvColors.coral.withValues(alpha: 0.35),
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Row(
+                    children: [
+                      Icon(
+                        Icons.cloud_off_rounded,
+                        size: 18,
+                        color: LvColors.coral,
+                      ),
+                      SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          '请先连接云端同步后端',
+                          style: TextStyle(
+                            fontSize: 14.5,
+                            fontWeight: FontWeight.w800,
+                            color: LvColors.charcoal,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  const Text(
+                    '单人模式无需任何服务器即可本地使用；若要生成或输入双人 6 位邀请码，请先在「设置 → 云端 / 自托管后端配置」填入 Supabase URL 与 Anon Key。',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      height: 1.45,
+                      color: LvColors.textSecondary,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  LvTactileButton(
+                    expanded: true,
+                    height: 42,
+                    icon: Icons.cloud_sync_rounded,
+                    label: '返回设置配置云端服务',
+                    backgroundColor: LvColors.charcoal,
+                    foregroundColor: Colors.white,
+                    onPressed: () => Navigator.of(context).pop(),
+                  ),
+                ],
+              ),
+            ),
+          ],
 
           const SizedBox(height: 14),
 
@@ -180,10 +290,12 @@ class _PairingScreenState extends ConsumerState<PairingScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const LvSectionHeader(
+                LvSectionHeader(
                   title: '我的地图与聊天头像',
-                  subtitle: '上传照片或点选插画萌宠，立刻加密同步给对方',
-                  padding: EdgeInsets.only(bottom: 10),
+                  subtitle: hasPartner
+                      ? '上传照片或点选插画萌宠，立刻加密同步给对方'
+                      : '上传照片或点选插画萌宠，立刻生效于地图、足迹与报告',
+                  padding: const EdgeInsets.only(bottom: 10),
                 ),
                 Row(
                   children: [
@@ -337,17 +449,28 @@ class _PairingScreenState extends ConsumerState<PairingScreen> {
                   height: 48,
                   loading: _busy,
                   icon: Icons.qr_code_2_rounded,
-                  label: inviteCode == null ? '生成配对二维码与邀请码' : '重新生成邀请码',
+                  label: !canPairOnline
+                      ? '连接云端后端后即可生成邀请码'
+                      : (inviteCode == null ? '生成配对二维码与邀请码' : '重新生成邀请码'),
                   backgroundColor: LvColors.charcoal,
                   foregroundColor: Colors.white,
-                  onPressed: _busy
+                  onPressed: (_busy || !canPairOnline)
                       ? null
                       : () async {
                           setState(() => _busy = true);
-                          await ref
-                              .read(lvAppProvider.notifier)
-                              .generatePairingInviteCode();
-                          if (mounted) setState(() => _busy = false);
+                          try {
+                            await ref
+                                .read(lvAppProvider.notifier)
+                                .generatePairingInviteCode();
+                          } catch (e) {
+                            if (context.mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(content: Text('生成邀请码失败：$e')),
+                              );
+                            }
+                          } finally {
+                            if (mounted) setState(() => _busy = false);
+                          }
                         },
                 ),
               ],
@@ -370,6 +493,7 @@ class _PairingScreenState extends ConsumerState<PairingScreen> {
                 ),
                 TextField(
                   controller: _codeCtrl,
+                  enabled: canPairOnline,
                   textCapitalization: TextCapitalization.characters,
                   maxLength: 6,
                   decoration: const InputDecoration(
@@ -383,10 +507,10 @@ class _PairingScreenState extends ConsumerState<PairingScreen> {
                   height: 48,
                   loading: _busy,
                   icon: Icons.favorite_rounded,
-                  label: '确认双向绑定',
+                  label: canPairOnline ? '确认双向绑定' : '连接云端后端后即可绑定',
                   backgroundColor: LvColors.limePrimary,
                   foregroundColor: LvColors.charcoal,
-                  onPressed: _busy
+                  onPressed: (_busy || !canPairOnline)
                       ? null
                       : () async {
                           if (_codeCtrl.text.trim().length < 4) return;

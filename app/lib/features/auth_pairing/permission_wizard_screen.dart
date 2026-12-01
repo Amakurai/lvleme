@@ -5,7 +5,6 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/lv_models.dart';
 import '../../core/state/lv_app_controller.dart';
-import '../../core/theme/lv_illustrations.dart';
 import '../../core/theme/lv_theme.dart';
 
 /// Foolproof one-tap permission health checklist guiding users to grant
@@ -249,18 +248,11 @@ class _PermissionWizardScreenState extends ConsumerState<PermissionWizardScreen>
               16,
               MediaQuery.of(context).padding.bottom + 14,
             ),
-            decoration: BoxDecoration(
+            decoration: const BoxDecoration(
               color: LvColors.cardWhite,
-              border: const Border(
+              border: Border(
                 top: BorderSide(color: LvColors.cardBorder),
               ),
-              boxShadow: [
-                BoxShadow(
-                  color: LvColors.charcoal.withValues(alpha: 0.04),
-                  blurRadius: 12,
-                  offset: const Offset(0, -3),
-                ),
-              ],
             ),
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -368,22 +360,13 @@ class _HealthProgressHeroCard extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Row(
-                  children: [
-                    Flexible(
-                      child: Text(
-                        '${health.grantedCount}/${health.totalCount} 项守护已就绪',
-                        style: const TextStyle(
-                          fontSize: 17,
-                          fontWeight: FontWeight.w900,
-                          color: LvColors.charcoal,
-                          letterSpacing: -0.2,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    const LvSparkleDoodle(size: 18, color: LvColors.coral),
-                  ],
+                Text(
+                  '${health.grantedCount}/${health.totalCount} 项守护已就绪',
+                  style: const TextStyle(
+                    fontSize: 16.5,
+                    fontWeight: FontWeight.w700,
+                    color: LvColors.charcoal,
+                  ),
                 ),
                 const SizedBox(height: 5),
                 Text(
@@ -392,9 +375,9 @@ class _HealthProgressHeroCard extends StatelessWidget {
                       : '顺手把下面几项打开，就能放心把到家提醒和足迹记录交给绿了么。',
                   style: const TextStyle(
                     fontSize: 12.5,
-                    height: 1.4,
+                    height: 1.45,
                     color: LvColors.charcoalSoft,
-                    fontWeight: FontWeight.w600,
+                    fontWeight: FontWeight.w500,
                   ),
                 ),
                 const SizedBox(height: 10),

@@ -255,7 +255,11 @@ class LvMapCanvas extends StatelessWidget {
             urlTemplate: adapter.tileUrlTemplate,
             subdomains: adapter.subdomains,
             userAgentPackageName: 'top.lvleme.lvleme',
-            tileDisplay: const TileDisplay.fadeIn(),
+            maxNativeZoom: 18,
+            retinaMode: RetinaMode.isHighDensity(context),
+            tileDisplay: const TileDisplay.fadeIn(
+              duration: Duration(milliseconds: 120),
+            ),
           ),
         if (geofences.isNotEmpty)
           CircleLayer(
@@ -265,9 +269,9 @@ class LvMapCanvas extends StatelessWidget {
                     point: adapter.toDisplayLatLng(f.center),
                     radius: f.radiusMeters,
                     useRadiusInMeter: true,
-                    color: LvColors.limePrimary.withValues(alpha: 0.14),
-                    borderColor: LvColors.limeDeep.withValues(alpha: 0.45),
-                    borderStrokeWidth: 1.4,
+                    color: LvColors.limeDeep.withValues(alpha: 0.08),
+                    borderColor: LvColors.limeDeep.withValues(alpha: 0.35),
+                    borderStrokeWidth: 1.2,
                   ),
                 )
                 .toList(),
@@ -275,17 +279,17 @@ class LvMapCanvas extends StatelessWidget {
         if (routeLatLngs.length >= 2)
           PolylineLayer(
             polylines: [
-              // Subtle ambient grounding shadow under the neon-lime trajectory
+              // Subtle ambient grounding shadow under the route trajectory
               Polyline(
                 points: routeLatLngs,
-                strokeWidth: 11,
-                color: LvColors.charcoal.withValues(alpha: 0.08),
+                strokeWidth: 9,
+                color: LvColors.charcoal.withValues(alpha: 0.06),
               ),
               Polyline(
                 points: routeLatLngs,
-                strokeWidth: 6.5,
-                color: LvColors.limeBright,
-                borderStrokeWidth: 2.5,
+                strokeWidth: 5.5,
+                color: LvColors.limeDeep,
+                borderStrokeWidth: 2.0,
                 borderColor: Colors.white,
               ),
             ],
@@ -354,10 +358,15 @@ class _MapPlaceCalloutBubble extends StatelessWidget {
         ? LvColors.limeDeep
         : LvColors.charcoal.withValues(alpha: 0.10);
 
-    return GestureDetector(
-      onTap: callout.onTap,
-      behavior: HitTestBehavior.opaque,
-      child: Column(
+    return Semantics(
+      button: callout.onTap != null,
+      label: callout.subtitle != null && callout.subtitle!.isNotEmpty
+          ? '${callout.label}，停留${callout.subtitle}'
+          : callout.label,
+      child: GestureDetector(
+        onTap: callout.onTap,
+        behavior: HitTestBehavior.opaque,
+        child: Column(
         mainAxisSize: MainAxisSize.min,
         mainAxisAlignment: MainAxisAlignment.end,
         children: [
@@ -371,22 +380,22 @@ class _MapPlaceCalloutBubble extends StatelessWidget {
               borderRadius: BorderRadius.circular(999),
               border: Border.all(
                 color: borderColor,
-                width: callout.isHighlighted ? 1.8 : 1.0,
+                width: callout.isHighlighted ? 1.5 : 1.0,
               ),
               boxShadow: [
                 BoxShadow(
                   color: LvColors.charcoal.withValues(
-                    alpha: callout.isHighlighted ? 0.16 : 0.10,
+                    alpha: callout.isHighlighted ? 0.11 : 0.07,
                   ),
-                  blurRadius: 10,
-                  offset: const Offset(0, 3),
+                  blurRadius: 6,
+                  offset: const Offset(0, 2),
                 ),
               ],
             ),
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                LvPlaceCategoryIcon(category: callout.category, size: 24),
+                LvPlaceCategoryIcon(category: callout.category, size: 22),
                 const SizedBox(width: 6),
                 Flexible(
                   child: Column(
@@ -399,9 +408,9 @@ class _MapPlaceCalloutBubble extends StatelessWidget {
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
                           fontSize: 11.5,
-                          fontWeight: FontWeight.w800,
+                          fontWeight: FontWeight.w700,
                           color: LvColors.charcoal,
-                          height: 1.1,
+                          height: 1.15,
                         ),
                       ),
                       if (callout.subtitle != null &&
@@ -412,7 +421,7 @@ class _MapPlaceCalloutBubble extends StatelessWidget {
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
                             fontSize: 9.5,
-                            fontWeight: FontWeight.w600,
+                            fontWeight: FontWeight.w500,
                             color: LvColors.textSecondary,
                             height: 1.15,
                           ),
@@ -450,6 +459,7 @@ class _MapPlaceCalloutBubble extends StatelessWidget {
             ),
           ),
         ],
+      ),
       ),
     );
   }
@@ -526,14 +536,27 @@ class _LvPartnerMapPinState extends State<LvPartnerMapPin>
   @override
   Widget build(BuildContext context) {
     final state = widget.state;
-    final accentColor = widget.isPartner ? LvColors.limeBright : LvColors.coral;
-    final borderAccent = widget.isPartner ? LvColors.limeDeep : LvColors.coral;
+    final accentColor = widget.isPartner ? LvColors.limeDeep : LvColors.coral;
+    final haloColor = widget.isPartner ? LvColors.limeDeep : LvColors.coral;
     final lowBattery = state.batteryPct > 0 && state.batteryPct <= 20;
 
-    return GestureDetector(
-      onTap: widget.onTap,
-      behavior: HitTestBehavior.opaque,
-      child: Column(
+    final semanticOwner = widget.isPartner
+        ? (state.nickname.trim().isEmpty ? '另一半' : state.nickname.trim())
+        : '我';
+    final semanticBattery = state.batteryPct > 0
+        ? '，电量${state.batteryPct}%${state.isCharging ? "充电中" : ""}'
+        : '';
+    final semanticLabel =
+        '$semanticOwner，位于${state.placeName}，${state.motionMode.label}$semanticBattery'
+        '${state.isMockLocation ? "，疑似模拟定位" : ""}';
+
+    return Semantics(
+      button: widget.onTap != null,
+      label: semanticLabel,
+      child: GestureDetector(
+        onTap: widget.onTap,
+        behavior: HitTestBehavior.opaque,
+        child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
           // Speed / motion capsule above pin when moving
@@ -542,8 +565,8 @@ class _LvPartnerMapPinState extends State<LvPartnerMapPin>
               label: '${state.speedKmh.toStringAsFixed(0)} km/h',
               icon: _motionIcon(state.motionMode),
               backgroundColor: LvColors.charcoal,
-              foregroundColor: LvColors.limePrimary,
-              borderColor: Colors.white.withValues(alpha: 0.7),
+              foregroundColor: Colors.white,
+              borderColor: Colors.white.withValues(alpha: 0.75),
               fontSize: 9.5,
               padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
             )
@@ -551,80 +574,70 @@ class _LvPartnerMapPinState extends State<LvPartnerMapPin>
             const SizedBox(height: 16),
           const SizedBox(height: 2),
 
-          // Pulsing radar halo + thick-bordered rounded pointer frame + avatar
+          // Subtle breathing radar ring + crisp rounded pointer frame + avatar
           SizedBox(
-            width: 78,
-            height: 70,
+            width: 74,
+            height: 66,
             child: Stack(
               clipBehavior: Clip.none,
               alignment: Alignment.center,
               children: [
-                // Animated expanding radar halo
+                // Calm expanding radar ring (single crisp stroke, no muddy fill)
                 AnimatedBuilder(
                   animation: _pulseCtrl,
                   builder: (context, _) {
                     final t = Curves.easeOut.transform(_pulseCtrl.value);
-                    final haloSize = 48.0 + t * 28.0;
-                    final haloAlpha = (1.0 - t) * 0.38;
+                    final haloSize = 48.0 + t * 24.0;
+                    final haloAlpha = (1.0 - t) * 0.28;
                     return Container(
                       width: haloSize,
                       height: haloSize,
                       decoration: BoxDecoration(
                         shape: BoxShape.circle,
-                        color: accentColor.withValues(alpha: haloAlpha * 0.65),
+                        color: haloColor.withValues(alpha: haloAlpha * 0.25),
                         border: Border.all(
-                          color: accentColor.withValues(alpha: haloAlpha),
-                          width: 1.8,
+                          color: haloColor.withValues(alpha: haloAlpha),
+                          width: 1.2,
                         ),
                       ),
                     );
                   },
                 ),
 
-                // Soft steady inner glow
-                Container(
-                  width: 58,
-                  height: 58,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: accentColor.withValues(alpha: 0.22),
-                  ),
-                ),
-
-                // Tactile thick-bordered rounded pointer frame
+                // Crisp rounded pointer frame
                 Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Container(
-                      padding: const EdgeInsets.all(3),
+                      padding: const EdgeInsets.all(2.5),
                       decoration: BoxDecoration(
                         color: Colors.white,
-                        borderRadius: BorderRadius.circular(20),
+                        borderRadius: BorderRadius.circular(18),
                         border: Border.all(
                           color: accentColor,
-                          width: 2.8,
+                          width: 2.0,
                         ),
                         boxShadow: [
                           BoxShadow(
-                            color: LvColors.charcoal.withValues(alpha: 0.20),
-                            blurRadius: 10,
-                            offset: const Offset(0, 4),
+                            color: LvColors.charcoal.withValues(alpha: 0.14),
+                            blurRadius: 7,
+                            offset: const Offset(0, 3),
                           ),
                         ],
                       ),
                       child: LvAvatarView(
                         imageBase64: state.avatarImageB64,
                         avatarKey: state.avatarKey,
-                        size: 42,
+                        size: 40,
                       ),
                     ),
                     Transform.translate(
-                      offset: const Offset(0, -1.5),
+                      offset: const Offset(0, -1.0),
                       child: CustomPaint(
-                        size: const Size(14, 7),
+                        size: const Size(12, 6),
                         painter: _PinTailPainter(
                           fillColor: accentColor,
-                          strokeColor: borderAccent.withValues(alpha: 0.35),
+                          strokeColor: accentColor.withValues(alpha: 0.2),
                         ),
                       ),
                     ),
@@ -635,7 +648,7 @@ class _LvPartnerMapPinState extends State<LvPartnerMapPin>
                 if (state.inApp)
                   Positioned(
                     top: -2,
-                    right: -14,
+                    right: -12,
                     child: Container(
                       padding: const EdgeInsets.symmetric(
                         horizontal: 6,
@@ -645,13 +658,6 @@ class _LvPartnerMapPinState extends State<LvPartnerMapPin>
                         color: LvColors.charcoal,
                         borderRadius: BorderRadius.circular(999),
                         border: Border.all(color: Colors.white, width: 1.2),
-                        boxShadow: [
-                          BoxShadow(
-                            color: LvColors.charcoal.withValues(alpha: 0.18),
-                            blurRadius: 6,
-                            offset: const Offset(0, 2),
-                          ),
-                        ],
                       ),
                       child: const Row(
                         mainAxisSize: MainAxisSize.min,
@@ -670,9 +676,9 @@ class _LvPartnerMapPinState extends State<LvPartnerMapPin>
                           Text(
                             'In App',
                             style: TextStyle(
-                              color: LvColors.limePrimary,
+                              color: Colors.white,
                               fontSize: 8.5,
-                              fontWeight: FontWeight.w800,
+                              fontWeight: FontWeight.w700,
                               height: 1.0,
                             ),
                           ),
@@ -698,22 +704,46 @@ class _LvPartnerMapPinState extends State<LvPartnerMapPin>
             ),
           ),
 
-          // Clean battery capsule below pointer tip
-          if (state.batteryPct > 0)
-            LvPillBadge(
-              label: '${state.batteryPct}%',
-              icon: state.isCharging
-                  ? Icons.bolt_rounded
-                  : Icons.battery_std_rounded,
-              backgroundColor: lowBattery ? LvColors.dangerRed : Colors.white,
-              foregroundColor: lowBattery ? Colors.white : LvColors.charcoal,
-              borderColor: lowBattery
-                  ? Colors.white.withValues(alpha: 0.8)
-                  : LvColors.cardBorder,
-              fontSize: 9.5,
-              padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 2),
-            ),
+          // Clean owner + battery capsule below pointer tip so "我" vs "Ta" is always clear
+          Builder(
+            builder: (context) {
+              final rawName = state.nickname.trim();
+              final ownerLabel = widget.isPartner
+                  ? (rawName.isEmpty
+                      ? 'Ta'
+                      : (rawName.length > 5
+                          ? '${rawName.substring(0, 4)}…'
+                          : rawName))
+                  : '我';
+              final hasBattery = state.batteryPct > 0;
+              return FittedBox(
+                fit: BoxFit.scaleDown,
+                child: LvPillBadge(
+                  label: hasBattery
+                      ? '$ownerLabel · ${state.batteryPct}%'
+                      : ownerLabel,
+                  icon: hasBattery
+                      ? (state.isCharging
+                          ? Icons.bolt_rounded
+                          : Icons.battery_std_rounded)
+                      : null,
+                  backgroundColor:
+                      lowBattery ? LvColors.dangerRed : Colors.white,
+                  foregroundColor:
+                      lowBattery ? Colors.white : LvColors.charcoal,
+                  borderColor: lowBattery
+                      ? Colors.white.withValues(alpha: 0.8)
+                      : LvColors.cardBorder,
+                  elevated: true,
+                  fontSize: 9.5,
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                ),
+              );
+            },
+          ),
         ],
+      ),
       ),
     );
   }

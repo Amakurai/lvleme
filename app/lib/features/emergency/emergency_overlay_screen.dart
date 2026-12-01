@@ -86,8 +86,11 @@ class _EmergencyOverlayScreenState extends State<EmergencyOverlayScreen>
     final timeStr = DateFormat('HH:mm').format(widget.alert.createdAt);
     final visual = _resolvePartnerVisual(context);
 
-    return Material(
-      color: Colors.transparent,
+    return Semantics(
+      liveRegion: true,
+      label: '${widget.alert.senderName} 正在紧急联系你：${widget.alert.message}',
+      child: Material(
+        color: Colors.transparent,
       child: Container(
         width: double.infinity,
         height: double.infinity,
@@ -127,7 +130,7 @@ class _EmergencyOverlayScreenState extends State<EmergencyOverlayScreen>
                       return Stack(
                         alignment: Alignment.center,
                         children: [
-                          for (final phase in [0.0, 0.25, 0.50, 0.75])
+                          for (final phase in [0.0, 0.33, 0.66])
                             _RippleRing(progress: (t + phase) % 1.0),
                           Stack(
                             clipBehavior: Clip.none,
@@ -135,13 +138,13 @@ class _EmergencyOverlayScreenState extends State<EmergencyOverlayScreen>
                             children: [
                               avatarChild!,
                               Positioned(
-                                top: -18,
-                                right: -20,
+                                top: -16,
+                                right: -18,
                                 child: Transform.rotate(
                                   angle: bellAngle,
                                   child: Container(
-                                    width: 62,
-                                    height: 62,
+                                    width: 58,
+                                    height: 58,
                                     decoration: BoxDecoration(
                                       color: Colors.white,
                                       shape: BoxShape.circle,
@@ -149,21 +152,21 @@ class _EmergencyOverlayScreenState extends State<EmergencyOverlayScreen>
                                         color: LvColors.charcoal.withValues(
                                           alpha: 0.10,
                                         ),
-                                        width: 1.5,
+                                        width: 1.2,
                                       ),
                                       boxShadow: [
                                         BoxShadow(
                                           color: LvColors.charcoal.withValues(
-                                            alpha: 0.14,
+                                            alpha: 0.10,
                                           ),
-                                          blurRadius: 14,
-                                          offset: const Offset(0, 4),
+                                          blurRadius: 10,
+                                          offset: const Offset(0, 3),
                                         ),
                                       ],
                                     ),
                                     alignment: Alignment.center,
                                     child: const LvRingingBellIllustration(
-                                      size: 48,
+                                      size: 44,
                                     ),
                                   ),
                                 ),
@@ -176,9 +179,9 @@ class _EmergencyOverlayScreenState extends State<EmergencyOverlayScreen>
                     child: LvAvatarView(
                       imageBase64: visual.avatarPhoto,
                       avatarKey: visual.avatarKey,
-                      size: 118,
+                      size: 114,
                       borderColor: Colors.white,
-                      borderWidth: 5,
+                      borderWidth: 4,
                       showShadow: true,
                     ),
                   ),
@@ -186,24 +189,14 @@ class _EmergencyOverlayScreenState extends State<EmergencyOverlayScreen>
 
                 const SizedBox(height: 16),
 
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    const LvSparkleDoodle(size: 18, color: LvColors.coral),
-                    const SizedBox(width: 6),
-                    Flexible(
-                      child: Text(
-                        '${widget.alert.senderName} 正在紧急联系你！',
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(
-                          fontSize: 25,
-                          fontWeight: FontWeight.w900,
-                          color: LvColors.charcoal,
-                          letterSpacing: -0.3,
-                        ),
-                      ),
-                    ),
-                  ],
+                Text(
+                  '${widget.alert.senderName} 正在紧急联系你！',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    fontSize: 23,
+                    fontWeight: FontWeight.w800,
+                    color: LvColors.charcoal,
+                  ),
                 ),
 
                 const SizedBox(height: 18),
@@ -269,6 +262,7 @@ class _EmergencyOverlayScreenState extends State<EmergencyOverlayScreen>
           ),
         ),
       ),
+      ),
     );
   }
 }
@@ -281,8 +275,8 @@ class _RippleRing extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final eased = Curves.easeOutCubic.transform(progress);
-    final size = 114 + eased * 146;
-    final opacity = ((1.0 - progress) * (1.0 - progress)).clamp(0.0, 1.0) * 0.62;
+    final size = 112 + eased * 142;
+    final opacity = ((1.0 - progress) * (1.0 - progress)).clamp(0.0, 1.0) * 0.52;
     return Container(
       width: size,
       height: size,
@@ -290,9 +284,9 @@ class _RippleRing extends StatelessWidget {
         shape: BoxShape.circle,
         border: Border.all(
           color: Colors.white.withValues(alpha: opacity),
-          width: 3.5,
+          width: 2.2,
         ),
-        color: Colors.white.withValues(alpha: opacity * 0.22),
+        color: Colors.white.withValues(alpha: opacity * 0.12),
       ),
     );
   }

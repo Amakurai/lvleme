@@ -26,10 +26,19 @@ import UIKit
       guard let self = self else { return }
       switch call.method {
       case "startGuard":
+        if let args = call.arguments as? [String: Any],
+           let profile = args["power_profile"] as? String {
+          self.telemetryManager.setPowerProfile(profile)
+        }
         self.telemetryManager.startGuard()
         result(true)
       case "stopGuard":
         self.telemetryManager.stopGuard()
+        result(true)
+      case "setPowerProfile":
+        let args = call.arguments as? [String: Any]
+        let profile = args?["power_profile"] as? String ?? "adaptive"
+        self.telemetryManager.setPowerProfile(profile)
         result(true)
       case "getDeviceTelemetry":
         result(self.telemetryManager.snapshotMap())

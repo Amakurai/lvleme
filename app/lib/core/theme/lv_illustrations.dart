@@ -241,6 +241,56 @@ class LvBrandCatalog {
   }
 }
 
+/// Bounded in-memory LRU cache for Base64-decoded image bytes so `Image.memory`
+/// always receives identical `Uint8List` references across widget rebuilds,
+/// hitting Flutter's `ImageCache` cleanly with zero decode jank or stale frames.
+class LvDecodedImageCache {
+  LvDecodedImageCache._();
+
+  static const int _maxEntries = 24;
+  static final Map<String, Uint8List> _cache = <String, Uint8List>{};
+
+  static String _normalizeRaw(String raw) {
+    var cleaned = raw.trim();
+    final comma = cleaned.indexOf(',');
+    if (cleaned.startsWith('data:') && comma != -1) {
+      cleaned = cleaned.substring(comma + 1).trim();
+    }
+    return cleaned;
+  }
+
+  static Uint8List? decode(String? raw) {
+    if (raw == null) return null;
+    final cleaned = _normalizeRaw(raw);
+    if (cleaned.isEmpty) return null;
+
+    final existing = _cache.remove(cleaned);
+    if (existing != null) {
+      _cache[cleaned] = existing;
+      return existing;
+    }
+
+    try {
+      final bytes = base64Decode(cleaned);
+      if (bytes.isEmpty) return null;
+      _cache[cleaned] = bytes;
+      if (_cache.length > _maxEntries) {
+        _cache.remove(_cache.keys.first);
+      }
+      return bytes;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static String cacheSignature(String raw) {
+    final cleaned = _normalizeRaw(raw);
+    return '${cleaned.length}_${cleaned.hashCode}';
+  }
+
+  static void clear() => _cache.clear();
+}
+
 /// Renders either the user's real cropped photo (`MemoryImage` from Base64) or
 /// a bundled illustrated mascot PNG from `assets/avatars/`, with a crisp custom
 /// vector fallback (zero OS emojis!).
@@ -264,26 +314,10 @@ class LvAvatarView extends StatelessWidget {
   final bool showShadow;
   final Widget? badge;
 
-  Uint8List? _tryDecodeBase64(String? raw) {
-    if (raw == null) return null;
-    var cleaned = raw.trim();
-    if (cleaned.isEmpty) return null;
-    final comma = cleaned.indexOf(',');
-    if (cleaned.startsWith('data:') && comma != -1) {
-      cleaned = cleaned.substring(comma + 1);
-    }
-    try {
-      final bytes = base64Decode(cleaned);
-      return bytes.isEmpty ? null : bytes;
-    } catch (_) {
-      return null;
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     final preset = LvBrandCatalog.avatarPresetFor(avatarKey);
-    final photoBytes = _tryDecodeBase64(imageBase64);
+    final photoBytes = LvDecodedImageCache.decode(imageBase64);
     final innerSize = math.max(8.0, size - borderWidth * 2);
 
     Widget fallbackVector() {
@@ -296,24 +330,32 @@ class LvAvatarView extends StatelessWidget {
     final Widget visual = photoBytes != null
         ? Image.memory(
             photoBytes,
+            key: ValueKey(
+              'lv_avatar_photo_${LvDecodedImageCache.cacheSignature(imageBase64!)}',
+            ),
             width: innerSize,
             height: innerSize,
             fit: BoxFit.cover,
+            filterQuality: FilterQuality.medium,
             gaplessPlayback: true,
             errorBuilder: (_, _, _) => Image.asset(
               preset.assetPath,
+              key: ValueKey('lv_avatar_fallback_${preset.key}'),
               width: innerSize,
               height: innerSize,
               fit: BoxFit.cover,
+              filterQuality: FilterQuality.medium,
               gaplessPlayback: true,
               errorBuilder: (_, _, _) => fallbackVector(),
             ),
           )
         : Image.asset(
             preset.assetPath,
+            key: ValueKey('lv_avatar_asset_${preset.key}'),
             width: innerSize,
             height: innerSize,
             fit: BoxFit.cover,
+            filterQuality: FilterQuality.medium,
             gaplessPlayback: true,
             errorBuilder: (_, _, _) => fallbackVector(),
           );
@@ -333,9 +375,9 @@ class LvAvatarView extends StatelessWidget {
         boxShadow: showShadow
             ? [
                 BoxShadow(
-                  color: LvColors.charcoal.withValues(alpha: 0.12),
-                  blurRadius: 10,
-                  offset: const Offset(0, 3),
+                  color: LvColors.charcoal.withValues(alpha: 0.08),
+                  blurRadius: 6,
+                  offset: const Offset(0, 2),
                 ),
               ]
             : null,
@@ -356,6 +398,74 @@ class LvAvatarView extends StatelessWidget {
             right: -2,
             bottom: -2,
             child: badge!,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Overlapping duo avatar pill showing both "我" and "Ta" avatars together so
+/// changes to either user's avatar are immediately reflected on shared headers.
+class LvCoupleAvatarStack extends StatelessWidget {
+  const LvCoupleAvatarStack({
+    super.key,
+    required this.myAvatarKey,
+    this.myAvatarImageB64,
+    required this.partnerAvatarKey,
+    this.partnerAvatarImageB64,
+    this.avatarSize = 26,
+    this.statusDotColor,
+  });
+
+  final String myAvatarKey;
+  final String? myAvatarImageB64;
+  final String partnerAvatarKey;
+  final String? partnerAvatarImageB64;
+  final double avatarSize;
+  final Color? statusDotColor;
+
+  @override
+  Widget build(BuildContext context) {
+    final overlap = avatarSize * 0.62;
+    return SizedBox(
+      width: avatarSize + overlap,
+      height: avatarSize,
+      child: Stack(
+        clipBehavior: Clip.none,
+        children: [
+          Positioned(
+            left: 0,
+            top: 0,
+            child: LvAvatarView(
+              imageBase64: myAvatarImageB64,
+              avatarKey: myAvatarKey,
+              size: avatarSize,
+              borderColor: Colors.white,
+              borderWidth: 1.5,
+            ),
+          ),
+          Positioned(
+            left: overlap,
+            top: 0,
+            child: LvAvatarView(
+              imageBase64: partnerAvatarImageB64,
+              avatarKey: partnerAvatarKey,
+              size: avatarSize,
+              borderColor: LvColors.limePrimary,
+              borderWidth: 1.5,
+              badge: statusDotColor != null
+                  ? Container(
+                      width: 9,
+                      height: 9,
+                      decoration: BoxDecoration(
+                        color: statusDotColor,
+                        shape: BoxShape.circle,
+                        border: Border.all(color: Colors.white, width: 1.5),
+                      ),
+                    )
+                  : null,
+            ),
           ),
         ],
       ),
@@ -1101,18 +1211,11 @@ class LvStickerBadge extends StatelessWidget {
       height: size,
       decoration: BoxDecoration(
         color: preset.tintColor,
-        borderRadius: BorderRadius.circular(size * 0.32),
+        borderRadius: BorderRadius.circular(size * 0.30),
         border: Border.all(
-          color: LvColors.charcoal.withValues(alpha: 0.12),
-          width: 1.2,
+          color: LvColors.charcoal.withValues(alpha: 0.08),
+          width: 1.0,
         ),
-        boxShadow: [
-          BoxShadow(
-            color: LvColors.charcoal.withValues(alpha: 0.05),
-            blurRadius: 6,
-            offset: const Offset(0, 2),
-          ),
-        ],
       ),
       child: CustomPaint(
         painter: _LvStickerPainter(stickerId: preset.id),
@@ -1315,16 +1418,9 @@ class LvMoodBadge extends StatelessWidget {
           color: preset.tintColor,
           shape: BoxShape.circle,
           border: Border.all(
-            color: LvColors.charcoal.withValues(alpha: 0.14),
-            width: 1.15,
+            color: LvColors.charcoal.withValues(alpha: 0.09),
+            width: 1.0,
           ),
-          boxShadow: [
-            BoxShadow(
-              color: LvColors.charcoal.withValues(alpha: 0.06),
-              blurRadius: 6,
-              offset: const Offset(0, 2),
-            ),
-          ],
         ),
         child: CustomPaint(
           painter: _LvMoodPainter(moodId: preset.id),
@@ -1332,27 +1428,20 @@ class LvMoodBadge extends StatelessWidget {
       );
     }
 
-    final iconDim = math.max(18.0, size * 0.82);
-    final labelFont = (size * 0.39).clamp(11.0, 14.0);
+    final iconDim = math.max(18.0, size * 0.80);
+    final labelFont = (size * 0.39).clamp(11.0, 13.5);
     return Container(
       padding: EdgeInsets.symmetric(
-        horizontal: math.max(8.0, size * 0.30),
-        vertical: math.max(3.5, size * 0.12),
+        horizontal: math.max(8.0, size * 0.28),
+        vertical: math.max(3.0, size * 0.11),
       ),
       decoration: BoxDecoration(
         color: preset.tintColor,
         borderRadius: BorderRadius.circular(999),
         border: Border.all(
-          color: LvColors.charcoal.withValues(alpha: 0.14),
-          width: 1.1,
+          color: LvColors.charcoal.withValues(alpha: 0.09),
+          width: 1.0,
         ),
-        boxShadow: [
-          BoxShadow(
-            color: LvColors.charcoal.withValues(alpha: 0.05),
-            blurRadius: 6,
-            offset: const Offset(0, 2),
-          ),
-        ],
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -1370,8 +1459,8 @@ class LvMoodBadge extends StatelessWidget {
             style: TextStyle(
               color: LvColors.charcoal,
               fontSize: labelFont,
-              fontWeight: FontWeight.w800,
-              height: 1.12,
+              fontWeight: FontWeight.w600,
+              height: 1.15,
             ),
           ),
         ],

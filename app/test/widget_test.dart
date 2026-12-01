@@ -99,8 +99,10 @@ void main() {
       greaterThan(initialTimelineCount),
     );
     expect(
-      container.read(lvAppProvider).timeline.last.stickerId,
-      equals('drink_water'),
+      container.read(lvAppProvider).timeline.any(
+            (e) => e.isMe && e.stickerId == 'drink_water',
+          ),
+      isTrue,
     );
 
     // 3. Switch to Footprints tab

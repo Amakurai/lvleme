@@ -8,55 +8,56 @@ class LvColors {
   // Brand Lime Spectrum
   static const Color limePrimary = Color(0xFFB6F553);
   static const Color limeLight = Color(0xFFD8FB9B);
-  static const Color limeBright = Color(0xFF9AF238);
+  static const Color limeBright = Color(0xFF8CE02E);
   static const Color limeDeep = Color(0xFF4CA810);
   static const Color limeTint = Color(0xFFE8FDD0);
-  static const Color limeSoft = Color(0xFFE8FDD0);
+  static const Color limeSoft = Color(0xFFEBF9D8);
+  static const Color limeBubble = Color(0xFFE5F8C8);
 
   // Rich Editorial Ink & Neutrals
   static const Color charcoal = Color(0xFF171A18);
   static const Color ink = Color(0xFF171A18);
-  static const Color charcoalSoft = Color(0xFF2B302D);
+  static const Color charcoalSoft = Color(0xFF343B37);
   static const Color textPrimary = Color(0xFF171A18);
-  static const Color textSecondary = Color(0xFF5F6862);
-  static const Color textMuted = Color(0xFF939C96);
+  static const Color textSecondary = Color(0xFF56605A);
+  static const Color textMuted = Color(0xFF7E8781);
 
-  // Warm Paper Cream Surfaces & Tactile Hairlines
+  // Warm Paper Cream Surfaces & Crisp Hairlines
   static const Color surfaceBg = Color(0xFFF6F7F2);
   static const Color surfaceWarm = Color(0xFFF6F7F2);
-  static const Color surfaceElevated = Color(0xFFFCFDF9);
+  static const Color surfaceElevated = Color(0xFFFAFBF7);
   static const Color cardWhite = Color(0xFFFFFFFF);
-  static const Color cardBorder = Color(0x12000000);
-  static const Color hairline = Color(0x12000000);
-  static const Color divider = Color(0xFFE7EAE2);
+  static const Color cardBorder = Color(0xFFE3E7DE);
+  static const Color hairline = Color(0xFFE3E7DE);
+  static const Color divider = Color(0xFFEBEEE7);
 
   // Semantic Accents (Warm Coral, Mint, Alert)
   static const Color coral = Color(0xFFFF7A45);
-  static const Color coralSoft = Color(0xFFFFEFE7);
+  static const Color coralSoft = Color(0xFFFFF1EB);
   static const Color stayPeach = Color(0xFFFF7A45);
-  static const Color stayPeachSoft = Color(0xFFFFEFE7);
-  static const Color moveGreenSoft = Color(0xFFE8FDD0);
+  static const Color stayPeachSoft = Color(0xFFFFF1EB);
+  static const Color moveGreenSoft = Color(0xFFEFF9E2);
 
-  static const Color dangerRed = Color(0xFFE94B4B);
-  static const Color dangerSoft = Color(0xFFFFEBEB);
-  static const Color warningAmber = Color(0xFFF5A623);
+  static const Color dangerRed = Color(0xFFE5484D);
+  static const Color dangerSoft = Color(0xFFFFF0F0);
+  static const Color warningAmber = Color(0xFFE59A1A);
   static const Color infoBlue = Color(0xFF3B82F6);
 
-  // Curated Brand Gradients
+  // Curated Brand Gradients (restrained botanical lime)
   static const LinearGradient limeBannerGradient = LinearGradient(
-    colors: [Color(0xFFCEFD78), Color(0xFFB6F553), Color(0xFF9EF03B)],
+    colors: [Color(0xFFECFBDA), Color(0xFFE1F7C5)],
     begin: Alignment.topLeft,
     end: Alignment.bottomRight,
   );
 
   static const LinearGradient emergencyGradient = LinearGradient(
-    colors: [Color(0xFFDDFD8A), Color(0xFFB6F553), Color(0xFF96EE34)],
+    colors: [Color(0xFFD4FA88), Color(0xFFB6F553)],
     begin: Alignment.topCenter,
     end: Alignment.bottomCenter,
   );
 
   static const LinearGradient warmPaperGradient = LinearGradient(
-    colors: [Color(0xFFEEFDD9), Color(0xFFF6F7F2)],
+    colors: [Color(0xFFF5FBE9), Color(0xFFF6F7F2)],
     begin: Alignment.topCenter,
     end: Alignment.bottomCenter,
   );
@@ -90,9 +91,8 @@ class LvTheme {
         foregroundColor: LvColors.textPrimary,
         titleTextStyle: TextStyle(
           color: LvColors.textPrimary,
-          fontSize: 18,
-          fontWeight: FontWeight.w800,
-          letterSpacing: -0.2,
+          fontSize: 17,
+          fontWeight: FontWeight.w700,
         ),
       ),
       cardTheme: CardThemeData(
@@ -100,7 +100,7 @@ class LvTheme {
         elevation: 0,
         margin: EdgeInsets.zero,
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(22),
+          borderRadius: BorderRadius.circular(20),
           side: const BorderSide(color: LvColors.cardBorder, width: 1),
         ),
       ),
@@ -227,7 +227,7 @@ class LvSurfaceCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final resolvedBorder = borderColor ??
         (gradient != null
-            ? LvColors.charcoal.withValues(alpha: 0.08)
+            ? LvColors.limeDeep.withValues(alpha: 0.16)
             : LvColors.cardBorder);
 
     final decoration = BoxDecoration(
@@ -240,14 +240,9 @@ class LvSurfaceCard extends StatelessWidget {
       boxShadow: elevated
           ? [
               BoxShadow(
-                color: LvColors.charcoal.withValues(alpha: 0.035),
-                blurRadius: 10,
-                offset: const Offset(0, 3),
-              ),
-              BoxShadow(
-                color: LvColors.charcoal.withValues(alpha: 0.02),
-                blurRadius: 2,
-                offset: const Offset(0, 1),
+                color: LvColors.charcoal.withValues(alpha: 0.025),
+                blurRadius: 6,
+                offset: const Offset(0, 2),
               ),
             ]
           : null,
@@ -422,9 +417,8 @@ class _LvTactileButtonState extends State<LvTactileButton> {
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     color: effectiveFg,
-                    fontSize: 15,
-                    fontWeight: FontWeight.w800,
-                    letterSpacing: 0.1,
+                    fontSize: 14.5,
+                    fontWeight: FontWeight.w700,
                     height: 1.15,
                   ),
                 ),
@@ -446,16 +440,7 @@ class _LvTactileButtonState extends State<LvTactileButton> {
           gradient: _enabled ? widget.gradient : null,
           borderRadius: BorderRadius.circular(widget.radius),
           border: widget.borderColor != null
-              ? Border.all(color: widget.borderColor!, width: 1.1)
-              : null,
-          boxShadow: _enabled && !_pressed
-              ? [
-                  BoxShadow(
-                    color: LvColors.charcoal.withValues(alpha: 0.08),
-                    blurRadius: 8,
-                    offset: const Offset(0, 3),
-                  ),
-                ]
+              ? Border.all(color: widget.borderColor!, width: 1.0)
               : null,
         ),
         alignment: Alignment.center,
@@ -522,10 +507,9 @@ class LvSectionHeader extends StatelessWidget {
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w800,
+                          fontSize: 15.5,
+                          fontWeight: FontWeight.w700,
                           color: LvColors.textPrimary,
-                          letterSpacing: -0.2,
                         ),
                       ),
                     ),
@@ -533,7 +517,7 @@ class LvSectionHeader extends StatelessWidget {
                       const SizedBox(width: 8),
                       LvPillBadge(
                         label: badge!,
-                        backgroundColor: LvColors.limeTint,
+                        backgroundColor: LvColors.limeSoft,
                         foregroundColor: LvColors.limeDeep,
                         fontSize: 10.5,
                         padding: const EdgeInsets.symmetric(
@@ -552,7 +536,7 @@ class LvSectionHeader extends StatelessWidget {
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
                       fontSize: 12,
-                      fontWeight: FontWeight.w500,
+                      fontWeight: FontWeight.w400,
                       color: LvColors.textSecondary,
                     ),
                   ),
@@ -582,6 +566,7 @@ class LvPillBadge extends StatelessWidget {
     this.borderColor,
     this.padding = const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
     this.fontSize = 11,
+    this.elevated = false,
   });
 
   final String label;
@@ -592,6 +577,7 @@ class LvPillBadge extends StatelessWidget {
   final Color? borderColor;
   final EdgeInsetsGeometry padding;
   final double fontSize;
+  final bool elevated;
 
   @override
   Widget build(BuildContext context) {
@@ -603,13 +589,15 @@ class LvPillBadge extends StatelessWidget {
         border: borderColor != null
             ? Border.all(color: borderColor!, width: 1)
             : null,
-        boxShadow: [
-          BoxShadow(
-            color: LvColors.charcoal.withValues(alpha: 0.06),
-            blurRadius: 6,
-            offset: const Offset(0, 2),
-          ),
-        ],
+        boxShadow: elevated
+            ? [
+                BoxShadow(
+                  color: LvColors.charcoal.withValues(alpha: 0.08),
+                  blurRadius: 6,
+                  offset: const Offset(0, 2),
+                ),
+              ]
+            : null,
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -626,8 +614,8 @@ class LvPillBadge extends StatelessWidget {
             style: TextStyle(
               color: foregroundColor,
               fontSize: fontSize,
-              fontWeight: FontWeight.w700,
-              height: 1.12,
+              fontWeight: FontWeight.w600,
+              height: 1.15,
             ),
           ),
         ],
